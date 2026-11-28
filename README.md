@@ -1,6 +1,6 @@
 # argus_governor
 
-The edge node of Argus Cybernetics: a bare-metal Rust controller for the Intel Atom x5-E3940 in a Supermicro SYS-E100-9AP-IA, which will turn decoded intent from the Argus pipeline into bounded commands for an industrial site.
+A bare-metal Rust site controller for distributed energy resources, built for the Intel Atom x5-E3940 in a Supermicro SYS-E100-9AP-IA. The goal, built step by step below: commands arrive as leases that expire, the node goes to 0 kW when one lapses, and telemetry is kept until it is acknowledged.
 
 There is no operating system on the node. The boot chain is:
 
@@ -9,6 +9,10 @@ UEFI firmware → governor_loader (UEFI app, uefi crate) → Embassy application
 ```
 
 Development happens in QEMU first, on a q35 machine with OVMF firmware and a Goldmont CPU model like the box's, then on the box itself.
+
+## Scope
+
+This is a learning and portfolio project. The lease timeout, the local limits and, later, a PLC watchdog are designed as protective functions that fail to a de-energized state. None of them is a certified safety function, and nothing here has been evaluated against IEC 61508, UL 1741 or UL 9540. The battery and its controller are simulated.
 
 ## Status
 
@@ -20,12 +24,16 @@ Development happens in QEMU first, on a q35 machine with OVMF firmware and a Gol
 | 4.1 Build tool | `cargo xtask` builds the loader and an empty kernel for their own targets and lays out the ESP | Done |
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
-| H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Next |
+| H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
+| CI | Formatting, lints, host tests, a strict TCG boot and a license check on every push | Next |
+| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | Planned |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | Planned |
+| H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the ACPI tables and a PCI scan, to finish the inventory before the box arrives. Then CI on every push, and a shared `no_std` core for leased dispatch, store-and-forward telemetry and Modbus, used by this node and by a Linux gateway on the same box.
+Next: the first boot on the box, when it arrives, and CI on every push. Then a shared `no_std` core used by this node and by a Linux gateway, which runs on a separate Ubuntu machine and reaches the node over a serial cable.
 
 ## Target hardware
 
@@ -34,11 +42,12 @@ A Supermicro SYS-E100-9AP-IA, board A2SAN-E:
 | Part | Details |
 | --- | --- |
 | CPU | Intel Atom x5-E3940: an Apollo Lake SoC with four Goldmont cores, CPUID family 6, model 0x5C. SSE4.2, AES-NI, SHA-NI and RDRAND; no AVX, AVX2 or BMI |
-| RAM | 8 GB DDR3L, one SODIMM |
+| RAM | 8 GB DDR3L in the one SO-DIMM socket (1.35 V, unbuffered, non-ECC), bought separately: the box ships without memory |
+| Storage | None needed: the node boots from a USB stick, and later over the network |
 | Serial | Four DB9 COM ports, legacy 16550s in a Nuvoton NCT6106D Super I/O. COM1 is at 0x3F8 (IRQ 4) and COM2 at 0x2F8 (IRQ 3), and either can be set to RS-232, RS-422 or RS-485 in the firmware setup. COM3 and COM4 are RS-232 only; their addresses come from the firmware (ACPI), not from constants here |
 | Ethernet | Two Intel I210-IT: igb family, with IEEE 1588 timestamping, Qav and LaunchTime |
 | Firmware | AMI UEFI with UEFI, legacy and dual boot modes, Secure Boot, PXE and serial console redirection |
-| TPM | TPM 2.0 on board |
+| TPM | TPM support in the firmware (TPM 1.2 or 2.0). Which device is fitted is checked on the first boot |
 
 The console is a USB-to-RS-232 adapter (FTDI) and a DB9 null-modem cable from the dev box to COM1, at 115200 8N1. COM1 is the same kind of 16550, at the same port, as QEMU's, so the serial code is the same on both.
 
@@ -73,6 +82,8 @@ argus_governor/
 │   │           └── uart16550.rs    SerialPort over a 16550, and the COM port probe
 │   └── proto/                  governor_proto: BootInfo, what the loader hands on
 │       └── src/lib.rs
+├── docs/
+│   └── references.md           public specifications and documents the code follows
 ├── scripts/
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 └── xtask/                      the build tool: builds both crates and lays out the ESPs
@@ -91,6 +102,8 @@ rustup toolchain install 1.100.0 --profile minimal \
 ```
 
 For the box's serial console, also install `picocom` or `tio`.
+
+Everything here is developed and tested on Ubuntu 22.04, the release the gateway will also target. Its standard support ends in May 2027, with security maintenance to 2032 through Ubuntu Pro; the gateway will build to one binary with SQLite bundled, so moving to 24.04 or 26.04 will be a rebuild and a test run.
 
 ## Build and run
 
@@ -177,7 +190,7 @@ Free memory includes what boot services used, the firmware's stack among it, whi
 
 Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 
-1. In setup, confirm the CPU is an Atom x5-E3940, 8 GB is detected and the TPM 2.0 is present.
+1. In setup, confirm the CPU is an Atom x5-E3940 and 8 GB is detected, and write down the BIOS version and what setup reports about the TPM.
 2. Set: boot mode UEFI; Secure Boot off, for development; console redirection on COM1 at 115200 8N1; COM1 in RS-232 mode at 3F8h/IRQ4; the watchdog off.
 3. Build the hardware image and copy it to a USB stick that is already FAT32-formatted and mounted. Nothing in this repo formats a stick or writes to a block device.
 
@@ -312,11 +325,19 @@ Check that the cable is a null-modem one, that the adapter is `/dev/ttyUSB0` (`l
 
 ## Later
 
-- The rest of the hardware inventory: the ACPI tables and a PCI scan (H1.2 and H1.3, next).
+- The rest of the hardware inventory: the ACPI tables and a PCI scan (H1.2 and H1.3).
 - The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE. Then `cargo xtask usb` and `cargo xtask console`, and PXE from the dev box over a direct cable to one I210 port.
 - A time driver on the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET, wake-ups through the local APIC timer, and both 8259 PICs masked.
 - An I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later) or `e1000e` on older QEMU.
-- RS-485 on COM2, and the TPM 2.0 through the firmware's EFI_TCG2 protocol first.
+- RS-485 on COM2, and the TPM, once the first boot shows which one is fitted, through the firmware's EFI_TCG2 protocol first.
+
+## Provenance
+
+Everything here is written from public specifications, listed in [docs/references.md](docs/references.md), and from public hardware documentation. No code, register maps or designs from any employer are used.
+
+## Background
+
+The project began as the edge node of Argus Cybernetics, the author's neural signal acquisition project, and grew into a site controller of its own. Nothing here depends on Argus.
 
 ## License
 
