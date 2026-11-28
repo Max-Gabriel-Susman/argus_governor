@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Runs on the machine you build on, with std. No dependencies, so
+# `cargo xtask` compiles in a second or two.
+[dependencies]

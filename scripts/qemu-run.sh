@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
-# Cargo runner for x86_64-unknown-uefi. `cargo run` calls it as
+# Boots an ESP directory in QEMU. `cargo xtask run` builds the loader and the
+# kernel, lays them out as an ESP, and calls this as
 #
-#     scripts/qemu-run.sh <path/to/governor_loader.efi> [extra QEMU args...]
+#     scripts/qemu-run.sh <esp dir> [extra QEMU args...]
 #
-# and it boots that .efi the way a PC boots a USB stick:
-#   1. copies it to <profile dir>/esp/EFI/BOOT/BOOTX64.EFI, the file UEFI
-#      loads from removable media when no boot entry says otherwise;
-#   2. makes a fresh, writable copy of the OVMF variable store;
-#   3. starts QEMU on q35 with OVMF (no Secure Boot), serial on this terminal,
-#      KVM when /dev/kvm is usable and TCG otherwise;
-#   4. turns the loader's isa-debug-exit code into this script's exit status:
+# It boots that directory the way a PC boots a USB stick, where UEFI loads
+# EFI/BOOT/BOOTX64.EFI when no boot entry says otherwise:
+#   1. makes a fresh, writable copy of the OVMF variable store next to it;
+#   2. starts QEMU on q35 with OVMF (no Secure Boot), the directory as a FAT
+#      drive, serial on this terminal, KVM when /dev/kvm is usable and TCG
+#      otherwise;
+#   3. turns the loader's isa-debug-exit code into this script's exit status:
 #      0 for success, non-zero for anything else (table at the end).
 #
-# Firmware paths can be overridden: OVMF_CODE=... OVMF_VARS=... cargo run
+# Firmware paths can be overridden: OVMF_CODE=... OVMF_VARS=... cargo xtask run
 # A run still going after QEMU_TIMEOUT seconds (default 60) is stopped.
 # QEMU_TIMEOUT=0 waits forever, for poking around the firmware by hand.
 
 set -euo pipefail
 
-efi="${1:?usage: qemu-run.sh <path/to/app.efi> [extra QEMU args...]}"
+esp="${1:?usage: qemu-run.sh <esp dir> [extra QEMU args...]}"
 shift
 
-out_dir="$(cd "$(dirname "$efi")" && pwd)"
-esp="$out_dir/esp"
-vars="$out_dir/OVMF_VARS.fd"
+esp="$(cd "$esp" && pwd)"
+vars="$(dirname "$esp")/OVMF_VARS.fd"
+if [[ ! -f "$esp/EFI/BOOT/BOOTX64.EFI" ]]; then
+    echo "qemu-run: $esp has no EFI/BOOT/BOOTX64.EFI. Build it with: cargo xtask build" >&2
+    exit 2
+fi
 
 # ---- Firmware ---------------------------------------------------------------
 # Ubuntu's ovmf package: OVMF_CODE_4M.fd is the build without Secure Boot and
@@ -46,9 +50,7 @@ if [[ ! -f "${OVMF_CODE:-}" || ! -f "${OVMF_VARS:-}" ]]; then
     exit 2
 fi
 
-# ---- ESP and variable store -------------------------------------------------
-mkdir -p "$esp/EFI/BOOT"
-cp "$efi" "$esp/EFI/BOOT/BOOTX64.EFI"
+# ---- Variable store ---------------------------------------------------------
 # A fresh copy every run: no boot entries carried over, so every run starts
 # from the same firmware state. That is what scripted runs and CI want.
 install -m 644 "$OVMF_VARS" "$vars"

@@ -1,0 +1,16 @@
+[package]
+name = "governor_kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "governor_kernel"
+path = "src/main.rs"
+# No std, so no test harness, as in the loader.
+test = false
+bench = false
+
+[dependencies]
+# None yet. The executor moves here in step 4.4.
