@@ -8,6 +8,8 @@
 // std only for the unit tests, which run on the host.
 #![cfg_attr(not(test), no_std)]
 
+pub mod controller;
+pub mod dispatch;
 pub mod lease;
 pub mod time;
 pub mod units;
