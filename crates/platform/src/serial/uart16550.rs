@@ -14,6 +14,11 @@ pub const COM1_BASE: u16 = 0x3F8;
 /// Divisor for 115200 baud with a PC UART's 1.8432 MHz clock.
 pub const BAUD_115200: u16 = 1;
 
+/// I/O bases of the four legacy COM ports, COM1 to COM4. COM1 and COM2 are
+/// fixed on a PC. COM3 and COM4 are only where firmware usually puts them;
+/// the box's firmware says where in its ACPI tables.
+pub const LEGACY_COM_BASES: [u16; 4] = [0x3F8, 0x2F8, 0x3E8, 0x2E8];
+
 // Register offsets. With LCR.DLAB set, offsets 0 and 1 hold the divisor.
 const THR: u8 = 0; // transmit holding register (write); divisor low byte with DLAB
 const IER: u8 = 1; // interrupt enable; divisor high byte with DLAB
@@ -21,6 +26,7 @@ const FCR: u8 = 2; // FIFO control (write)
 const LCR: u8 = 3; // line control
 const MCR: u8 = 4; // modem control
 const LSR: u8 = 5; // line status
+const SCR: u8 = 7; // scratch: a spare byte that does nothing to the UART
 
 const LCR_DLAB: u8 = 0x80; // divisor latch access
 const LCR_8N1: u8 = 0x03; // 8 data bits, no parity, 1 stop bit
@@ -98,4 +104,33 @@ impl<R: Registers> SerialPort for Uart16550<R> {
             self.regs.write(THR, byte);
         }
     }
+}
+
+/// Whether a 16550-compatible UART answers at I/O base `base`, by the scratch
+/// register test: a UART gives back what was written to its scratch register.
+///
+/// A port nothing answers reads as 0xFF on a PC, so two patterns that differ
+/// from that and from each other can't both come back by chance. The scratch
+/// register gets its old value back afterwards.
+///
+/// # Safety
+///
+/// `base` must be the first of eight I/O ports that belong to a 16550 or to
+/// nothing, as the legacy COM port addresses do on a PC. Only the scratch
+/// register is touched, and no driver uses it, so a UART in use isn't
+/// disturbed, even one a [`Uart16550`] is driving.
+pub unsafe fn responds(base: u16) -> bool {
+    let scratch = base + u16::from(SCR);
+    // SAFETY: a UART's scratch register or a port of nothing, per the
+    // contract above. The same goes for every access below.
+    let saved = unsafe { port::inb(scratch) };
+    let answers = [0x55, 0xAA].into_iter().all(|pattern| {
+        // SAFETY: as above.
+        unsafe { port::outb(scratch, pattern) };
+        // SAFETY: as above.
+        unsafe { port::inb(scratch) == pattern }
+    });
+    // SAFETY: as above.
+    unsafe { port::outb(scratch, saved) };
+    answers
 }

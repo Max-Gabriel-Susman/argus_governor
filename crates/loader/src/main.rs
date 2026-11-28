@@ -6,6 +6,9 @@
 //! directly, and end the QEMU run through isa-debug-exit.
 //! Milestone 3: hand COM1 to an Embassy task on a raw executor, which greets
 //! once more before the run ends.
+//! Hardware inventory: before the Embassy task, print what CPUID, the memory
+//! map, the UEFI configuration table and the legacy COM ports say about the
+//! machine, to compare QEMU with the box.
 //!
 //! With the `qemu` feature, as in `cargo run`, the run ends through QEMU's
 //! isa-debug-exit device. Without it, as on the real box, the loader halts.
@@ -13,6 +16,7 @@
 #![no_std]
 #![no_main]
 
+mod boot_info;
 mod executor;
 mod firmware_serial;
 mod halt;
@@ -24,8 +28,10 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use governor_platform::inventory;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
+use governor_proto::BootInfo;
 use uefi::prelude::*;
 
 use crate::firmware_serial::FirmwareSerial;
@@ -49,12 +55,14 @@ fn main() -> Status {
         Err(err) => uefi::println!("no serial port: {err}"),
     }
 
-    // 3. Leave the firmware. The memory map is what a kernel needs next; for
-    //    now it is only kept.
-    //
+    // 3. Leave the firmware. Where the ACPI tables start is in the UEFI
+    //    configuration table, read first, while boot services still run. The
+    //    memory map comes back from ExitBootServices.
+    let rsdp = boot_info::find_rsdp();
+
     // SAFETY: no protocol is open, nothing allocates, and nothing below uses
     // boot services. In particular, no more uefi::println!.
-    let _memory_map = unsafe { boot::exit_boot_services(None) };
+    let memory_map = unsafe { boot::exit_boot_services(None) };
 
     // The IDT still points at firmware handlers, in memory that is now ours.
     // EDK2-based firmware masks interrupts in ExitBootServices already; this
@@ -77,7 +85,16 @@ fn main() -> Status {
         "Hello from bare metal: boot services exited"
     );
 
-    // 5. An Embassy task. COM1 moves into it, and the executor runs until the
+    // 5. The hardware inventory, for comparing QEMU with the box line by line.
+    let info = BootInfo {
+        rsdp,
+        memory: boot_info::summarize(&memory_map),
+    };
+    // SAFETY: QEMU's q35 and the box are both PCs, where each legacy COM port
+    // address belongs to a 16550 or to nothing.
+    let _ = unsafe { inventory::report(&mut SerialWriter(&mut com1), &info) };
+
+    // 6. An Embassy task. COM1 moves into it, and the executor runs until the
     //    task says it has printed. unwrap() fails only if the task's pool,
     //    one slot by default, is already taken.
     executor::run(
@@ -85,7 +102,7 @@ fn main() -> Status {
         || HELLO_DONE.load(Ordering::Acquire),
     );
 
-    // 6. Report success to QEMU, or halt on the real box.
+    // 7. Report success to QEMU, or halt on the real box.
     finish()
 }
 

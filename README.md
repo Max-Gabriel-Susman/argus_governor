@@ -19,12 +19,13 @@ Development happens in QEMU first, on a q35 machine with OVMF firmware and a Gol
 | 3. Embassy hello | One Embassy task on a raw executor, spin-polled | Done |
 | 4.1 Build tool | `cargo xtask` builds the loader and an empty kernel for their own targets and lays out the ESP | Done |
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
-| H1 Hardware inventory | CPUID, the memory map, ACPI tables, PCI devices and COM ports printed over serial, to compare QEMU with the box | Next |
+| H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
+| H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Next |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the hardware inventory, so the box's first boot can be compared line by line with QEMU's. Then CI on every push, and a shared `no_std` core for leased dispatch, store-and-forward telemetry and Modbus, used by this node and by a Linux gateway on the same box.
+Next: the ACPI tables and a PCI scan, to finish the inventory before the box arrives. Then CI on every push, and a shared `no_std` core for leased dispatch, store-and-forward telemetry and Modbus, used by this node and by a Linux gateway on the same box.
 
 ## Target hardware
 
@@ -55,25 +56,30 @@ argus_governor/
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
 │   │   └── src/
 │   │       ├── main.rs
+│   │       ├── boot_info.rs        the RSDP and the memory map summary, from the firmware
 │   │       ├── executor.rs         raw Embassy executor: the __pender and the poll loop
 │   │       ├── firmware_serial.rs  SerialPort over the UEFI Serial I/O protocol
 │   │       ├── halt.rs             how the hardware image stops: cli; hlt
 │   │       ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
 │   │       └── qemu.rs             isa-debug-exit, in QEMU builds only (the `qemu` feature)
-│   └── platform/               governor_platform: hardware access, for the loader and the kernel
-│       └── src/
-│           ├── lib.rs
-│           ├── port.rs             x86 I/O port access
-│           ├── serial.rs           SerialPort trait and the write!/writeln! adapter
-│           └── serial/
-│               └── uart16550.rs    SerialPort over a 16550, registers behind a trait
+│   ├── platform/               governor_platform: hardware access, for the loader and the kernel
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── cpuid.rs            what CPUID says: vendor, model, feature flags, TSC leaf
+│   │       ├── inventory.rs        the hardware inventory printed at boot
+│   │       ├── port.rs             x86 I/O port access
+│   │       ├── serial.rs           SerialPort trait and the write!/writeln! adapter
+│   │       └── serial/
+│   │           └── uart16550.rs    SerialPort over a 16550, and the COM port probe
+│   └── proto/                  governor_proto: BootInfo, what the loader hands on
+│       └── src/lib.rs
 ├── scripts/
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 └── xtask/                      the build tool: builds both crates and lays out the ESPs
     └── src/main.rs
 ```
 
-`governor_platform` holds everything that drives hardware directly, so the kernel can use it after the kernel split. Its unit tests run on the host. `crates/proto`, for the boot information the loader hands on, comes with the hardware inventory.
+`governor_platform` holds everything that drives hardware directly, and `governor_proto` the plain data one stage hands to the next, so the kernel can use both after the kernel split. Their unit tests run on the host.
 
 ## Setup (Ubuntu)
 
@@ -105,26 +111,36 @@ There are two images, each with its own ESP:
 
 `scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`.
 
-Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host.
+Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host, and the unit tests run there too: `cargo test -p governor_platform -p governor_proto`.
 
-Expected output, without the firmware's terminal escape sequences (the sizes vary with the toolchain):
+Expected output of `cargo xtask run --tcg` with Ubuntu 22.04's QEMU 6.2, without the firmware's terminal escape sequences (sizes and addresses vary):
 
 ```text
 xtask: qemu ESP ready at target/boot/qemu/debug/esp
-  EFI/BOOT/BOOTX64.EFI         161280 bytes
-  EFI/governor/kernel.elf     1021032 bytes
+  EFI/BOOT/BOOTX64.EFI         238592 bytes
+  EFI/governor/kernel.elf     1021040 bytes
+qemu-run: TCG by request: every instruction is checked against Denverton-v2.
 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 Hello, Atom! (UEFI)
 Hello, Atom! (UEFI)
 Hello from bare metal: boot services exited
+inventory:
+  cpu: GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)
+  hypervisor: TCGTCGTCGTCG
+  has: sse4.2 popcnt movbe aes rdrand
+  lacks: sha rdseed avx avx2 fma bmi1 bmi2 lzcnt x2apic tsc-deadline invariant-tsc
+  tsc: CPUID 0x15: crystal 0 Hz, ratio 0/0, no frequency
+  memory: 8191 MiB of RAM, 8185 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 125 map entries
+  acpi: RSDP at 0x7fb7d014
+  com ports: 0x3f8 yes, 0x2f8 no, 0x3e8 no, 0x2e8 no
 Hello from an Embassy task
 qemu-run: PASS
 ```
 
-With `--tcg`, the script first prints `qemu-run: TCG by request: every instruction is checked against Denverton-v2.`
+`cargo run` prints the same without the `TCG by request` line, except that under KVM the inventory's hypervisor, feature and TSC lines differ, as [Hardware inventory](#hardware-inventory) describes.
 
-The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The fourth comes from an Embassy task that owns COM1 from then on. The kernel is on the ESP, but nothing loads it yet.
+The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers, and the inventory follows it. The fourth greeting comes from an Embassy task that owns COM1 from then on. The kernel is on the ESP, but nothing loads it yet.
 
 ### Exit status
 
@@ -138,6 +154,24 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 | is still running after `QEMU_TIMEOUT` seconds (default 60) | stopped, 124 | 124 |
 
 `QEMU_TIMEOUT=0 cargo run` waits forever, which is what you want when poking around the firmware by hand.
+
+## Hardware inventory
+
+After the bare-metal greeting, the loader prints what the machine says about itself, one subject per line, so the box's first boot can be compared line by line with a run in QEMU. The code is in `governor_platform::inventory`, where the kernel can use it too.
+
+| Line | Comes from | In QEMU | On the box, expected |
+| --- | --- | --- | --- |
+| `cpu` | CPUID leaves 0, 1 and 0x80000002 to 0x80000004 | `GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)` | `GenuineIntel, family 6, model 0x5c`, then `Intel(R) Atom(TM) Processor E3940 @ 1.60GHz` |
+| `hypervisor` | CPUID leaf 0x40000000, when leaf 1 says there is one | `KVMKVMKVM` under KVM, `TCGTCGTCGTCG` under TCG | `none` |
+| `has`, `lacks` | CPUID leaves 1, 7, 0x80000001 and 0x80000007 | the model's flags, minus what the accelerator can't provide | `sse4.2 popcnt movbe aes sha rdrand rdseed x2apic tsc-deadline invariant-tsc`, and none of the others |
+| `tsc` | CPUID leaf 0x15 | all zeros under TCG | a 19.2 MHz crystal, and the TSC at the 1.6 GHz base clock |
+| `memory` | the memory map ExitBootServices returns | 8191 MiB of RAM, ending at 0x280000000 | close to 8 GiB, part of it above 4 GiB |
+| `acpi` | the UEFI configuration table | the RSDP's address | the RSDP's address |
+| `com ports` | the scratch register test at 0x3F8, 0x2F8, 0x3E8 and 0x2E8 | `0x3f8` only | `0x3f8` and `0x2f8`, plus `0x3e8` and `0x2e8` if the firmware put COM3 and COM4 there |
+
+Under TCG, QEMU drops the model's tsc-deadline and x2apic flags, and QEMU 6.2 also sha and rdseed. Under KVM, a flag is missing only if KVM can't provide it on your CPU, and QEMU warns about that at startup. With this model, neither accelerator reports an invariant TSC.
+
+Free memory includes what boot services used, the firmware's stack among it, which the loader still runs on. The scratch register test reads and writes only register 7 of each UART, which no driver uses, so COM1 keeps working while the loader prints through it.
 
 ## On the box
 
@@ -154,7 +188,7 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
    ```
 
 4. Open the console on the dev box: `picocom -b 115200 /dev/ttyUSB0`, or `tio -b 115200 /dev/ttyUSB0`. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
-5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power-cycle it.
+5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. Compare the inventory with a QEMU run's, as [Hardware inventory](#hardware-inventory) describes. At the end the loader halts, and the box sits with the output on the terminal until you power-cycle it.
 6. Plug a cable into each I210 port and check for link.
 
 ## How it boots
@@ -163,8 +197,8 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk. The same disk holds `\EFI\governor\kernel.elf`, which a later step loads.
 3. The firmware loads the PE image and calls its entry point with the image handle and the system table. The uefi crate's `#[entry]` stores both, and `main` runs with boot services (console, protocols, memory allocation) available.
 4. `main` greets through the firmware: once on the console, once through the Serial I/O protocol, which it closes again.
-5. `main` calls ExitBootServices. The firmware stops its drivers and timer, boot-services memory becomes free, and only runtime services (time, variables, reset) remain. The loader masks interrupts, since the IDT still points at firmware handlers.
-6. From here only code in this repo drives the hardware. The loader programs COM1's 16550 from scratch and prints.
+5. `main` notes where the ACPI tables start, from the UEFI configuration table, then calls ExitBootServices, which returns the memory map. The firmware stops its drivers and timer, boot-services memory becomes free, and only runtime services (time, variables, reset) remain. The loader masks interrupts, since the IDT still points at firmware handlers.
+6. From here only code in this repo drives the hardware. The loader programs COM1's 16550 from scratch, greets, and prints the hardware inventory.
 7. COM1 moves into an Embassy task, spawned on a raw executor. The executor calls our `__pender` when the task is ready, and a loop polls it until the task reports that it has printed. With no interrupts configured, the loop spins rather than halting.
 8. The QEMU image writes the success code to isa-debug-exit. The hardware image halts with interrupts off.
 
@@ -278,7 +312,7 @@ Check that the cable is a null-modem one, that the adapter is `/dev/ttyUSB0` (`l
 
 ## Later
 
-- The hardware inventory over serial (H1, next).
+- The rest of the hardware inventory: the ACPI tables and a PCI scan (H1.2 and H1.3, next).
 - The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE. Then `cargo xtask usb` and `cargo xtask console`, and PXE from the dev box over a direct cable to one I210 port.
 - A time driver on the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET, wake-ups through the local APIC timer, and both 8259 PICs masked.
 - An I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later) or `e1000e` on older QEMU.

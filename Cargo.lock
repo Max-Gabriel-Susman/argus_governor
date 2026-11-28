@@ -166,12 +166,20 @@ version = "0.1.0"
 dependencies = [
  "embassy-executor",
  "governor_platform",
+ "governor_proto",
  "static_cell",
  "uefi",
 ]
 
 [[package]]
 name = "governor_platform"
+version = "0.1.0"
+dependencies = [
+ "governor_proto",
+]
+
+[[package]]
+name = "governor_proto"
 version = "0.1.0"
 
 [[package]]
