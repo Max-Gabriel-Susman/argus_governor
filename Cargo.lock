@@ -157,6 +157,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_core"
+version = "0.1.0"
+
+[[package]]
 name = "governor_kernel"
 version = "0.1.0"
 

@@ -7,7 +7,7 @@
 #   1. formatting (cargo fmt);
 #   2. lints, with warnings as errors (clippy): the host crates and their
 #      tests, the loader for UEFI with and without its qemu feature, and the
-#      kernel for bare metal;
+#      kernel and the core for bare metal;
 #   3. the unit tests, on the host;
 #   4. both images, debug and release;
 #   5. a static check that none of those builds contains an instruction the
@@ -61,6 +61,7 @@ cargo clippy --workspace --exclude governor_loader --exclude governor_kernel --a
 cargo clippy --package governor_loader --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi --features qemu -- -D warnings
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 
 step "Unit tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel

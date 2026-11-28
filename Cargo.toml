@@ -8,10 +8,20 @@
 #   crates/platform   hardware access, a library both of them use
 #   crates/proto      what the loader hands on: plain data the host side can use too
 #   xtask             the build tool, for the machine you build on
+#
+# The rest build for the machine you build on, and the core for bare metal too:
+#   crates/core       the site controller's logic, shared by the node and the gateway
 
 [workspace]
 resolver = "3"
-members = ["crates/loader", "crates/kernel", "crates/platform", "crates/proto", "xtask"]
+members = [
+    "crates/core",
+    "crates/loader",
+    "crates/kernel",
+    "crates/platform",
+    "crates/proto",
+    "xtask",
+]
 # Plain cargo commands only touch the xtask, the one crate built for this
 # machine. Its default command is run, so `cargo run` builds and boots.
 default-members = ["xtask"]

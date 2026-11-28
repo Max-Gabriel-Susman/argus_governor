@@ -28,14 +28,14 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
-| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | Planned |
+| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | In progress: leases done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | Planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the first boot on the box, when it arrives. Then a shared `no_std` core used by this node and by a Linux gateway, which runs on a separate Ubuntu machine and reaches the node over a serial cable.
+Next: the rest of the core (clamps to local limits, store-and-forward and property tests), and the first boot on the box when it arrives. Then a Linux gateway that uses the same core, runs on a separate Ubuntu machine and reaches the node over a serial cable.
 
 ## Target hardware
 
@@ -64,6 +64,12 @@ argus_governor/
 ├── rust-toolchain.toml         pinned stable toolchain plus both targets
 ├── deny.toml                   the dependency policy, checked by cargo deny
 ├── crates/
+│   ├── core/                   governor_core: the site controller's logic, without I/O
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── lease.rs            leases: permission to run at a setpoint, for a limited time
+│   │       ├── time.rs             Instant, from whatever monotonic clock the caller has
+│   │       └── units.rs            Watts
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
@@ -200,6 +206,17 @@ Run it before pushing. The scan is there because the xtask's guard only sees `ta
 The policy allows four licenses (Apache-2.0, MIT, MPL-2.0 and Unicode-3.0), bans the non-commercial `dnp3` and `rodbus` crates by name, fails on RustSec advisories, and accepts crates from crates.io only. A license joins the list deliberately, when a dependency needs it; the gateway's TLS will bring ISC, for example.
 
 CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
+
+## Leases
+
+The node only runs on a lease: permission to run at a setpoint, for a limited time. The primary host grants one and keeps renewing it while it wants the power. When the renewals stop, for whatever reason, the lease lapses and takes the setpoint with it. The rules, in `governor_core::lease`:
+
+- A lease names its issuer, and only the primary host's leases count.
+- It quotes the node's boot nonce, drawn fresh at every start, so a lease recorded before a restart can't be replayed after it.
+- Its sequence number must be above the last accepted one, so a lease that arrives late or twice can't take effect.
+- It carries a duration, not an expiry time. The node counts the duration from receipt on its own monotonic clock, so the machines' clocks never need to agree, and caps it, which bounds how long a delayed lease can keep the power on.
+
+A rejected lease changes nothing: the lease in force, if any, stays as it was. The core does no I/O and reads no clock. The caller passes the time in, so the same code runs on the node, in the gateway, and in unit tests on a made-up clock.
 
 ## Hardware inventory
 
