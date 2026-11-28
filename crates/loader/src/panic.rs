@@ -1,14 +1,14 @@
 //! The panic handler.
 //!
 //! It works with or without boot services, because it drives COM1 directly
-//! instead of going through the firmware. It prints the panic, then ends the
-//! QEMU run with the failure code, so a panic shows up in the serial log and
-//! as a failed `cargo run`.
+//! instead of going through the firmware. It prints the panic, then, in a QEMU
+//! build, ends the run with the failure code, so a panic shows up in the serial
+//! log and as a failed `cargo run`. On the real box it halts after printing.
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
-use crate::qemu::{self, ExitCode};
+use crate::halt;
 use crate::serial::SerialWriter;
 use crate::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 
@@ -20,10 +20,9 @@ fn panic(info: &PanicInfo) -> ! {
     let mut com1 = Uart16550::new(regs, BAUD_115200);
     let _ = writeln!(SerialWriter(&mut com1), "\npanic: {info}");
 
-    qemu::exit(ExitCode::Failure);
+    #[cfg(feature = "qemu")]
+    crate::qemu::exit(crate::qemu::ExitCode::Failure);
 
-    // No isa-debug-exit: stop here.
-    loop {
-        core::hint::spin_loop();
-    }
+    // On the real box, or under QEMU without isa-debug-exit: stop here.
+    halt::forever()
 }

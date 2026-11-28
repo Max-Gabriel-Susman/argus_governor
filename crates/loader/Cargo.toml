@@ -13,6 +13,12 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# For QEMU builds: end the run through QEMU's isa-debug-exit device, so the run
+# script gets an exit status. Without it the loader halts at the end, as a
+# build for the real box must. `cargo xtask` turns it on only for QEMU.
+qemu = []
+
 [dependencies]
 # No uefi features. src/panic.rs is the panic handler: the crate's own prints
 # through the firmware, which stops working after ExitBootServices.

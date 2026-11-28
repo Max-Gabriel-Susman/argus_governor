@@ -6,13 +6,18 @@
 //! directly, and end the QEMU run through isa-debug-exit.
 //! Milestone 3: hand COM1 to an Embassy task on a raw executor, which greets
 //! once more before the run ends.
+//!
+//! With the `qemu` feature, as in `cargo run`, the run ends through QEMU's
+//! isa-debug-exit device. Without it, as on the real box, the loader halts.
 
 #![no_std]
 #![no_main]
 
 mod executor;
+mod halt;
 mod panic;
 mod port;
+#[cfg(feature = "qemu")]
 mod qemu;
 mod serial;
 
@@ -21,9 +26,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use uefi::prelude::*;
-use uefi::runtime::ResetType;
 
-use crate::qemu::ExitCode;
 use crate::serial::SerialWriter;
 use crate::serial::firmware::FirmwareSerial;
 use crate::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
@@ -62,6 +65,8 @@ fn main() -> Status {
     unsafe { asm!("cli", options(nomem, nostack)) };
 
     // 4. COM1, driven directly: a 16550 at I/O port 0x3F8, 115200 8N1.
+    //    Uart16550::new programs every register it relies on, so the state the
+    //    firmware's serial console redirection left behind doesn't matter.
     //
     // SAFETY: the firmware's serial driver stopped with boot services. The
     // only other user of COM1 is the panic handler, which takes it over only
@@ -81,12 +86,25 @@ fn main() -> Status {
         || HELLO_DONE.load(Ordering::Acquire),
     );
 
-    // 6. Report success to the run script.
-    qemu::exit(ExitCode::Success);
+    // 6. Report success to QEMU, or halt on the real box.
+    finish()
+}
 
+/// Ends a successful run under QEMU: the success code goes to isa-debug-exit,
+/// and the run script turns it into exit status 0.
+#[cfg(feature = "qemu")]
+fn finish() -> ! {
+    qemu::exit(qemu::ExitCode::Success);
     // Only reached without isa-debug-exit. Runtime services survive
     // ExitBootServices, so the firmware can still power the machine off.
-    runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
+    runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None)
+}
+
+/// Ends a successful run on the real box, where nothing waits for a status:
+/// the output stays on the serial console, and the CPU halts.
+#[cfg(not(feature = "qemu"))]
+fn finish() -> ! {
+    halt::forever()
 }
 
 /// Set by `hello` once it has printed.

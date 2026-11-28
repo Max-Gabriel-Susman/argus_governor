@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
-# Boots an ESP directory in QEMU. `cargo xtask run` builds the loader and the
-# kernel, lays them out as an ESP, and calls this as
+# Boots an ESP directory in QEMU. `cargo run` builds the QEMU image, lays it
+# out as an ESP, and calls this as
 #
-#     scripts/qemu-run.sh <esp dir> [extra QEMU args...]
+#     scripts/qemu-run.sh [--tcg] <esp dir> [extra QEMU args...]
 #
 # It boots that directory the way a PC boots a USB stick, where UEFI loads
 # EFI/BOOT/BOOTX64.EFI when no boot entry says otherwise:
 #   1. makes a fresh, writable copy of the OVMF variable store next to it;
-#   2. starts QEMU on q35 with OVMF (no Secure Boot), the directory as a FAT
-#      drive, serial on this terminal, KVM when /dev/kvm is usable and TCG
-#      otherwise;
+#   2. starts QEMU on q35 with OVMF (no Secure Boot), a Goldmont CPU model like
+#      the target's Atom x5-E3940, 8 GiB of RAM, the directory as a FAT drive
+#      and serial on this terminal. It uses KVM when /dev/kvm is usable and
+#      TCG otherwise, or TCG regardless with --tcg;
 #   3. turns the loader's isa-debug-exit code into this script's exit status:
 #      0 for success, non-zero for anything else (table at the end).
 #
-# Firmware paths can be overridden: OVMF_CODE=... OVMF_VARS=... cargo xtask run
+# Firmware paths can be overridden: OVMF_CODE=... OVMF_VARS=... cargo run
 # A run still going after QEMU_TIMEOUT seconds (default 60) is stopped.
 # QEMU_TIMEOUT=0 waits forever, for poking around the firmware by hand.
 
 set -euo pipefail
 
-esp="${1:?usage: qemu-run.sh <esp dir> [extra QEMU args...]}"
+force_tcg=false
+if [[ "${1:-}" == "--tcg" ]]; then
+    force_tcg=true
+    shift
+fi
+esp="${1:?usage: qemu-run.sh [--tcg] <esp dir> [extra QEMU args...]}"
 shift
 
 esp="$(cd "$esp" && pwd)"
@@ -56,17 +62,17 @@ fi
 install -m 644 "$OVMF_VARS" "$vars"
 
 # ---- Accelerator and CPU ----------------------------------------------------
-# Skylake-Client-v4: AVX2 but no AVX-512, TSX or MPX. Every feature it exposes
-# is one the Atom x7425E (Gracemont) has too. See the README.
-cpu=Skylake-Client-v4
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+# Denverton-v2: QEMU's Goldmont-core Atom, the same core as the target's
+# x5-E3940, without MPX and MONITOR, which KVM hosts rarely provide. Like the
+# real chip it has no AVX, AVX2 or BMI. See the README.
+cpu=Denverton-v2
+if [[ "$force_tcg" == true ]]; then
+    accel=tcg
+    echo "qemu-run: TCG by request: every instruction is checked against $cpu." >&2
+elif [[ -r /dev/kvm && -w /dev/kvm ]]; then
     accel=kvm
 else
     accel=tcg
-    # TCG can't emulate a few of the model's features (pcid, x2apic, xsavec and
-    # others, depending on the QEMU version) and drops them either way.
-    # check=off only stops it printing a warning per feature per vCPU.
-    cpu+=",check=off"
     echo "qemu-run: /dev/kvm is not usable, so QEMU falls back to TCG (works, just slower)." >&2
     if [[ -e /dev/kvm ]]; then
         echo "  Fix: sudo usermod -aG kvm \"\$USER\", then log out and back in." >&2
@@ -75,18 +81,28 @@ else
         echo "  'sudo apt install cpu-checker && kvm-ok' reports what is missing." >&2
     fi
 fi
+if [[ "$accel" == tcg ]]; then
+    # TCG can't emulate a few of the model's features and drops them either
+    # way. check=off only stops it printing a warning per feature per vCPU.
+    cpu+=",check=off"
+fi
 
 # ---- QEMU -------------------------------------------------------------------
 # -nodefaults: no default VGA, NIC, CD-ROM or monitor. The VM has only what is
 # listed here, so the firmware never tries a PXE or DVD boot first, and the
 # boot log is the same on QEMU 6.2 (Ubuntu 22.04) and 8.2 (Ubuntu 24.04).
+# -smp 4 -m 8G: the box's four cores and 8 GB, so the guest has RAM above
+# 4 GiB, as the real box does. reserve=off maps the guest's RAM without
+# reserving it up front, so QEMU starts on hosts with less free memory than
+# that; the guest only ever touches what it uses.
 qemu_args=(
     -nodefaults
-    -machine q35
+    -machine "q35,memory-backend=ram"
     -accel "$accel"
     -cpu "$cpu"
     -smp 4
-    -m 512M
+    -m 8G
+    -object "memory-backend-ram,id=ram,size=8G,reserve=off"
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE"
     -drive "if=pflash,format=raw,unit=1,file=$vars"
     -drive "format=raw,file=fat:rw:$esp"

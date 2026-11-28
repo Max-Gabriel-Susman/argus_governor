@@ -33,11 +33,13 @@ pub unsafe fn outb(port: u16, value: u8) {
     }
 }
 
-/// Writes 32 bits to `port`.
+/// Writes 32 bits to `port`. Only QEMU builds need it so far, for
+/// isa-debug-exit.
 ///
 /// # Safety
 ///
 /// As for [`outb`].
+#[cfg(feature = "qemu")]
 pub unsafe fn outl(port: u16, value: u32) {
     // SAFETY: the caller owns the device; `out` touches no memory.
     unsafe {

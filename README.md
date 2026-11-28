@@ -1,6 +1,6 @@
 # argus_governor
 
-The edge node of Argus Cybernetics: a bare-metal Rust controller for the Intel Atom x7425E (AAEON UP Squared Pro 7000) that will turn decoded intent from the Argus pipeline into bounded commands for an industrial site.
+The edge node of Argus Cybernetics: a bare-metal Rust controller for the Intel Atom x5-E3940 in a Supermicro SYS-E100-9AP-IA, which will turn decoded intent from the Argus pipeline into bounded commands for an industrial site.
 
 There is no operating system on the node. The boot chain is:
 
@@ -8,7 +8,7 @@ There is no operating system on the node. The boot chain is:
 UEFI firmware → governor_loader (UEFI app, uefi crate) → Embassy application (x86_64-unknown-none)
 ```
 
-Development happens in QEMU first, on a q35 machine with OVMF firmware.
+Development happens in QEMU first, on a q35 machine with OVMF firmware and a Goldmont CPU model like the box's, then on the box itself.
 
 ## Status
 
@@ -18,11 +18,28 @@ Development happens in QEMU first, on a q35 machine with OVMF firmware.
 | 2. Off the firmware | Exit boot services, print through the 16550 UART directly, end QEMU through isa-debug-exit | Done |
 | 3. Embassy hello | One Embassy task on a raw executor, spin-polled | Done |
 | 4.1 Build tool | `cargo xtask` builds the loader and an empty kernel for their own targets and lays out the ESP | Done |
-| 4.2 Kernel loading | The loader reads `kernel.elf` from the ESP and loads it into memory | Planned |
+| H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
+| H1 Hardware inventory | CPUID, the memory map, ACPI tables, PCI devices and COM ports printed over serial, to compare QEMU with the box | Next |
+| 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: CI on every push. Then a shared `no_std` core for leased dispatch, store-and-forward telemetry and Modbus, used by this node and by a Linux gateway on the same board. Later: an IDT and the local APIC timer, a TSC-based `embassy-time` driver, and virtio-net.
+Next: the hardware inventory, so the box's first boot can be compared line by line with QEMU's. Then CI on every push, and a shared `no_std` core for leased dispatch, store-and-forward telemetry and Modbus, used by this node and by a Linux gateway on the same box.
+
+## Target hardware
+
+A Supermicro SYS-E100-9AP-IA, board A2SAN-E:
+
+| Part | Details |
+| --- | --- |
+| CPU | Intel Atom x5-E3940: an Apollo Lake SoC with four Goldmont cores, CPUID family 6, model 0x5C. SSE4.2, AES-NI, SHA-NI and RDRAND; no AVX, AVX2 or BMI |
+| RAM | 8 GB DDR3L, one SODIMM |
+| Serial | Four DB9 COM ports, legacy 16550s in a Nuvoton NCT6106D Super I/O. COM1 is at 0x3F8 (IRQ 4) and COM2 at 0x2F8 (IRQ 3), and either can be set to RS-232, RS-422 or RS-485 in the firmware setup. COM3 and COM4 are RS-232 only; their addresses come from the firmware (ACPI), not from constants here |
+| Ethernet | Two Intel I210-IT: igb family, with IEEE 1588 timestamping, Qav and LaunchTime |
+| Firmware | AMI UEFI with UEFI, legacy and dual boot modes, Secure Boot, PXE and serial console redirection |
+| TPM | TPM 2.0 on board |
+
+The console is a USB-to-RS-232 adapter (FTDI) and a DB9 null-modem cable from the dev box to COM1, at 115200 8N1. COM1 is the same kind of 16550, at the same port, as QEMU's, so the serial code is the same on both.
 
 ## Layout
 
@@ -39,20 +56,21 @@ argus_governor/
 │       └── src/
 │           ├── main.rs
 │           ├── executor.rs         raw Embassy executor: the __pender and the poll loop
-│           ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit
+│           ├── halt.rs             how the hardware image stops: cli; hlt
+│           ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
 │           ├── port.rs             x86 I/O port access
-│           ├── qemu.rs             isa-debug-exit codes
+│           ├── qemu.rs             isa-debug-exit, in QEMU builds only (the `qemu` feature)
 │           ├── serial.rs           SerialPort trait and the write!/writeln! adapter
 │           └── serial/
 │               ├── firmware.rs     SerialPort over the UEFI Serial I/O protocol
 │               └── uart16550.rs    SerialPort over a 16550, registers behind a trait
 ├── scripts/
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
-└── xtask/                      the build tool: builds both crates and lays out the ESP
+└── xtask/                      the build tool: builds both crates and lays out the ESPs
     └── src/main.rs
 ```
 
-`crates/proto`, for types shared by the loader, the kernel and the host side, comes with the handoff in step 4.3.
+Two more crates come with the hardware inventory (H1): `crates/platform`, for hardware access shared by the loader and the kernel, and `crates/proto`, for the boot information the loader hands on.
 
 ## Setup (Ubuntu)
 
@@ -63,23 +81,33 @@ rustup toolchain install 1.100.0 --profile minimal \
     --target x86_64-unknown-uefi,x86_64-unknown-none --component rustfmt,clippy
 ```
 
+For the box's serial console, also install `picocom` or `tio`.
+
 ## Build and run
 
 ```bash
-cargo run                    # build both crates, lay out the ESP, boot it in QEMU
+cargo run                    # build the QEMU image and boot it in QEMU, under KVM when available
+cargo xtask run --tcg        # the same under TCG: slower, but strict about instructions
 cargo xtask run --release    # the same, optimized
-cargo xtask build            # build and lay out the ESP, without booting
+cargo xtask build            # build both images, the QEMU one and the hardware one
 cargo xtask help             # the commands and options
 ```
 
-Cargo on stable builds for one target per invocation, and this workspace has two. So `cargo xtask`, an alias for the build tool in `xtask/`, runs cargo once per crate: the kernel for `x86_64-unknown-none`, the loader for `x86_64-unknown-uefi`. It copies the results into an ESP directory, `target/boot/<profile>/esp`, as `EFI/BOOT/BOOTX64.EFI` and `EFI/governor/kernel.elf`. `run` then hands that directory to `scripts/qemu-run.sh`, which puts a fresh writable copy of the OVMF variable store next to it, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`.
+Cargo on stable builds for one target per invocation, and this workspace has two. So `cargo xtask`, an alias for the build tool in `xtask/`, runs cargo once per crate: the kernel for `x86_64-unknown-none`, the loader for `x86_64-unknown-uefi`. It copies the results into an ESP directory, as `EFI/BOOT/BOOTX64.EFI` and `EFI/governor/kernel.elf`.
+
+There are two images, each with its own ESP:
+
+- `target/boot/qemu/<profile>/esp`: the loader's `qemu` feature is on, so a run ends by writing to QEMU's isa-debug-exit device. `run` builds this one and hands it to `scripts/qemu-run.sh`.
+- `target/boot/hardware/<profile>/esp`: no `qemu` feature, so the loader ends in a `cli; hlt` loop. This is the image for the box, where nothing waits for an exit status and port 0xF4 isn't QEMU's device.
+
+`scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`.
 
 Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host.
 
 Expected output, without the firmware's terminal escape sequences (the sizes vary with the toolchain):
 
 ```text
-xtask: ESP ready at target/boot/debug/esp
+xtask: qemu ESP ready at target/boot/qemu/debug/esp
   EFI/BOOT/BOOTX64.EFI         161280 bytes
   EFI/governor/kernel.elf     1021032 bytes
 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
@@ -91,11 +119,13 @@ Hello from an Embassy task
 qemu-run: PASS
 ```
 
-The first greeting goes to the UEFI console (ConOut), which OVMF routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The fourth comes from an Embassy task that owns COM1 from then on. The kernel is on the ESP, but nothing loads it yet.
+With `--tcg`, the script first prints `qemu-run: TCG by request: every instruction is checked against Denverton-v2.`
+
+The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The fourth comes from an Embassy task that owns COM1 from then on. The kernel is on the ESP, but nothing loads it yet.
 
 ### Exit status
 
-The loader ends the run by writing to QEMU's isa-debug-exit device at port `0xf4`. Writing `v` makes QEMU exit with `(v << 1) | 1`, and the script maps that to its own status:
+The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `0xf4`. Writing `v` makes QEMU exit with `(v << 1) | 1`, and the script maps that to its own status:
 
 | The guest | QEMU exits with | `cargo run` exits with |
 | --- | --- | --- |
@@ -106,16 +136,34 @@ The loader ends the run by writing to QEMU's isa-debug-exit device at port `0xf4
 
 `QEMU_TIMEOUT=0 cargo run` waits forever, which is what you want when poking around the firmware by hand.
 
+## On the box
+
+Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
+
+1. In setup, confirm the CPU is an Atom x5-E3940, 8 GB is detected and the TPM 2.0 is present.
+2. Set: boot mode UEFI; Secure Boot off, for development; console redirection on COM1 at 115200 8N1; COM1 in RS-232 mode at 3F8h/IRQ4; the watchdog off.
+3. Build the hardware image and copy it to a USB stick that is already FAT32-formatted and mounted. Nothing in this repo formats a stick or writes to a block device.
+
+   ```bash
+   cargo xtask build --release
+   cp -r target/boot/hardware/release/esp/EFI /media/$USER/<stick>/
+   sync
+   ```
+
+4. Open the console on the dev box: `picocom -b 115200 /dev/ttyUSB0`, or `tio -b 115200 /dev/ttyUSB0`. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
+5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power-cycle it.
+6. Plug a cable into each I210 port and check for link.
+
 ## How it boots
 
-1. QEMU starts OVMF from the read-only code flash. OVMF keeps its settings in the separate, writable variable flash.
-2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk. The same disk holds `\EFI\governor\kernel.elf`, which the loader will read in step 4.2.
-3. OVMF loads the PE image and calls its entry point with the image handle and the system table. The uefi crate's `#[entry]` stores both, and `main` runs with boot services (console, protocols, memory allocation) available.
+1. QEMU starts OVMF from the read-only code flash. OVMF keeps its settings in the separate, writable variable flash. On the box, the AMI firmware does the same from its own flash.
+2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk. The same disk holds `\EFI\governor\kernel.elf`, which a later step loads.
+3. The firmware loads the PE image and calls its entry point with the image handle and the system table. The uefi crate's `#[entry]` stores both, and `main` runs with boot services (console, protocols, memory allocation) available.
 4. `main` greets through the firmware: once on the console, once through the Serial I/O protocol, which it closes again.
 5. `main` calls ExitBootServices. The firmware stops its drivers and timer, boot-services memory becomes free, and only runtime services (time, variables, reset) remain. The loader masks interrupts, since the IDT still points at firmware handlers.
-6. From here only code in this repo drives the hardware. The loader programs COM1's 16550 itself and prints.
+6. From here only code in this repo drives the hardware. The loader programs COM1's 16550 from scratch and prints.
 7. COM1 moves into an Embassy task, spawned on a raw executor. The executor calls our `__pender` when the task is ready, and a loop polls it until the task reports that it has printed. With no interrupts configured, the loop spins rather than halting.
-8. The loader writes the success code to isa-debug-exit.
+8. The QEMU image writes the success code to isa-debug-exit. The hardware image halts with interrupts off.
 
 ## Embassy without a platform
 
@@ -123,29 +171,39 @@ The loader ends the run by writing to QEMU's isa-debug-exit device at port `0xf4
 
 ## QEMU settings
 
-- `-machine q35`: a PCIe chipset with memory-mapped PCI configuration space, which virtio-drivers will need.
+- `-machine q35`: a PCIe chipset with memory-mapped PCI configuration space.
 - OVMF from Ubuntu's `ovmf` package: `OVMF_CODE_4M.fd` (the build without Secure Boot), read-only, plus a writable copy of `OVMF_VARS_4M.fd`. If the 4M pair is missing, the script uses the 2 MB `OVMF_CODE.fd` and `OVMF_VARS.fd`. Check your names with `dpkg -L ovmf | grep -E 'OVMF_(CODE|VARS)'` and override with `OVMF_CODE=... OVMF_VARS=... cargo run`.
-- `-accel kvm` when `/dev/kvm` is readable and writable, TCG otherwise.
-- `-smp 4 -m 512M`: four cores, like the x7425E. Only the first one runs our code so far.
-- `-nodefaults`: no default VGA, NIC, CD-ROM or monitor, so the VM has only the devices the script lists. The firmware never tries a PXE or DVD boot first, and the boot log is the same on QEMU 6.2 and 8.2. virtio-net gets added explicitly later.
+- `-accel kvm` when `/dev/kvm` is readable and writable, TCG otherwise, and TCG regardless with `--tcg`.
+- `-cpu Denverton-v2`: QEMU's Goldmont model, below.
+- `-smp 4 -m 8G`: the box's four cores and 8 GB. QEMU puts 2 GiB of it below 4 GiB and 6 GiB above, so the guest has memory above 4 GiB, as the box does. The RAM is mapped with `reserve=off`, so QEMU starts even on a host with less free memory than that; the guest only touches what it uses. Only the first core runs our code so far.
+- `-nodefaults`: no default VGA, NIC, CD-ROM or monitor, so the VM has only the devices the script lists. The firmware never tries a PXE or DVD boot first, and the boot log is the same on QEMU 6.2 and 8.2.
 - `-display none -serial stdio -no-reboot`: COM1 on the terminal, and any reset, including a triple fault, ends QEMU instead of looping.
-- `-device isa-debug-exit,iobase=0xf4,iosize=0x04`: lets the guest end QEMU with a status it picks, as in the table above.
+- `-device isa-debug-exit,iobase=0xf4,iosize=0x04`: lets the QEMU image end QEMU with a status it picks, as in the table above.
 
-### CPU model: `Skylake-Client-v4`
+### CPU model: `Denverton-v2`
 
-The x7425E's Gracemont cores support AVX2, FMA, BMI1/2, ADX, RDSEED, SHA, GFNI, VAES and AVX-VNNI, but not AVX-512, TSX or MPX. The guest should only see features from that set, so anything that runs in QEMU also runs on the board. `-cpu host` and `-cpu max` fail that test on any host with AVX-512.
+QEMU has no Apollo Lake model, but `Denverton`, its model of the Atom C3000, uses the same Goldmont core as the x5-E3940. Expanded with QEMU's own `query-cpu-model-expansion`, `Denverton-v2` is family 6, model 0x5F, with SSE4.2, AES-NI, SHA-NI, RDRAND, RDSEED, MOVBE and POPCNT, and without AVX, AVX2, FMA, BMI1, BMI2 or LZCNT, the same in QEMU 6.2 and 8.2. The real E3940 reports model 0x5C. The model also doesn't advertise an invariant TSC, which the real chip has.
 
-`Skylake-Client-v4` is the newest Intel model in `qemu-system-x86_64 -cpu help` that passes:
+Version 2 turns off MPX and MONITOR, which KVM hosts rarely provide, so KVM runs don't warn about them. The versioned name pins the model; the bare `Denverton` alias can change with the machine type. `-cpu host` and `-cpu max` would hand the guest the dev box's AVX2 and BMI, so they're never used.
 
-- Every feature it exposes (AVX2, FMA, BMI1/2, ADX, RDSEED, XSAVEC/XSAVES, SMEP/SMAP, INVPCID and the baseline ones) is in the CPU flags of an Alder Lake-N part.
-- Version 3 and later turn TSX off, and the model has no MPX.
-- QEMU 6.2 (Ubuntu 22.04) and 8.2 (Ubuntu 24.04) define it identically. The versioned name pins it; the bare `Skylake-Client` alias can change with the machine type.
+KVM and TCG check different things:
 
-Rejected: Icelake-Server, Cascadelake-Server, Cooperlake, SapphireRapids and GraniteRapids (AVX-512); SierraForest (newer E-core instructions such as AVX-IFMA and CMPCCXADD); Snowridge (CLDEMOTE, which Gracemont lacks, and no AVX); Denverton (a safe subset, but it stops at SSE4.2). The model under-approximates the real chip, which is the safe direction.
+- **KVM**, the default, runs guest code on the host CPU. The guest sees the model's CPUID, but an instruction the model lacks still runs if the host has it. A stray BMI or AVX instruction passes under KVM on a modern host, then faults with #UD on the box.
+- **TCG**, with `--tcg`, decodes every instruction itself and raises #UD for extensions the model lacks. It's slower, but it's the run that says whether code will run on Goldmont, so use it before trusting a change on the box.
 
-The Rust target's default CPU features are left alone. `x86_64-unknown-uefi` compiles with soft-float and no SSE, so the code itself uses no SIMD at all.
+TCG also can't emulate a few of the model's features and drops them: TSC-deadline mode, x2APIC, XSAVEC and some speculation-control bits in both versions, plus SHA-NI and RDSEED in 22.04's QEMU 6.2. The script adds `check=off` under TCG, so QEMU doesn't print one warning per feature per core.
 
-Under TCG, QEMU can't emulate some of the model's features (PCID, x2APIC, XSAVEC and others, depending on the version) and drops them. The script adds `check=off` in that case, so QEMU doesn't print one warning per feature per core.
+### Code generation
+
+Both targets compile for baseline x86-64 with soft float: `x86_64-unknown-uefi` without SSE, `x86_64-unknown-none` without any SIMD. Nothing in the repo sets a target CPU, and nothing should set `-C target-cpu=native`. SIMD would stay off because of the targets' soft-float settings, but the compiler could still use the dev box's scalar extensions, such as BMI1, BMI2 and LZCNT, which fault on the E3940. If a target CPU is ever needed, `goldmont` is the highest allowed. The xtask refuses `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` that ask for anything newer. It can't see Cargo config files, so keep `rustflags` with a `target-cpu` out of `~/.cargo/config.toml`.
+
+## Rules for bare-metal code
+
+- Build for baseline x86-64, or Goldmont at most, and run `cargo xtask run --tcg` before trusting a change on the box.
+- After ExitBootServices, program every device in use from scratch. Don't rely on the state the firmware left, its serial console redirection included. The 16550 driver already works this way.
+- Before the loader waits for anything inside boot services, a key press for example, call `SetWatchdogTimer(0)`. UEFI arms a five-minute watchdog before it starts a boot option, and resets the machine when it fires. The loader doesn't wait anywhere yet.
+- Take the addresses of COM3 and COM4 from the firmware (ACPI). Only COM1 at 0x3F8 and COM2 at 0x2F8 are fixed.
+- Once code touches memory-mapped devices (the local APIC, the I/O APIC, the HPET, PCIe configuration space, the I210s, the TPM), stop relying on the firmware's page tables. Build an identity map covering RAM and those regions, with the devices mapped uncached. OVMF and the box's AMI firmware lay memory out differently, and code that only works with OVMF's layout will fault on the box.
 
 ## Troubleshooting
 
@@ -161,6 +219,9 @@ Run `rustup target add x86_64-unknown-uefi x86_64-unknown-none --toolchain 1.100
 **`error: unwinding panics are not supported without std`, from rust-analyzer or a plain `cargo check`**
 Those check every crate for the host, where panics unwind by default. Keep the two `[profile]` sections in `Cargo.toml`, which set `panic = "abort"`.
 
+**`xtask: RUSTFLAGS asks for target-cpu=...`**
+Your environment sets a target CPU newer than Goldmont, often exported for other projects. Unset it for this repo, for example `env -u RUSTFLAGS cargo run`, or set it to `goldmont`.
+
 **`cargo run --release` still boots the unoptimized build**
 A `--release` before the `--` belongs to cargo, so it optimizes the build tool, not the firmware. Use `cargo xtask run --release`.
 
@@ -169,6 +230,12 @@ After `cargo run --`, the arguments go to the build tool, which only passes on w
 
 **`qemu-run: ... has no EFI/BOOT/BOOTX64.EFI`**
 `scripts/qemu-run.sh` was given a directory that isn't a built ESP. Run it through `cargo run`, or run `cargo xtask build` first.
+
+**`!!!! X64 Exception Type - 06(#UD - Invalid Opcode)` under `--tcg`, then a timeout**
+The code used an instruction the Goldmont model lacks, and the firmware's exception handler printed the registers. The line starting `!!!! Find image based on IP` names the image; RIP minus its ImageBase is the offset into it. Under KVM the same code can pass, because the host CPU runs the instruction.
+
+**The hardware image in QEMU ends with `no result after 60 s`**
+That's expected: it halts instead of writing to isa-debug-exit. Use `cargo run` for the QEMU image, or watch the hardware image with `QEMU_TIMEOUT=0 scripts/qemu-run.sh target/boot/hardware/debug/esp`.
 
 **No output for a few seconds**
 That's normal under TCG, where the firmware takes a few seconds to reach the boot manager.
@@ -195,17 +262,24 @@ The executor calls a function named `__pender` that the program has to export. I
 The loader isn't at `EFI/BOOT/BOOTX64.EFI` on the drive. Run `QEMU_TIMEOUT=0 cargo xtask run`, then at the shell type `fs0:` and `ls EFI\BOOT` to see what is there. Ctrl-C quits QEMU.
 
 **`BdsDxe: failed to load Boot0001 ... Access Denied`, then `No bootable option or device was found`**
-Secure Boot is on, so the firmware refuses the unsigned loader. A `secboot` code file or the `.ms` or `snakeoil` variable store was used. Use `OVMF_CODE_4M.fd` with `OVMF_VARS_4M.fd`. On the real board, turn Secure Boot off in the firmware setup.
+Secure Boot is on, so the firmware refuses the unsigned loader. A `secboot` code file or the `.ms` or `snakeoil` variable store was used. Use `OVMF_CODE_4M.fd` with `OVMF_VARS_4M.fd`. On the box, turn Secure Boot off in setup.
 
 **`qemu-run: /dev/kvm is not usable`**
 If `/dev/kvm` exists, run `sudo usermod -aG kvm "$USER"`, log out and back in, and check with `groups`. If it doesn't exist, enable VT-x in the PC's firmware setup. `kvm-ok` from the `cpu-checker` package tells you which. TCG works in the meantime.
 
 **`warning: host doesn't support requested feature: ...` under KVM**
-The host CPU lacks one of the model's features, and QEMU drops it. That's harmless here.
+The host CPU lacks one of the model's features, SHA-NI on older Intel CPUs for example, and QEMU drops it under KVM. That's harmless here: the code uses none of them, and `--tcg` is the strict test anyway.
+
+**On the box: nothing on the serial terminal**
+Check that the cable is a null-modem one, that the adapter is `/dev/ttyUSB0` (`ls /dev/ttyUSB*`), that the terminal is at 115200 8N1, and that setup has console redirection on COM1 and COM1 in RS-232 mode.
 
 ## Later
 
-The same `BOOTX64.EFI` will boot the UP Squared Pro 7000 from a FAT32 USB stick, at `EFI/BOOT/BOOTX64.EFI`, with its console on the board's UART header at 115200 baud. There, isa-debug-exit doesn't exist, and the serial driver may need a memory-mapped `Registers` implementation instead of `PortIo`.
+- The hardware inventory over serial (H1, next).
+- The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE. Then `cargo xtask usb` and `cargo xtask console`, and PXE from the dev box over a direct cable to one I210 port.
+- A time driver on the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET, wake-ups through the local APIC timer, and both 8259 PICs masked.
+- An I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later) or `e1000e` on older QEMU.
+- RS-485 on COM2, and the TPM 2.0 through the firmware's EFI_TCG2 protocol first.
 
 ## License
 

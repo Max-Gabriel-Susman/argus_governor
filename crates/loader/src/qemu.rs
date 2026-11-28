@@ -4,6 +4,9 @@
 //! guest writes `value` there, QEMU exits with status `(value << 1) | 1`, so
 //! the two codes below become exit statuses 33 and 35. The script turns 33
 //! into 0 and everything else into a failure.
+//!
+//! Built only with the `qemu` feature. The real box has no such device, so
+//! the hardware image halts instead.
 
 use crate::port;
 
@@ -25,7 +28,8 @@ pub enum ExitCode {
 /// Returns only when there is no isa-debug-exit device, which is why callers
 /// follow it with their own way of stopping.
 pub fn exit(code: ExitCode) {
-    // SAFETY: this loader only runs under QEMU so far, where the run script
-    // puts isa-debug-exit on this port. Board bring-up replaces this call.
+    // SAFETY: this module exists only with the `qemu` feature, which the
+    // xtask turns on only for QEMU, where the run script puts isa-debug-exit
+    // on this port.
     unsafe { port::outl(ISA_DEBUG_EXIT, code as u32) };
 }

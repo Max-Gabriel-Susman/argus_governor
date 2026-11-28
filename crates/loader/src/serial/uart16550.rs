@@ -1,9 +1,9 @@
 //! A 16550-compatible UART, driven directly.
 //!
 //! The driver only needs to read and write the UART's eight registers. How it
-//! reaches them is a separate [`Registers`] implementation: [`PortIo`] for a
-//! PC's COM1 at I/O port 0x3F8, and later a memory-mapped one if the board's
-//! UART header is wired to a SoC UART instead.
+//! reaches them is a separate [`Registers`] implementation. [`PortIo`] covers
+//! COM ports at I/O ports: QEMU's, and the Supermicro box's, where a Super I/O
+//! chip provides legacy 16550s with COM1 at 0x3F8 and COM2 at 0x2F8.
 
 use super::SerialPort;
 use crate::port;
@@ -25,7 +25,7 @@ const LSR: u8 = 5; // line status
 const LCR_DLAB: u8 = 0x80; // divisor latch access
 const LCR_8N1: u8 = 0x03; // 8 data bits, no parity, 1 stop bit
 const FCR_ENABLE_AND_CLEAR: u8 = 0xC7; // FIFOs on, both cleared, 14-byte RX trigger
-const MCR_DTR_RTS: u8 = 0x03;
+const MCR_DTR_RTS: u8 = 0x03; // OUT2 stays off: on a PC it gates the UART's IRQ line
 const LSR_THR_EMPTY: u8 = 0x20; // the UART can take another byte
 
 /// How the driver reaches the UART's registers, numbered 0 to 7.
@@ -67,8 +67,13 @@ pub struct Uart16550<R: Registers> {
 }
 
 impl<R: Registers> Uart16550<R> {
-    /// Programs the UART. `divisor` is the UART clock divided by 16 × baud,
-    /// so [`BAUD_115200`] for a PC's COM1.
+    /// Programs the UART from scratch. `divisor` is the UART clock divided by
+    /// 16 × baud, so [`BAUD_115200`] for a PC's COM ports.
+    ///
+    /// Every register the driver relies on is written, so whatever state the
+    /// firmware left behind doesn't matter, its serial console redirection
+    /// included. Afterwards: interrupts off, 8N1 at the given baud, FIFOs on
+    /// and cleared, DTR and RTS on, OUT2 off.
     pub fn new(mut regs: R, divisor: u16) -> Self {
         let [divisor_low, divisor_high] = divisor.to_le_bytes();
         regs.write(IER, 0x00); // no interrupts: transmit is polled
