@@ -8,7 +8,7 @@
 //! Built only with the `qemu` feature. The real box has no such device, so
 //! the hardware image halts instead.
 
-use crate::port;
+use governor_platform::port;
 
 /// I/O port of the isa-debug-exit device (`iobase=0xf4` in the run script).
 const ISA_DEBUG_EXIT: u16 = 0xF4;

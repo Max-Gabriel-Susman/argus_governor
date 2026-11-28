@@ -25,3 +25,4 @@ qemu = []
 uefi = { workspace = true }
 embassy-executor = { workspace = true }
 static_cell = { workspace = true }
+governor_platform = { workspace = true }

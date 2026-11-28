@@ -165,9 +165,14 @@ name = "governor_loader"
 version = "0.1.0"
 dependencies = [
  "embassy-executor",
+ "governor_platform",
  "static_cell",
  "uefi",
 ]
+
+[[package]]
+name = "governor_platform"
+version = "0.1.0"
 
 [[package]]
 name = "ident_case"

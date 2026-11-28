@@ -14,22 +14,21 @@
 #![no_main]
 
 mod executor;
+mod firmware_serial;
 mod halt;
 mod panic;
-mod port;
 #[cfg(feature = "qemu")]
 mod qemu;
-mod serial;
 
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use governor_platform::serial::SerialWriter;
+use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use uefi::prelude::*;
 
-use crate::serial::SerialWriter;
-use crate::serial::firmware::FirmwareSerial;
-use crate::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
+use crate::firmware_serial::FirmwareSerial;
 
 const GREETING: &str = "Hello, Atom! (UEFI)";
 

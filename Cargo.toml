@@ -1,16 +1,18 @@
 # argus_governor: a bare-metal Rust edge node for the Intel Atom x5-E3940
 # (Supermicro SYS-E100-9AP-IA).
 #
-# Each crate builds for its own target, through `cargo xtask` (see xtask/):
-#   crates/loader   the UEFI application (x86_64-unknown-uefi), booted as BOOTX64.EFI
-#   crates/kernel   the Embassy application (x86_64-unknown-none), EFI/governor/kernel.elf
-#   xtask           the build tool, for the machine you build on
+# The loader and the kernel build for their own targets, through `cargo xtask`
+# (see xtask/):
+#   crates/loader     the UEFI application (x86_64-unknown-uefi), booted as BOOTX64.EFI
+#   crates/kernel     the Embassy application (x86_64-unknown-none), EFI/governor/kernel.elf
+#   crates/platform   hardware access, a library both of them use
+#   xtask             the build tool, for the machine you build on
 # Planned:
-#   crates/proto    types shared by the loader, the kernel and the host side
+#   crates/proto      types shared by the loader, the kernel and the host side
 
 [workspace]
 resolver = "3"
-members = ["crates/loader", "crates/kernel", "xtask"]
+members = ["crates/loader", "crates/kernel", "crates/platform", "xtask"]
 # Plain cargo commands only touch the xtask, the one crate built for this
 # machine. Its default command is run, so `cargo run` builds and boots.
 default-members = ["xtask"]
@@ -37,3 +39,5 @@ uefi = "=0.41.0"
 # No platform-* feature: the loader supplies its own pender and run loop.
 embassy-executor = { version = "=0.10.0", default-features = false }
 static_cell = "=2.1.1"
+# The workspace's own crates.
+governor_platform = { path = "crates/platform" }

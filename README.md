@@ -52,17 +52,20 @@ argus_governor/
 ├── crates/
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
-│   └── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
+│   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
+│   │   └── src/
+│   │       ├── main.rs
+│   │       ├── executor.rs         raw Embassy executor: the __pender and the poll loop
+│   │       ├── firmware_serial.rs  SerialPort over the UEFI Serial I/O protocol
+│   │       ├── halt.rs             how the hardware image stops: cli; hlt
+│   │       ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
+│   │       └── qemu.rs             isa-debug-exit, in QEMU builds only (the `qemu` feature)
+│   └── platform/               governor_platform: hardware access, for the loader and the kernel
 │       └── src/
-│           ├── main.rs
-│           ├── executor.rs         raw Embassy executor: the __pender and the poll loop
-│           ├── halt.rs             how the hardware image stops: cli; hlt
-│           ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
+│           ├── lib.rs
 │           ├── port.rs             x86 I/O port access
-│           ├── qemu.rs             isa-debug-exit, in QEMU builds only (the `qemu` feature)
 │           ├── serial.rs           SerialPort trait and the write!/writeln! adapter
 │           └── serial/
-│               ├── firmware.rs     SerialPort over the UEFI Serial I/O protocol
 │               └── uart16550.rs    SerialPort over a 16550, registers behind a trait
 ├── scripts/
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
@@ -70,7 +73,7 @@ argus_governor/
     └── src/main.rs
 ```
 
-Two more crates come with the hardware inventory (H1): `crates/platform`, for hardware access shared by the loader and the kernel, and `crates/proto`, for the boot information the loader hands on.
+`governor_platform` holds everything that drives hardware directly, so the kernel can use it after the kernel split. Its unit tests run on the host. `crates/proto`, for the boot information the loader hands on, comes with the hardware inventory.
 
 ## Setup (Ubuntu)
 

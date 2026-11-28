@@ -1,0 +1,12 @@
+//! governor_platform: the node's hardware access, shared by the loader and,
+//! after the kernel split, the kernel.
+//!
+//! Nothing here goes through the firmware, so all of it works before and
+//! after ExitBootServices. It builds for any x86-64 target: the loader's, the
+//! kernel's, and the host's, where its unit tests run.
+
+// std only for the unit tests, which run on the host.
+#![cfg_attr(not(test), no_std)]
+
+pub mod port;
+pub mod serial;

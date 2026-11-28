@@ -3,14 +3,12 @@
 //! Everything that prints over serial goes through [`SerialPort`], so the
 //! backend can change without touching the code that prints:
 //!
-//! - [`firmware::FirmwareSerial`]: the firmware's Serial I/O protocol. Only
-//!   valid while boot services are running.
 //! - [`uart16550::Uart16550`]: a 16550 UART driven directly, with or without
 //!   boot services. Its registers come through a [`uart16550::Registers`]
-//!   implementation: I/O ports for COM1 at 0x3F8 now, memory-mapped later if
-//!   the board's header turns out to need it.
+//!   implementation, so far I/O ports, as on the box's COM ports.
+//! - The loader's `FirmwareSerial`: the firmware's Serial I/O protocol, only
+//!   valid while boot services are running.
 
-pub mod firmware;
 pub mod uart16550;
 
 use core::fmt;

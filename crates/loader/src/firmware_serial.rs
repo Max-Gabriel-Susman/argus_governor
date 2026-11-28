@@ -1,11 +1,11 @@
 //! Serial output through the firmware's Serial I/O protocol.
 
+use governor_platform::serial::SerialPort;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::serial::Serial;
 
-use super::SerialPort;
-
-/// The first serial port the firmware knows about: COM1 on QEMU's q35.
+/// The first serial port the firmware lists: COM1 under QEMU, and normally on
+/// the box too.
 ///
 /// Boot services only. Drop it before exiting them, because dropping it
 /// closes the protocol, and closing is itself a boot service.

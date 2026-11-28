@@ -8,9 +8,10 @@
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
+use governor_platform::serial::SerialWriter;
+use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
+
 use crate::halt;
-use crate::serial::SerialWriter;
-use crate::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
