@@ -56,6 +56,11 @@ impl Controller {
     pub fn lease_status(&self, now: Instant) -> LeaseStatus {
         self.leases.status(now)
     }
+
+    /// See [`Leases::last_sequence`].
+    pub fn last_lease_sequence(&self) -> Option<u32> {
+        self.leases.last_sequence()
+    }
 }
 
 #[cfg(test)]

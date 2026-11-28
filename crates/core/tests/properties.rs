@@ -181,6 +181,7 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                 }
                 // What the node reports upward agrees with the rules.
                 prop_assert_eq!(controller.lease_status(now), model.status(now));
+                prop_assert_eq!(controller.last_lease_sequence(), model.last_sequence);
             }
             ControlEvent::Step { wait_ms, soc } => {
                 now_ms += wait_ms;

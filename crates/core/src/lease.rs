@@ -112,6 +112,12 @@ impl Leases {
         self.boot_nonce
     }
 
+    /// The sequence number of the last lease accepted, if any, to report
+    /// upward, so a host that restarted carries on above it.
+    pub fn last_sequence(&self) -> Option<u32> {
+        self.last_sequence
+    }
+
     /// Takes a lease that arrived at `now`. If it's accepted, it replaces the
     /// lease in force, and the result says when it expires.
     pub fn offer(&mut self, lease: &Lease, now: Instant) -> Result<Instant, Rejected> {

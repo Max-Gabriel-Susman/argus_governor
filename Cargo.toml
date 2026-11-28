@@ -11,15 +11,21 @@
 #
 # The rest build for the machine you build on, and the core for bare metal too:
 #   crates/core       the site controller's logic, shared by the node and the gateway
+#   crates/gateway    governor_gateway, the Linux service at the site
+#   crates/uplink     the messages between the site and the primary host
+#   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
 resolver = "3"
 members = [
     "crates/core",
+    "crates/gateway",
     "crates/loader",
     "crates/kernel",
     "crates/platform",
     "crates/proto",
+    "crates/uplink",
+    "sim/upstream",
     "xtask",
 ]
 # Plain cargo commands only touch the xtask, the one crate built for this
@@ -51,6 +57,15 @@ static_cell = "=2.1.1"
 # For the core's property tests. Without the default features, which add
 # process forking and timeouts that the tests don't use.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+# For the gateway and the stand-in host, which run on Linux.
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+getrandom = "=0.4.3"
 # The workspace's own crates.
+governor_core = { path = "crates/core" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }
+governor_uplink = { path = "crates/uplink" }
