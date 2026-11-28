@@ -28,14 +28,14 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
-| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | In progress: leases and limits done |
+| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | In progress: leases, limits and store-and-forward done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | Planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the rest of the core (store-and-forward and property tests), and the first boot on the box when it arrives. Then a Linux gateway that uses the same core, runs on a separate Ubuntu machine and reaches the node over a serial cable.
+Next: property tests for the core's two promises, and the first boot on the box when it arrives. Then a Linux gateway that uses the same core, runs on a separate Ubuntu machine and reaches the node over a serial cable.
 
 ## Target hardware
 
@@ -70,6 +70,8 @@ argus_governor/
 │   │       ├── controller.rs       the front door: leases in, the battery's output out
 │   │       ├── dispatch.rs         the battery's limits, and the ramp toward the target
 │   │       ├── lease.rs            leases: permission to run at a setpoint, for a limited time
+│   │       ├── outbox.rs           store-and-forward: telemetry kept until acknowledged
+│   │       ├── ring.rs             records in RAM, without an allocator
 │   │       ├── time.rs             Instant, from whatever monotonic clock the caller has
 │   │       └── units.rs            Watts, and Soc for the state of charge
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
@@ -223,6 +225,12 @@ A rejected lease changes nothing: the lease in force, if any, stays as it was.
 The setpoint then goes through the battery's limits, in `governor_core::dispatch`. It's held to the power ratings; there's no discharging at or below the state-of-charge floor and no charging at or above the ceiling; and without a lease, or without a known state of charge, the target is 0 W. The output moves toward the target no faster than the ramp limit, so a lapsed lease ramps the battery down to 0 W at the fastest rate allowed instead of dropping it at once. The limits come with the node's image, and nothing that arrives over a link changes them, so even a forged lease can't command more than they allow. `governor_core::controller` puts the two together: leases in, the battery's output out.
 
 The core does no I/O and reads no clock. The caller passes the time in, so the same code runs on the node, in the gateway, and in unit tests on a made-up clock.
+
+## Store-and-forward
+
+Telemetry is kept until the primary host acknowledges it, in `governor_core::outbox`. Every record gets the next sequence number when it's recorded, and stays stored until the host acknowledges that sequence or a later one. Records go out oldest first. After a reconnect, everything unacknowledged goes out again, marked as a replay, and the host drops what it already has by sequence number. That's at-least-once delivery: a record can arrive twice, but no stored record is lost.
+
+Two guards keep a bad acknowledgment from losing data: an ack below one already taken changes nothing, and an ack above anything sent only reaches as far as what was sent. Sequence numbers never repeat, even after every record has been deleted, because the storage keeps the last one used. Where the records live is up to the storage: `governor_core::ring` keeps a fixed number in RAM without an allocator, and the gateway will keep them in SQLite. A full store refuses new records and counts them as dropped, rather than dropping any it already holds.
 
 ## Hardware inventory
 

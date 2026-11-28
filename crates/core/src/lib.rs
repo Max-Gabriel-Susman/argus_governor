@@ -11,5 +11,7 @@
 pub mod controller;
 pub mod dispatch;
 pub mod lease;
+pub mod outbox;
+pub mod ring;
 pub mod time;
 pub mod units;
