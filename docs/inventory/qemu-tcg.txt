@@ -1,0 +1,9 @@
+inventory:
+  cpu: GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)
+  hypervisor: TCGTCGTCGTCG
+  has: sse4.2 popcnt movbe aes rdrand
+  lacks: sha rdseed avx avx2 fma bmi1 bmi2 lzcnt x2apic tsc-deadline invariant-tsc
+  tsc: CPUID 0x15: crystal 0 Hz, ratio 0/0, no frequency
+  memory: 8191 MiB of RAM, 8185 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 125 map entries
+  acpi: RSDP at 0x7fb7d014
+  com ports: 0x3f8 yes, 0x2f8 no, 0x3e8 no, 0x2e8 no

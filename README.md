@@ -99,9 +99,13 @@ argus_governor/
 │   └── proto/                  governor_proto: BootInfo, what the loader hands on
 │       └── src/lib.rs
 ├── docs/
+│   ├── inventory/
+│   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   └── references.md           public specifications and documents the code follows
 ├── scripts/
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
+│   ├── inventory.sh            takes the inventory out of a console log, for diff
+│   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 └── xtask/                      the build tool: builds both crates and lays out the ESPs
     └── src/main.rs
@@ -261,23 +265,27 @@ Under TCG, QEMU drops the model's tsc-deadline and x2apic flags, and QEMU 6.2 al
 
 Free memory includes what boot services used, the firmware's stack among it, which the loader still runs on. The scratch register test reads and writes only register 7 of each UART, which no driver uses, so COM1 keeps working while the loader prints through it.
 
+`scripts/inventory.sh` takes the inventory out of a console log, without the firmware's terminal escape sequences, so two runs compare with diff. `docs/inventory/qemu-tcg.txt` is the inventory under TCG with Ubuntu 22.04's QEMU 6.2, to compare the box's with. `scripts/linux-report.sh` prints what Linux sees on the same machine; its `cpu`, `hypervisor`, `has`, `lacks`, `tsc`, `acpi` and `com ports` lines use the inventory's format, so the loader and Linux can be checked against each other line by line.
+
 ## On the box
 
 Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 
 1. In setup, confirm the CPU is an Atom x5-E3940 and 8 GB is detected, and write down the BIOS version and what setup reports about the TPM.
 2. Set: boot mode UEFI; Secure Boot off, for development; console redirection on COM1 at 115200 8N1; COM1 in RS-232 mode at 3F8h/IRQ4; the watchdog off.
-3. Build the hardware image and copy it to a USB stick that is already FAT32-formatted and mounted. Nothing in this repo formats a stick or writes to a block device.
+3. Build the hardware image and copy it to a USB stick that is already FAT32-formatted and mounted, with `scripts/linux-report.sh` beside it for step 6. Nothing in this repo formats a stick or writes to a block device.
 
    ```bash
    cargo xtask build --release
    cp -r target/boot/hardware/release/esp/EFI /media/$USER/<stick>/
+   cp scripts/linux-report.sh /media/$USER/<stick>/
    sync
    ```
 
-4. Open the console on the dev box: `picocom -b 115200 /dev/ttyUSB0`, or `tio -b 115200 /dev/ttyUSB0`. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
-5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. Compare the inventory with a QEMU run's, as [Hardware inventory](#hardware-inventory) describes. At the end the loader halts, and the box sits with the output on the terminal until you power-cycle it.
-6. Plug a cable into each I210 port and check for link.
+4. Open the console on the dev box, with a log: `picocom -b 115200 --logfile box-console.log /dev/ttyUSB0`. picocom adds to a log that already exists, so give each boot a new one. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
+5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh box-console.log | diff docs/inventory/qemu-tcg.txt -`.
+6. For Linux's view of the same machine, boot an Ubuntu 22.04 live session from another stick, with the hardware image's stick plugged in too, and run the script step 3 put on it: `sudo bash /media/ubuntu/<stick>/linux-report.sh | tee /media/ubuntu/<stick>/linux-report.txt`.
+7. Plug a cable into each I210 port and check for link.
 
 ## How it boots
 
