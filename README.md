@@ -29,13 +29,13 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
-| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases from a stand-in host, and a simulated battery |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases and telemetry over a link to a stand-in host, and a simulated battery |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the gateway's telemetry, kept until the host acknowledges it, then SQLite storage and the outage drill, and the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
+Next: SQLite under the gateway's telemetry, so a restart keeps it too, then the outage drill, and the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
 
 ## Target hardware
 
@@ -78,10 +78,11 @@ argus_governor/
 │   │       └── properties.rs       property tests for the core's two promises
 │   ├── gateway/                governor_gateway: the Linux service at the site
 │   │   └── src/
-│   │       ├── main.rs             the link and the control loop, ten times a second
+│   │       ├── main.rs             the control loop ten times a second, a sample every second
 │   │       ├── battery.rs          a simulated battery, for the bench
-│   │       ├── link.rs             the link to the primary host: birth, leases, reconnects
-│   │       └── site.rs             the site's limits, and the core driving the battery
+│   │       ├── link.rs             the link to the primary host: birth, leases, telemetry, acks
+│   │       ├── site.rs             the site's limits, and the core driving the battery
+│   │       └── telemetry.rs        samples kept in the core's outbox until acknowledged
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
@@ -260,9 +261,11 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 ## The gateway
 
-`governor_gateway` is the Linux service at the site. It keeps the link to the primary host, and until milestone 5 moves site control onto the node, it's the site controller too: ten times a second it runs the core's controller against a simulated battery, 10 kWh with no losses and starting half full, under the same kind of limits the node has.
+`governor_gateway` is the Linux service at the site. It keeps the link to the primary host and the site's telemetry, and until milestone 5 moves site control onto the node, it's the site controller too: ten times a second it runs the core's controller against a simulated battery, 10 kWh with no losses and starting half full, under the same kind of limits the node has.
 
-The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote and the last lease sequence it accepted, so a host that restarted carries on above it. `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power.
+The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, and the ID of its telemetry stream. `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power.
+
+Once a second the gateway records a sample in the core's outbox: the output, the state of charge, the lease's setpoint and the time. The outbox is in RAM for now and holds ten minutes' worth. Samples go up oldest first, at most 500 a second, and stay until the host acknowledges them. The host keeps each one once, by (site, stream, sequence), and acknowledges what it has kept once a second. A host that hangs keeps the connection open, so the gateway gives up on one that acknowledges nothing for 5 s, connects again, and sends everything unacknowledged once more, marked as replays.
 
 In two terminals:
 
@@ -271,7 +274,7 @@ cargo run -p governor_upstream -- --setpoint 3000 --duration 6000
 cargo run -p governor_gateway
 ```
 
-The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, logging its output, the battery's state of charge and the lease every second. Stop the host with Ctrl-C: the link drops, the gateway tries again every second, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again, and the gateway reconnects, takes leases numbered above the last one it accepted, and ramps back up.
+The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s. Every second it logs its output, the battery's state of charge, the lease and how many samples wait for an acknowledgment, and the host logs what it stored. Stop the host with Ctrl-C: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again, and the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted, and ramps back up. Suspend the host with Ctrl-Z instead, and resume it with `fg` after a while, to see a host that hangs rather than goes away.
 
 ## Hardware inventory
 

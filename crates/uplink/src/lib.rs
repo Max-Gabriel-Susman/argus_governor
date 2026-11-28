@@ -3,9 +3,10 @@
 //!
 //! A stand-in, so the gateway and the drills have a link to work over until
 //! Sparkplug B replaces it in milestone 4b. Its rules carry over: the site
-//! speaks first, with a birth message; only the host issues leases; and each
-//! message stands on its own, so a line that doesn't parse is skipped without
-//! losing the ones after it.
+//! speaks first, with a birth message; only the host issues leases; telemetry
+//! is kept until the host acknowledges it; and each message stands on its
+//! own, so a line that doesn't parse is skipped without losing the ones after
+//! it.
 
 use std::io;
 
@@ -18,17 +19,40 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// buffering without limit.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// The site's state at one moment: one telemetry record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sample {
+    /// When it was taken, in milliseconds since the Unix epoch by the site's
+    /// clock, so a replay keeps its original time.
+    pub time_ms: u64,
+    pub output_w: i32,
+    pub soc_permille: u16,
+    /// The setpoint of the lease in force, if there is one.
+    pub lease_w: Option<i32>,
+}
+
 /// What the site sends the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromSite {
     /// The first message on every connection: which site this is, the boot
-    /// nonce its leases have to quote, and the last lease sequence it
-    /// accepted, so a host that restarted carries on above it.
+    /// nonce its leases have to quote, the last lease sequence it accepted,
+    /// so a host that restarted carries on above it, and its telemetry
+    /// stream.
     Birth {
         site: String,
         boot_nonce: u64,
         last_lease_sequence: Option<u32>,
+        stream: u64,
+    },
+    /// One record of the site's telemetry stream. `replay` marks a record
+    /// that may have gone out before, Sparkplug's `is_historical`; the host
+    /// drops any it already has, by (site, stream, sequence).
+    Telemetry {
+        stream: u64,
+        sequence: u64,
+        replay: bool,
+        sample: Sample,
     },
 }
 
@@ -44,6 +68,9 @@ pub enum FromHost {
         setpoint_w: i32,
         duration_ms: u32,
     },
+    /// The host has stored every record of `stream` through `through`, so
+    /// the site can delete them.
+    Ack { stream: u64, through: u64 },
 }
 
 /// Writes one message, as one line.
@@ -131,11 +158,41 @@ mod tests {
             site: "bench-1".into(),
             boot_nonce: 7,
             last_lease_sequence: None,
+            stream: 9,
         };
         assert_eq!(
             serde_json::to_string(&birth).unwrap(),
-            r#"{"type":"birth","site":"bench-1","boot_nonce":7,"last_lease_sequence":null}"#
+            r#"{"type":"birth","site":"bench-1","boot_nonce":7,"last_lease_sequence":null,"stream":9}"#
         );
+    }
+
+    #[test]
+    fn telemetry_on_the_wire() {
+        let record = FromSite::Telemetry {
+            stream: 9,
+            sequence: 42,
+            replay: true,
+            sample: Sample {
+                time_ms: 1_764_370_000_000,
+                output_w: 3000,
+                soc_permille: 496,
+                lease_w: Some(3000),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&record).unwrap(),
+            r#"{"type":"telemetry","stream":9,"sequence":42,"replay":true,"sample":{"time_ms":1764370000000,"output_w":3000,"soc_permille":496,"lease_w":3000}}"#
+        );
+    }
+
+    #[test]
+    fn an_ack_on_the_wire() {
+        let line = r#"{"type":"ack","stream":9,"through":42}"#;
+        let ack = FromHost::Ack {
+            stream: 9,
+            through: 42,
+        };
+        assert_eq!(serde_json::from_str::<FromHost>(line).unwrap(), ack);
     }
 
     #[test]
