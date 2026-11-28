@@ -1,0 +1,386 @@
+//! Property tests for the core's two promises. proptest generates random
+//! sequences of events, and each test runs the core beside a model that
+//! states the rules as plainly as possible, comparing the two after every
+//! event:
+//!
+//! 1. No output without a valid lease. Without one, the output only moves
+//!    toward 0 W, at the full ramp rate. With one, it moves toward the
+//!    setpoint as the limits allow. Either way it stays within the battery's
+//!    ratings and never changes faster than the ramp limit.
+//! 2. Telemetry is kept until it's acknowledged. No record disappears without
+//!    an acknowledgment that covers it, sequence numbers never repeat, even
+//!    across a restart, and after a reconnect everything unacknowledged goes
+//!    out again.
+//!
+//! When a property fails, proptest shrinks the sequence to a short one that
+//! still fails, prints it, and saves its seed next to this file, in
+//! `properties.proptest-regressions`. Commit that file: proptest runs the
+//! saved cases first, every time.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
+
+use governor_core::controller::Controller;
+use governor_core::dispatch::Limits;
+use governor_core::lease::{BootNonce, IssuerId, Lease, LeaseConfig, LeaseStatus};
+use governor_core::outbox::Outbox;
+use governor_core::ring::{Full, RingStorage};
+use governor_core::time::Instant;
+use governor_core::units::{Soc, Watts};
+use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
+
+/// Random sequences per property, and the most events in one.
+const CASES: u32 = 2_000;
+const MAX_EVENTS: usize = 200;
+
+const HOST: IssuerId = IssuerId(1);
+const OTHER_HOST: IssuerId = IssuerId(2);
+const NONCE: BootNonce = BootNonce(0x5EED_0002);
+const EARLIER_BOOT: BootNonce = BootNonce(0x5EED_0001);
+const MAX_DURATION: Duration = Duration::from_secs(10);
+const LIMITS: Limits = Limits {
+    max_discharge: 5_000,
+    max_charge: 4_000,
+    soc_floor: Soc::from_permille(100),
+    soc_ceiling: Soc::from_permille(900),
+    max_ramp: 1_000,
+};
+
+/// Something that happens to the controller, after `wait_ms` of quiet.
+#[derive(Clone, Debug)]
+enum ControlEvent {
+    /// A lease arrives. Its sequence number is the last one offered plus
+    /// `sequence_step`, so some go backwards or repeat.
+    Offer {
+        wait_ms: u64,
+        from_host: bool,
+        this_boot: bool,
+        sequence_step: i64,
+        setpoint: i32,
+        duration_ms: u64,
+    },
+    /// A pass of the control loop, with the state of charge if it's known.
+    Step { wait_ms: u64, soc: Option<u16> },
+}
+
+fn control_event() -> impl Strategy<Value = ControlEvent> {
+    let offer = (
+        0..3_000u64,
+        prop::bool::weighted(0.9),
+        prop::bool::weighted(0.9),
+        -2..4i64,
+        -8_000..8_000i32,
+        prop_oneof![1 => Just(0), 9 => 1..15_000u64],
+    )
+        .prop_map(
+            |(wait_ms, from_host, this_boot, sequence_step, setpoint, duration_ms)| {
+                ControlEvent::Offer {
+                    wait_ms,
+                    from_host,
+                    this_boot,
+                    sequence_step,
+                    setpoint,
+                    duration_ms,
+                }
+            },
+        );
+    let step = (0..1_500u64, prop::option::weighted(0.9, 0..=1_000u16))
+        .prop_map(|(wait_ms, soc)| ControlEvent::Step { wait_ms, soc });
+    prop_oneof![1 => offer, 3 => step]
+}
+
+/// What the rules say about leases: the last accepted sequence number, and
+/// the setpoint and expiry of the lease in force.
+#[derive(Default)]
+struct LeaseModel {
+    last_sequence: Option<u32>,
+    held: Option<(Watts, Instant)>,
+}
+
+impl LeaseModel {
+    fn setpoint(&self, now: Instant) -> Option<Watts> {
+        self.held
+            .filter(|&(_, expires)| now < expires)
+            .map(|(setpoint, _)| setpoint)
+    }
+
+    fn status(&self, now: Instant) -> LeaseStatus {
+        match self.held {
+            None => LeaseStatus::NeverHeld,
+            Some((setpoint, expires)) if now < expires => LeaseStatus::Valid {
+                setpoint,
+                remaining: expires.saturating_duration_since(now),
+            },
+            Some((_, expires)) => LeaseStatus::Lapsed {
+                since: now.saturating_duration_since(expires),
+            },
+        }
+    }
+}
+
+/// What the limits say the target is.
+fn target_mw(setpoint: Option<Watts>, soc: Option<Soc>) -> i64 {
+    let (Some(setpoint), Some(soc)) = (setpoint, soc) else {
+        return 0;
+    };
+    let mut watts = i64::from(setpoint.0)
+        .max(-i64::from(LIMITS.max_charge))
+        .min(i64::from(LIMITS.max_discharge));
+    if soc <= LIMITS.soc_floor {
+        watts = watts.min(0);
+    }
+    if soc >= LIMITS.soc_ceiling {
+        watts = watts.max(0);
+    }
+    watts * 1000
+}
+
+/// Runs the controller and the model through `events`, checking after each.
+fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
+    let config = LeaseConfig {
+        issuer: HOST,
+        max_duration: MAX_DURATION,
+    };
+    let mut controller = Controller::new(config, LIMITS, NONCE, Instant::ZERO);
+    let mut model = LeaseModel::default();
+    let mut now_ms = 0;
+    let mut last_step_ms = 0;
+    let mut offered: i64 = 0;
+
+    for event in events {
+        match event {
+            ControlEvent::Offer {
+                wait_ms,
+                from_host,
+                this_boot,
+                sequence_step,
+                setpoint,
+                duration_ms,
+            } => {
+                now_ms += wait_ms;
+                let now = Instant::from_millis(now_ms);
+                offered += sequence_step;
+                let sequence = offered.clamp(0, i64::from(u32::MAX)) as u32;
+                let lease = Lease {
+                    issuer: if from_host { HOST } else { OTHER_HOST },
+                    boot_nonce: if this_boot { NONCE } else { EARLIER_BOOT },
+                    sequence,
+                    setpoint: Watts(setpoint),
+                    duration: Duration::from_millis(duration_ms),
+                };
+                let fresh = model.last_sequence.is_none_or(|last| sequence > last);
+                let acceptable = from_host && this_boot && fresh && duration_ms > 0;
+                let result = controller.offer(&lease, now);
+                prop_assert_eq!(result.is_ok(), acceptable);
+                if let Ok(expires) = result {
+                    let held_for = lease.duration.min(MAX_DURATION);
+                    prop_assert_eq!(expires, now.saturating_add(held_for));
+                    model.last_sequence = Some(sequence);
+                    model.held = Some((lease.setpoint, expires));
+                }
+                // What the node reports upward agrees with the rules.
+                prop_assert_eq!(controller.lease_status(now), model.status(now));
+            }
+            ControlEvent::Step { wait_ms, soc } => {
+                now_ms += wait_ms;
+                let now = Instant::from_millis(now_ms);
+                let soc = soc.map(Soc::from_permille);
+                let before = controller.output_milliwatts();
+                let output = controller.step(now, soc);
+                let after = controller.output_milliwatts();
+                let elapsed_ms = now_ms - last_step_ms;
+                last_step_ms = now_ms;
+
+                // The ramp limit, in milliwatts: watts per second times
+                // milliseconds.
+                let allowed = i64::from(LIMITS.max_ramp) * elapsed_ms as i64;
+                prop_assert!((after - before).abs() <= allowed);
+                prop_assert!(after <= i64::from(LIMITS.max_discharge) * 1000);
+                prop_assert!(after >= -i64::from(LIMITS.max_charge) * 1000);
+                prop_assert_eq!(output, Watts((after / 1000) as i32));
+
+                prop_assert_eq!(controller.lease_status(now), model.status(now));
+                let setpoint = model.setpoint(now);
+                if setpoint.is_none() || soc.is_none() {
+                    // No valid lease or no known state of charge: straight
+                    // toward zero, as fast as the ramp allows, never past it.
+                    prop_assert_eq!(after.abs(), (before.abs() - allowed).max(0));
+                    prop_assert!(after == 0 || after.signum() == before.signum());
+                } else {
+                    let target = target_mw(setpoint, soc);
+                    prop_assert_eq!(after, before + (target - before).clamp(-allowed, allowed));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Something that happens to the outbox.
+#[derive(Clone, Debug)]
+enum OutboxEvent {
+    Record(u32),
+    Send,
+    /// The host acknowledges the highest sequence sent plus this, so some
+    /// acks are stale and some reach past what was sent.
+    Ack(i64),
+    Reconnect,
+    /// The outbox starts over on the same storage.
+    Restart,
+}
+
+fn outbox_event() -> impl Strategy<Value = OutboxEvent> {
+    prop_oneof![
+        3 => any::<u32>().prop_map(OutboxEvent::Record),
+        3 => Just(OutboxEvent::Send),
+        2 => (-3..3i64).prop_map(OutboxEvent::Ack),
+        1 => Just(OutboxEvent::Reconnect),
+        1 => Just(OutboxEvent::Restart),
+    ]
+}
+
+const CAPACITY: usize = 8;
+const HIGH_WATER: usize = 6;
+type Ring = RingStorage<u32, CAPACITY>;
+
+/// What the rules say about the outbox.
+#[derive(Default)]
+struct OutboxModel {
+    /// Stored records, oldest first.
+    stored: VecDeque<(u64, u32)>,
+    last: Option<u64>,
+    cursor: Option<u64>,
+    sent: Option<u64>,
+    acked: Option<u64>,
+    dropped: u64,
+    /// Records that may have reached the host: handed out to send, or still
+    /// stored at a restart, since those may have gone out before it.
+    maybe_sent: HashSet<u64>,
+}
+
+/// Runs the outbox and the model through `events`, checking after each.
+fn run_outbox(events: Vec<OutboxEvent>) -> Result<(), TestCaseError> {
+    let mut outbox = Outbox::new(Ring::new(), HIGH_WATER);
+    let mut model = OutboxModel::default();
+
+    for event in events {
+        match event {
+            OutboxEvent::Record(payload) => {
+                let result = outbox.record(payload);
+                if model.stored.len() < CAPACITY {
+                    let sequence = model.last.map_or(1, |last| last + 1);
+                    prop_assert_eq!(result, Ok(sequence));
+                    model.stored.push_back((sequence, payload));
+                    model.last = Some(sequence);
+                } else {
+                    prop_assert_eq!(result, Err(Full));
+                    model.dropped += 1;
+                }
+            }
+            OutboxEvent::Send => {
+                let next = model
+                    .stored
+                    .iter()
+                    .find(|&&(sequence, _)| model.cursor.is_none_or(|cursor| sequence > cursor))
+                    .copied();
+                let out = outbox.next_to_send().unwrap();
+                match next {
+                    None => prop_assert_eq!(out, None),
+                    Some((sequence, payload)) => {
+                        let out = out.expect("a record to send");
+                        prop_assert_eq!(out.record.sequence, sequence);
+                        prop_assert_eq!(out.record.payload, payload);
+                        prop_assert_eq!(
+                            out.replay,
+                            model.sent.is_some_and(|sent| sequence <= sent)
+                        );
+                        model.cursor = Some(sequence);
+                        model.sent = model.sent.max(Some(sequence));
+                        model.maybe_sent.insert(sequence);
+                    }
+                }
+            }
+            OutboxEvent::Ack(offset) => {
+                let sent = model.sent.unwrap_or(0) as i64;
+                let through = (sent + offset).max(0) as u64;
+                outbox.ack(through).unwrap();
+                if let Some(sent) = model.sent {
+                    let through = through.min(sent);
+                    if model.acked.is_none_or(|acked| through > acked) {
+                        while model
+                            .stored
+                            .front()
+                            .is_some_and(|&(sequence, _)| sequence <= through)
+                        {
+                            let (gone, _) = model.stored.pop_front().unwrap();
+                            // Only what may have reached the host is ever deleted.
+                            prop_assert!(model.maybe_sent.contains(&gone));
+                        }
+                        model.acked = Some(through);
+                    }
+                }
+                prop_assert_eq!(outbox.acked(), model.acked);
+            }
+            OutboxEvent::Reconnect => {
+                outbox.reconnected();
+                model.cursor = None;
+            }
+            OutboxEvent::Restart => {
+                outbox = Outbox::new(outbox.into_storage(), HIGH_WATER);
+                model.cursor = None;
+                model.sent = model.last;
+                model.acked = None;
+                model.dropped = 0;
+                model
+                    .maybe_sent
+                    .extend(model.stored.iter().map(|&(sequence, _)| sequence));
+            }
+        }
+        // Every record recorded and not acknowledged is still stored, and
+        // every record refused is counted.
+        prop_assert_eq!(outbox.pending(), model.stored.len());
+        prop_assert_eq!(outbox.dropped(), model.dropped);
+        prop_assert_eq!(outbox.above_high_water(), model.stored.len() >= HIGH_WATER);
+    }
+
+    // After a reconnect, everything unacknowledged goes out, oldest
+    // first, and nothing else.
+    outbox.reconnected();
+    let mut resent = Vec::new();
+    while let Some(out) = outbox.next_to_send().unwrap() {
+        resent.push(out.record.sequence);
+    }
+    let expected: Vec<u64> = model.stored.iter().map(|&(sequence, _)| sequence).collect();
+    prop_assert_eq!(resent, expected);
+    Ok(())
+}
+
+/// `CASES` sequences per property, and failing cases saved beside this file.
+fn config() -> ProptestConfig {
+    ProptestConfig {
+        cases: CASES,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn no_output_without_a_valid_lease(
+        events in prop::collection::vec(control_event(), 1..=MAX_EVENTS),
+    ) {
+        run_controller(events)?;
+    }
+
+    #[test]
+    fn nothing_is_lost_without_an_ack(
+        events in prop::collection::vec(outbox_event(), 1..=MAX_EVENTS),
+    ) {
+        run_outbox(events)?;
+    }
+}

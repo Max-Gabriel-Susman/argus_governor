@@ -48,6 +48,11 @@ impl Controller {
         self.dispatch.output()
     }
 
+    /// The output in milliwatts, as the ramp counts it.
+    pub fn output_milliwatts(&self) -> i64 {
+        self.dispatch.output_milliwatts()
+    }
+
     pub fn lease_status(&self, now: Instant) -> LeaseStatus {
         self.leases.status(now)
     }

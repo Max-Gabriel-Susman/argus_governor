@@ -27,15 +27,15 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
-| CI | `scripts/ci.sh` on every push: formatting, lints, unit tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
-| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | In progress: leases, limits and store-and-forward done |
+| CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
+| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | Planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: property tests for the core's two promises, and the first boot on the box when it arrives. Then a Linux gateway that uses the same core, runs on a separate Ubuntu machine and reaches the node over a serial cable.
+Next: the first boot on the box, when it arrives. Then a Linux gateway that uses the same core, runs on a separate Ubuntu machine and reaches the node over a serial cable.
 
 ## Target hardware
 
@@ -65,15 +65,17 @@ argus_governor/
 ├── deny.toml                   the dependency policy, checked by cargo deny
 ├── crates/
 │   ├── core/                   governor_core: the site controller's logic, without I/O
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── controller.rs       the front door: leases in, the battery's output out
-│   │       ├── dispatch.rs         the battery's limits, and the ramp toward the target
-│   │       ├── lease.rs            leases: permission to run at a setpoint, for a limited time
-│   │       ├── outbox.rs           store-and-forward: telemetry kept until acknowledged
-│   │       ├── ring.rs             records in RAM, without an allocator
-│   │       ├── time.rs             Instant, from whatever monotonic clock the caller has
-│   │       └── units.rs            Watts, and Soc for the state of charge
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── controller.rs       the front door: leases in, the battery's output out
+│   │   │   ├── dispatch.rs         the battery's limits, and the ramp toward the target
+│   │   │   ├── lease.rs            leases: permission to run at a setpoint, for a limited time
+│   │   │   ├── outbox.rs           store-and-forward: telemetry kept until acknowledged
+│   │   │   ├── ring.rs             records in RAM, without an allocator
+│   │   │   ├── time.rs             Instant, from whatever monotonic clock the caller has
+│   │   │   └── units.rs            Watts, and Soc for the state of charge
+│   │   └── tests/
+│   │       └── properties.rs       property tests for the core's two promises
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
@@ -149,7 +151,7 @@ There are two images, each with its own ESP:
 
 `scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`.
 
-Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host, and the unit tests run there too: `cargo test -p governor_platform -p governor_proto`.
+Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host, and the tests run there too: `cargo test -p governor_core -p governor_platform -p governor_proto`.
 
 Expected output of `cargo xtask run --tcg` with Ubuntu 22.04's QEMU 6.2, without the firmware's terminal escape sequences (sizes and addresses vary):
 
@@ -198,8 +200,8 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 `scripts/ci.sh` runs what CI runs, in the same order, and stops at the first failure:
 
 1. formatting (`cargo fmt`);
-2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel;
-3. the unit tests;
+2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel and the core for bare metal;
+3. the tests: the unit tests, and the core's property tests;
 4. both images, debug and release;
 5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -231,6 +233,15 @@ The core does no I/O and reads no clock. The caller passes the time in, so the s
 Telemetry is kept until the primary host acknowledges it, in `governor_core::outbox`. Every record gets the next sequence number when it's recorded, and stays stored until the host acknowledges that sequence or a later one. Records go out oldest first. After a reconnect, everything unacknowledged goes out again, marked as a replay, and the host drops what it already has by sequence number. That's at-least-once delivery: a record can arrive twice, but no stored record is lost.
 
 Two guards keep a bad acknowledgment from losing data: an ack below one already taken changes nothing, and an ack above anything sent only reaches as far as what was sent. Sequence numbers never repeat, even after every record has been deleted, because the storage keeps the last one used. Where the records live is up to the storage: `governor_core::ring` keeps a fixed number in RAM without an allocator, and the gateway will keep them in SQLite. A full store refuses new records and counts them as dropped, rather than dropping any it already holds.
+
+## Property tests
+
+Unit tests check the cases someone thought of. `crates/core/tests/properties.rs` checks the core's two promises on cases nobody picked: proptest generates 2,000 random sequences of up to 200 events for each promise, and runs the core beside a model that states the rules as plainly as possible, comparing the two after every event. Each run draws new sequences, so every CI run, the weekly one included, tries new cases.
+
+- **No output without a valid lease.** Leases arrive from the primary host and from another issuer, from this boot and an earlier one, late or twice, with no duration or more than the cap, at random times between control steps, and the state of charge is sometimes unknown. After every step, the output is within the battery's ratings and has moved no further than the ramp limit allows. Without a valid lease or a known state of charge, it has moved straight toward 0 W at the full ramp rate and never past it, so it stays at 0 W until the first lease is accepted. The lease status the node reports agrees with the rules after every event.
+- **Nothing is lost without an acknowledgment.** Records, sends, acks (stale ones, and ones that reach past what was sent), reconnects and restarts come in any order, into a store small enough to fill. After every event, every record not yet acknowledged is still stored, every refused record has been counted, no sequence number has been used twice, and nothing has been deleted that couldn't have reached the host. At the end, a reconnect sends exactly the unacknowledged records again, oldest first.
+
+When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed in `crates/core/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
 
 ## Hardware inventory
 

@@ -48,6 +48,9 @@ uefi = "=0.41.0"
 # No platform-* feature: the loader supplies its own pender and run loop.
 embassy-executor = { version = "=0.10.0", default-features = false }
 static_cell = "=2.1.1"
+# For the core's property tests. Without the default features, which add
+# process forking and timeouts that the tests don't use.
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 # The workspace's own crates.
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }

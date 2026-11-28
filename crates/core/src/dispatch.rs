@@ -57,6 +57,11 @@ impl Dispatch {
         Watts((self.output_mw / 1000) as i32)
     }
 
+    /// The output in milliwatts, as the ramp counts it.
+    pub fn output_milliwatts(&self) -> i64 {
+        self.output_mw
+    }
+
     /// Where the output is headed: the lease's setpoint within the power
     /// limits and the state-of-charge window, or 0 W without a lease or a
     /// known state of charge.

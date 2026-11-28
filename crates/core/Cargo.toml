@@ -7,3 +7,6 @@ publish.workspace = true
 
 [dependencies]
 # None: only core, so the node, the gateway and the tests can all use it.
+
+[dev-dependencies]
+proptest = { workspace = true }
