@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# The checks CI runs on every push, and the way to run them here first:
+#
+#     scripts/ci.sh
+#
+# In order, stopping at the first failure:
+#   1. formatting (cargo fmt);
+#   2. lints, with warnings as errors (clippy): the host crates and their
+#      tests, the loader for UEFI with and without its qemu feature, and the
+#      kernel for bare metal;
+#   3. the unit tests, on the host;
+#   4. both images, debug and release;
+#   5. a static check that none of those builds contains an instruction the
+#      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
+#      guard can't see Cargo config files; this check doesn't need to;
+#   6. both images booted under TCG, which checks every instruction executed
+#      against the Goldmont model: the QEMU image must report success, and
+#      the hardware image must reach its Embassy task and halt;
+#   7. the dependency policy in deny.toml: licenses, banned crates, RustSec
+#      advisories and sources (cargo deny).
+#
+# Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
+# objdump (binutils) and cargo-deny. QEMU_TIMEOUT bounds the QEMU image's
+# boot (default 120 s here) and HALT_TIMEOUT the hardware image's, which only
+# ends at the timeout because it halts (default 30 s).
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+target="${CARGO_TARGET_DIR:-target}"
+export QEMU_TIMEOUT="${QEMU_TIMEOUT:-120}"
+halt_timeout="${HALT_TIMEOUT:-30}"
+
+step() {
+    printf '\n==> %s\n' "$1"
+}
+
+# Prints the instructions in a binary that the box's Goldmont cores lack, with
+# a count of each. Every AVX, AVX2, FMA and AVX-512 instruction has a mnemonic
+# starting with v, and of the instructions the box does have, only verr and
+# verw do. The rest are BMI1, BMI2 and LZCNT. tzcnt isn't on the list: its
+# encoding is bsf with a rep prefix, which LLVM emits on purpose for baseline
+# x86-64 and which runs as bsf on cores without BMI1, such as the box's.
+# Intel syntax, because AT&T adds size suffixes to some mnemonics.
+lacking() {
+    objdump --disassemble --no-show-raw-insn -M intel "$1" | awk -F'\t' '
+        NF >= 2 && $1 ~ /^ *[0-9a-f]+:$/ {
+            split($2, word, " ")
+            m = word[1]
+            if ((m ~ /^v/ && m != "verr" && m != "verw") ||
+                m ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt)$/)
+                print m
+        }' | sort | uniq -c
+}
+
+step "Formatting"
+cargo fmt --all --check
+
+step "Lints"
+cargo clippy --workspace --exclude governor_loader --exclude governor_kernel --all-targets -- -D warnings
+cargo clippy --package governor_loader --target x86_64-unknown-uefi -- -D warnings
+cargo clippy --package governor_loader --target x86_64-unknown-uefi --features qemu -- -D warnings
+cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
+
+step "Unit tests"
+cargo test --workspace --exclude governor_loader --exclude governor_kernel
+
+step "Images"
+cargo xtask build
+cargo xtask build --release
+
+step "Instructions the box lacks"
+stray=false
+for image in qemu hardware; do
+    for profile in debug release; do
+        for file in EFI/BOOT/BOOTX64.EFI EFI/governor/kernel.elf; do
+            path="$target/boot/$image/$profile/esp/$file"
+            found="$(lacking "$path")"
+            if [[ -n "$found" ]]; then
+                echo "ci: $path has instructions the box lacks:" >&2
+                echo "$found" >&2
+                stray=true
+            else
+                echo "$path: none"
+            fi
+        done
+    done
+done
+if [[ "$stray" == true ]]; then
+    exit 1
+fi
+
+step "QEMU image under TCG"
+cargo xtask run --tcg
+
+step "Hardware image under TCG"
+# It halts instead of reporting to QEMU, so the run always ends at the
+# timeout, with status 124. The log shows whether it got there by halting.
+log="$target/hardware-boot.log"
+status=0
+QEMU_TIMEOUT="$halt_timeout" scripts/qemu-run.sh --tcg "$target/boot/hardware/release/esp" >"$log" 2>&1 || status=$?
+cat "$log"
+if [[ "$status" -ne 124 ]] || ! grep -q "Hello from an Embassy task" "$log"; then
+    echo "ci: the hardware image didn't reach its Embassy task and halt (status $status)" >&2
+    exit 1
+fi
+echo "ci: the hardware image reached its Embassy task and halted, as it should"
+
+step "Dependency policy"
+cargo deny check
+
+printf '\nci: all checks passed\n'

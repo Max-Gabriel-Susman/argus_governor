@@ -1,0 +1,42 @@
+# Dependency policy, checked by `cargo deny check` in scripts/ci.sh.
+
+[graph]
+# The machines this code builds for: the host (xtask, the tests, later the
+# gateway), UEFI (the loader) and bare metal (the kernel). Dependencies that
+# only some other platform would pull in don't count.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-uefi", "x86_64-unknown-none"]
+all-features = true
+
+[advisories]
+# RustSec advisories, from github.com/rustsec/advisory-db. Vulnerabilities and
+# unsound code always fail the check; unmaintained crates fail it when this
+# workspace depends on them directly.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# Every crate in the graph must carry one of these. Anything else fails the
+# check, including the non-commercial licenses of the dnp3 and rodbus crates.
+allow = ["Apache-2.0", "MIT", "MPL-2.0", "Unicode-3.0"]
+confidence-threshold = 0.93
+
+[bans]
+# Two versions of one crate is a warning. syn 2 is expected: darling, under
+# embassy-executor's macros, hasn't moved to syn 3 yet.
+multiple-versions = "warn"
+skip = [{ crate = "syn@2", reason = "darling still uses syn 2" }]
+# A dependency without a version requirement can change under us. The
+# workspace's own crates are path dependencies and never published, so they
+# are allowed one.
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Named as well, so the rule holds however their licenses are declared.
+    { name = "dnp3", reason = "non-commercial license" },
+    { name = "rodbus", reason = "non-commercial license" },
+]
+
+[sources]
+# crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"

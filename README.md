@@ -1,5 +1,7 @@
 # argus_governor
 
+[![CI](https://github.com/Max-Gabriel-Susman/argus_governor/actions/workflows/ci.yml/badge.svg)](https://github.com/Max-Gabriel-Susman/argus_governor/actions/workflows/ci.yml)
+
 A bare-metal Rust site controller for distributed energy resources, built for the Intel Atom x5-E3940 in a Supermicro SYS-E100-9AP-IA. The goal, built step by step below: commands arrive as leases that expire, the node goes to 0 kW when one lapses, and telemetry is kept until it is acknowledged.
 
 There is no operating system on the node. The boot chain is:
@@ -25,7 +27,7 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
-| CI | Formatting, lints, host tests, a strict TCG boot and a license check on every push | Next |
+| CI | `scripts/ci.sh` on every push: formatting, lints, unit tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock | Planned |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | Planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
@@ -33,7 +35,7 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the first boot on the box, when it arrives, and CI on every push. Then a shared `no_std` core used by this node and by a Linux gateway, which runs on a separate Ubuntu machine and reaches the node over a serial cable.
+Next: the first boot on the box, when it arrives. Then a shared `no_std` core used by this node and by a Linux gateway, which runs on a separate Ubuntu machine and reaches the node over a serial cable.
 
 ## Target hardware
 
@@ -56,9 +58,11 @@ The console is a USB-to-RS-232 adapter (FTDI) and a DB9 null-modem cable from th
 ```text
 argus_governor/
 ├── .cargo/config.toml          the `cargo xtask` alias
+├── .github/workflows/ci.yml    CI: runs scripts/ci.sh on every push, and weekly
 ├── Cargo.toml                  workspace and pinned dependency versions
 ├── Cargo.lock
 ├── rust-toolchain.toml         pinned stable toolchain plus both targets
+├── deny.toml                   the dependency policy, checked by cargo deny
 ├── crates/
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
@@ -85,6 +89,7 @@ argus_governor/
 ├── docs/
 │   └── references.md           public specifications and documents the code follows
 ├── scripts/
+│   ├── ci.sh                   the checks CI runs, to run here before pushing
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 └── xtask/                      the build tool: builds both crates and lays out the ESPs
     └── src/main.rs
@@ -102,6 +107,16 @@ rustup toolchain install 1.100.0 --profile minimal \
 ```
 
 For the box's serial console, also install `picocom` or `tio`.
+
+For `scripts/ci.sh` (see [Checks](#checks)), also cargo-deny: the version CI uses, checked against its published checksum.
+
+```bash
+v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
+curl -sSfL -o "/tmp/$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$v/$name.tar.gz" && \
+echo "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  /tmp/$name.tar.gz" | sha256sum -c && \
+tar -xzf "/tmp/$name.tar.gz" -C /tmp && \
+install -m 755 "/tmp/$name/cargo-deny" ~/.cargo/bin/
+```
 
 Everything here is developed and tested on Ubuntu 22.04, the release the gateway will also target. Its standard support ends in May 2027, with security maintenance to 2032 through Ubuntu Pro; the gateway will build to one binary with SQLite bundled, so moving to 24.04 or 26.04 will be a rebuild and a test run.
 
@@ -167,6 +182,24 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 | is still running after `QEMU_TIMEOUT` seconds (default 60) | stopped, 124 | 124 |
 
 `QEMU_TIMEOUT=0 cargo run` waits forever, which is what you want when poking around the firmware by hand.
+
+### Checks
+
+`scripts/ci.sh` runs what CI runs, in the same order, and stops at the first failure:
+
+1. formatting (`cargo fmt`);
+2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel;
+3. the unit tests;
+4. both images, debug and release;
+5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
+6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
+7. the dependency policy in `deny.toml` (`cargo deny`).
+
+Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
+
+The policy allows four licenses (Apache-2.0, MIT, MPL-2.0 and Unicode-3.0), bans the non-commercial `dnp3` and `rodbus` crates by name, fails on RustSec advisories, and accepts crates from crates.io only. A license joins the list deliberately, when a dependency needs it; the gateway's TLS will bring ISC, for example.
+
+CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
 
 ## Hardware inventory
 
@@ -245,7 +278,7 @@ TCG also can't emulate a few of the model's features and drops them: TSC-deadlin
 
 ### Code generation
 
-Both targets compile for baseline x86-64 with soft float: `x86_64-unknown-uefi` without SSE, `x86_64-unknown-none` without any SIMD. Nothing in the repo sets a target CPU, and nothing should set `-C target-cpu=native`. SIMD would stay off because of the targets' soft-float settings, but the compiler could still use the dev box's scalar extensions, such as BMI1, BMI2 and LZCNT, which fault on the E3940. If a target CPU is ever needed, `goldmont` is the highest allowed. The xtask refuses `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` that ask for anything newer. It can't see Cargo config files, so keep `rustflags` with a `target-cpu` out of `~/.cargo/config.toml`.
+Both targets compile for baseline x86-64 with soft float: `x86_64-unknown-uefi` without SSE, `x86_64-unknown-none` without any SIMD. Nothing in the repo sets a target CPU, and nothing should set `-C target-cpu=native`. SIMD would stay off because of the targets' soft-float settings, but the compiler could still use the dev box's scalar extensions, such as BMI1, BMI2 and LZCNT, which fault on the E3940. If a target CPU is ever needed, `goldmont` is the highest allowed. The xtask refuses `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` that ask for anything newer. It can't see Cargo config files, so keep `rustflags` with a `target-cpu` out of `~/.cargo/config.toml`. If one gets in anyway, the scan in [Checks](#checks) finds what it produced.
 
 ## Rules for bare-metal code
 
