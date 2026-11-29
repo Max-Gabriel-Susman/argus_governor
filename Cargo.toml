@@ -15,6 +15,8 @@
 #   crates/uplink     the messages between the site and the primary host
 #   crates/intent     the decoder input's filter: when the decoder's output counts
 #                     as a step command, for the host's command port
+#   crates/input      governor_input, the decoder input's adapter: the decoder's
+#                     output on stdin, through the filter, to the command port
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
@@ -22,6 +24,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/gateway",
+    "crates/input",
     "crates/intent",
     "crates/loader",
     "crates/kernel",
@@ -78,6 +81,7 @@ getrandom = "=0.4.3"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
+governor_intent = { path = "crates/intent" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }
 governor_uplink = { path = "crates/uplink" }

@@ -30,7 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
-| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, with unit and property tests, and the decoder's cross-validated probabilities on recorded data, offline. The adapter that feeds the filter and sends the commands, the sweep and the decoder's front end are planned |
+| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; and the decoder's cross-validated probabilities on recorded data, offline. The sweep and the decoder's front end are planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -86,6 +86,14 @@ argus_governor/
 │   │       ├── site.rs             the site's limits, and the core driving the battery
 │   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
 │   │       └── telemetry.rs        samples kept in the core's outbox until acknowledged
+│   ├── input/                  governor_input: the decoder input's adapter, on the host's machine
+│   │   ├── src/
+│   │   │   ├── main.rs             the command line
+│   │   │   ├── lib.rs              the run: lines in, the filter, commands out
+│   │   │   ├── line.rs             the line format the decoder's front end writes
+│   │   │   └── port.rs             sending a command to the host's command port
+│   │   └── tests/
+│   │       └── properties.rs       property tests: one bin a line, and bad lines never fire
 │   ├── intent/                 governor_intent: the decoder input's filter, without I/O
 │   │   ├── src/lib.rs              when the decoder's output counts as a step command
 │   │   └── tests/
@@ -230,7 +238,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel, the core and the decoder input's filter for bare metal;
-3. the tests: the unit tests, and the property tests for the core, the gateway's store, the stand-in host's setpoint stepping and the decoder input's filter;
+3. the tests: the unit tests, and the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, and the decoder input's filter and adapter;
 4. both images, debug and release;
 5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -301,7 +309,9 @@ The gateway's store has one more, in `crates/gateway/src/store.rs`: 500 random s
 
 The [decoder input's filter](#the-decoder-input) has five, in `crates/intent/tests/properties.rs`: 1,000 random sets of parameters and priors, each with a stream of bins (runs of frames leaning toward one class, missed bins alone and in runs, frames that aren't valid, frames that tie two classes, and frames whose sum is a little off 1, either side of the tolerance). The filter must fire exactly what a model fires that looks back over the whole stream at each bin instead of keeping a window. Then, from the rules alone: never two commands within the waiting period; no command without one class the most probable in k of the last n bins, with its mean equal-prior probability at the threshold or above; no command within n bins of stale input, and none at all from a stream with no valid frames; and the same input always gives the same output, including from a copy of the filter taken part way through.
 
-When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions` or `crates/intent/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+Its [adapter](#the-adapter) has two, in `crates/input/tests/properties.rs`, run offline: 1,000 random sets of parameters and priors, each with an input of frame lines leaning toward one class (some with numbers the filter refuses, such as NaN or a negative), `missed` lines, and bad lines, most of them frame lines spoiled so they'd vote if they were taken. Every line after the priors must be one bin, a bad line counting as a missed one, and the adapter must print exactly what the filter fires on those bins, to the bit, and report each bad line once by its number. An input with no frame lines must never fire, however its bad lines lean.
+
+When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions` or `crates/input/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
 
 ## The gateway
 
@@ -418,7 +428,35 @@ So far there's the filter, `governor_intent`, which decides when the decoder's o
 - at least the waiting period has passed since the last command (60 bins, 3 s at 20 bins a second);
 - the input isn't stale: 3 missed bins in a row clear the window, and nothing fires until it's full again.
 
-A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The starting values are placeholders until a sweep over recorded data picks them. The adapter that feeds the filter and sends the commands, the decoder's front end and the sweep are planned.
+A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The starting values are placeholders until a sweep over recorded data picks them. The decoder's front end and the sweep are planned.
+
+### The adapter
+
+`governor_input` runs the filter on the host's machine. It reads the decoder's output on stdin, one line per bin, and sends each command the filter fires to the host's [command port](#commands-to-the-host). The first line is the decoder's priors, once, and every line after it is one bin: `frame` and the four class probabilities in the decoder's class order, or `missed` for a bin with no frame:
+
+```text
+priors 0.172 0.369 0.304 0.156
+frame 0.0712 0.8013 0.0921 0.0354
+missed
+```
+
+Words are separated by spaces or tabs, and a CR before the newline is ignored. A line that's neither a frame nor `missed` (an empty line, a word it doesn't know, the wrong count of numbers, something that isn't a number, or a line over 1024 bytes) is reported on stderr with its line number and counts as a missed bin. So bad input never fires a command, three bad lines in a row make the input stale like three missed frames, and the filter's bin numbers are always the line numbers less two. Numbers that parse but aren't probabilities, such as `NaN` or a negative, are the filter's to refuse. Input that doesn't start with a usable priors line stops the adapter with exit status 2, before it reads anything else.
+
+Each command fired is printed on stdout, the same in both modes:
+
+```text
+bin 931 real-up votes 15 confidence 0.5143180084096342
+```
+
+With `--to`, a loopback address, each command then goes to the host, one connection per command, and the host's reply goes to stderr. A command the host can't take (the port is closed, or no reply within 2 s) is reported and dropped, never kept for later, since a late step is worse than a missed one. With `--offline` it sends nothing, so the sweep runs exactly the code a live run does. The filter's parameters can each be set on the command line, and at the end of its input it prints a count of the bins, frames, missed and bad lines, and commands on stderr:
+
+```bash
+cargo run -p governor_input -- --help
+cargo run -p governor_input -- --offline < probabilities.txt
+front_end | cargo run -p governor_input -- --to 127.0.0.1:7422
+```
+
+`front_end` stands for the decoder's front end, which is planned. The tests send to a stand-in for the command port over loopback sockets.
 
 ### Probabilities for the sweep
 

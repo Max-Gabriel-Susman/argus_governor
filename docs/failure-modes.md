@@ -64,6 +64,21 @@ It isn't the product, but the drill leans on its behavior. It stores each record
 
 Its command port, when it's on, changes only what the host offers. A stray or repeated command moves one setpoint by one step, and the opposite command undoes it unless a limit cut it. A command past a limit or the rating is refused and sends no lease, and a line that isn't a command is refused the same way. The port listens only on a loopback address, and a line over 64 bytes ends the connection. However the setpoints move, the site still gets them only as leases, held to its own limits and ramp, and when the host stops, the last lease lapses as before. Shown by the stepping property and the tests in `setpoints.rs` and `commands.rs` (upstream), and by `a_command_changes_the_next_lease_at_once` (upstream).
 
+## The decoder input's adapter
+
+`governor_input` only ever sends the host's four step commands, so whatever goes wrong here costs at most a step each time the filter fires, and the host's ranges, the site's limits and the leases hold as they always do.
+
+| Failure | Noticed by | What the adapter does | Shown by |
+| --- | --- | --- | --- |
+| The front end sends a line that isn't a frame or `missed`, or one over 1024 bytes | the parser | Reports it with its line number and counts it as a missed bin, so it never votes and three in a row clear the window | `bad_input_never_fires_a_command`, `three_bad_lines_in_a_row_make_the_input_stale` (input); both properties |
+| The front end sends probabilities that are NaN, negative or don't sum to 1 | the filter | Counts the frame as missed | `bad_input_never_fires_a_command` (input); the filter's tests |
+| The front end goes quiet | nothing: the filter counts bins, not seconds | Fires nothing, since nothing arrives. The front end writes `missed` for bins without a frame, which make the input stale after three | by design |
+| The front end exits | the end of stdin | Prints its counts and exits 0 | `every_line_after_the_priors_is_one_bin` (input) |
+| The priors line is missing or unusable | line 1 | Doesn't start: exit 2 | `without_the_priors_first_nothing_runs` (input) |
+| The host's command port is closed, or the host is gone | connecting fails | Reports the command as not sent and drops it, then carries on with the next bin | `a_command_the_host_cant_take_is_dropped_and_the_run_carries_on` (input) |
+| The host hangs, or hangs up without a reply | no reply line within 2 s, or the end of the connection | The same: reported, dropped | `a_host_that_hangs_up_without_a_reply_is_an_error` (input); the 2 s timeout is untested |
+| The host refuses a command at a limit | its `refused:` reply | Reports the reply; nothing is retried | `live_each_command_reaches_the_host_once_in_order` (input) shows replies reported |
+
 ## Not handled yet
 
 - Downsampling before the store fills, the plan's policy for long outages; today, new samples are lost, and counted, once it's full.
