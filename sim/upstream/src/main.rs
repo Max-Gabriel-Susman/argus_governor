@@ -380,7 +380,10 @@ impl Counts {
         }
         let last = self.last.map_or(String::from("no new sample"), |last| {
             let soc = f64::from(last.soc_permille) / 10.0;
-            format!("last sample {} W, soc {soc:.1} %", last.output_w)
+            format!(
+                "last sample {} W, {} var, soc {soc:.1} %",
+                last.output_w, last.output_var
+            )
         });
         info!(
             site,
@@ -450,8 +453,10 @@ mod tests {
             sample: Sample {
                 time_ms: 1_764_370_000_000,
                 output_w: 3000,
+                output_var: 1500,
                 soc_permille: 496,
                 lease_w: Some(3000),
+                lease_var: Some(1500),
             },
         }
     }
@@ -524,6 +529,29 @@ mod tests {
             .map(|line| serde_json::from_str::<Record>(line).unwrap().sequence)
             .collect();
         assert_eq!(sequences, [5, 6, 7], "each record once, in order");
+    }
+
+    #[test]
+    fn a_record_file_from_before_reactive_power_still_reads_back() {
+        let file = TempFile::new("old");
+        // A line as the host wrote it before samples had vars.
+        let old = r#"{"site":"bench-1","stream":9,"sequence":5,"replay":false,"lost":0,"sample":{"time_ms":1764370000000,"output_w":3000,"soc_permille":496,"lease_w":3000}}"#;
+        std::fs::write(&file.0, format!("{old}\n")).unwrap();
+        let mut streams = Streams::open(&file.0).unwrap();
+        assert_eq!(streams.through("bench-1", 9), Some(5));
+        assert_eq!(
+            streams.store(&record("bench-1", 9, 6)).unwrap(),
+            Stored::New
+        );
+        drop(streams);
+
+        let lines = std::fs::read_to_string(&file.0).unwrap();
+        let samples: Vec<Sample> = lines
+            .lines()
+            .map(|line| serde_json::from_str::<Record>(line).unwrap().sample)
+            .collect();
+        assert_eq!((samples[0].output_var, samples[0].lease_var), (0, Some(0)));
+        assert_eq!(samples[1], record("bench-1", 9, 6).sample);
     }
 
     fn parsed(args: &[&str]) -> Options {

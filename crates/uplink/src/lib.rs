@@ -20,15 +20,57 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_LINE: usize = 64 * 1024;
 
 /// The site's state at one moment: one telemetry record.
+///
+/// A record from before reactive power has no `output_var` or `lease_var`.
+/// It reads back with 0 var, and with a lease of 0 var if it had a lease,
+/// since every lease then was 0 var.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SampleLine")]
 pub struct Sample {
     /// When it was taken, in milliseconds since the Unix epoch by the site's
     /// clock, so a replay keeps its original time.
     pub time_ms: u64,
     pub output_w: i32,
+    /// The reactive output, positive injecting.
+    pub output_var: i32,
     pub soc_permille: u16,
-    /// The setpoint of the lease in force, if there is one.
+    /// The real setpoint of the lease in force, if there is one.
     pub lease_w: Option<i32>,
+    /// The reactive setpoint of the lease in force, if there is one.
+    pub lease_var: Option<i32>,
+}
+
+/// A sample as it may arrive: from before reactive power, without its two
+/// fields.
+#[derive(Deserialize)]
+struct SampleLine {
+    time_ms: u64,
+    output_w: i32,
+    #[serde(default)]
+    output_var: i32,
+    soc_permille: u16,
+    lease_w: Option<i32>,
+    /// Missing, null, or a value: `None`, `Some(None)` and `Some(Some(_))`.
+    #[serde(default, deserialize_with = "present")]
+    lease_var: Option<Option<i32>>,
+}
+
+/// Tells a field that's there, even as null, from one that's missing.
+fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Option<i32>>, D::Error> {
+    Option::<i32>::deserialize(field).map(Some)
+}
+
+impl From<SampleLine> for Sample {
+    fn from(line: SampleLine) -> Self {
+        Self {
+            time_ms: line.time_ms,
+            output_w: line.output_w,
+            output_var: line.output_var,
+            soc_permille: line.soc_permille,
+            lease_w: line.lease_w,
+            lease_var: line.lease_var.unwrap_or(line.lease_w.map(|_| 0)),
+        }
+    }
 }
 
 /// What the site sends the host.
@@ -192,14 +234,35 @@ mod tests {
             sample: Sample {
                 time_ms: 1_764_370_000_000,
                 output_w: 3000,
+                output_var: -1200,
                 soc_permille: 496,
                 lease_w: Some(3000),
+                lease_var: Some(-1500),
             },
         };
-        assert_eq!(
-            serde_json::to_string(&record).unwrap(),
-            r#"{"type":"telemetry","stream":9,"sequence":42,"replay":true,"lost":2,"sample":{"time_ms":1764370000000,"output_w":3000,"soc_permille":496,"lease_w":3000}}"#
-        );
+        let line = r#"{"type":"telemetry","stream":9,"sequence":42,"replay":true,"lost":2,"sample":{"time_ms":1764370000000,"output_w":3000,"output_var":-1200,"soc_permille":496,"lease_w":3000,"lease_var":-1500}}"#;
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+        assert_eq!(serde_json::from_str::<FromSite>(line).unwrap(), record);
+    }
+
+    #[test]
+    fn a_sample_without_a_lease_has_neither_setpoint() {
+        let line = r#"{"time_ms":1,"output_w":0,"output_var":0,"soc_permille":496,"lease_w":null,"lease_var":null}"#;
+        let sample: Sample = serde_json::from_str(line).unwrap();
+        assert_eq!((sample.lease_w, sample.lease_var), (None, None));
+    }
+
+    #[test]
+    fn a_sample_from_before_reactive_power_reads_back_with_0_var() {
+        let leased = r#"{"time_ms":1,"output_w":3000,"soc_permille":496,"lease_w":3000}"#;
+        let sample: Sample = serde_json::from_str(leased).unwrap();
+        assert_eq!(sample.output_var, 0);
+        assert_eq!(sample.lease_var, Some(0), "its lease was 0 var");
+
+        let unleased = r#"{"time_ms":1,"output_w":0,"soc_permille":496,"lease_w":null}"#;
+        let sample: Sample = serde_json::from_str(unleased).unwrap();
+        assert_eq!(sample.output_var, 0);
+        assert_eq!(sample.lease_var, None, "no lease, so no setpoint");
     }
 
     #[test]

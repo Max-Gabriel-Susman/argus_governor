@@ -23,9 +23,9 @@ use governor_uplink::Sample;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The layout's version, kept in the file's `user_version`. A file from
-/// layout 1 is brought up to this one when it's opened; a file with any other
-/// version is refused rather than misread.
-const VERSION: i32 = 2;
+/// layout 1 or 2 is brought up to this one when it's opened; a file with any
+/// other version is refused rather than misread.
+pub const VERSION: i32 = 3;
 
 const SCHEMA: &str = "
     CREATE TABLE stream (
@@ -42,8 +42,20 @@ const SCHEMA: &str = "
         time_ms INTEGER NOT NULL,
         output_w INTEGER NOT NULL,
         soc_permille INTEGER NOT NULL,
-        lease_w INTEGER
+        lease_w INTEGER,
+        -- The reactive output and the lease's reactive setpoint. Layout 3
+        -- added them, last, where ALTER TABLE puts them.
+        output_var INTEGER NOT NULL DEFAULT 0,
+        lease_var INTEGER
     ) STRICT;
+";
+
+/// Brings a layout 2 file to layout 3. Every lease before layout 3 was
+/// 0 var, so a record with a lease gets a lease of 0 var.
+const TO_LAYOUT_3: &str = "
+    ALTER TABLE samples ADD COLUMN output_var INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE samples ADD COLUMN lease_var INTEGER;
+    UPDATE samples SET lease_var = 0 WHERE lease_w IS NOT NULL;
 ";
 
 #[derive(Debug)]
@@ -87,8 +99,8 @@ pub struct Store {
     /// The stream's loss count as the file had it when it was opened.
     /// `Telemetry` keeps the running count and saves it with `save_lost`.
     lost_at_open: u64,
-    /// Whether opening it brought the file up from layout 1.
-    upgraded: bool,
+    /// The earlier layout opening it brought the file up from, if any.
+    upgraded_from: Option<i32>,
     /// How long each write blocks the thread first, in tests that need a
     /// slow disk.
     #[cfg(test)]
@@ -120,12 +132,12 @@ impl Store {
         Self::load(db, capacity, new_stream).expect("a new store")
     }
 
-    /// Makes the tables if the file is new, brings a layout 1 file up to
-    /// date, then reads back what the outbox asks about.
+    /// Makes the tables if the file is new, brings a file from an earlier
+    /// layout up to date, then reads back what the outbox asks about.
     fn load(mut db: Connection, capacity: usize, new_stream: u64) -> Result<Self, Error> {
         let tx = db.transaction()?;
         let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let upgraded = match version {
+        let upgraded_from = match version {
             0 => {
                 // A new file, unless something else already uses it.
                 let tables: u64 =
@@ -141,16 +153,22 @@ impl Store {
                     [new_stream.cast_signed()],
                 )?;
                 tx.pragma_update(None, "user_version", VERSION)?;
-                false
+                None
             }
-            // Layout 1 kept no loss count, so the count starts at 0. The
-            // change commits with the rest of the transaction, or not at all.
-            1 => {
-                tx.execute_batch("ALTER TABLE stream ADD COLUMN lost INTEGER NOT NULL DEFAULT 0")?;
+            // Each step from an earlier layout, in order. The change commits
+            // with the rest of the transaction, or not at all.
+            1 | 2 => {
+                if version < 2 {
+                    // Layout 1 kept no loss count, so the count starts at 0.
+                    tx.execute_batch(
+                        "ALTER TABLE stream ADD COLUMN lost INTEGER NOT NULL DEFAULT 0",
+                    )?;
+                }
+                tx.execute_batch(TO_LAYOUT_3)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
-                true
+                Some(version)
             }
-            VERSION => false,
+            VERSION => None,
             _ => return Err(Error::NotAStore),
         };
         let (id, last, lost): (i64, u64, u64) =
@@ -166,7 +184,7 @@ impl Store {
             len,
             last_sequence: (last > 0).then_some(last),
             lost_at_open: lost,
-            upgraded,
+            upgraded_from,
             #[cfg(test)]
             slow: Duration::ZERO,
         })
@@ -187,9 +205,10 @@ impl Store {
         self.lost_at_open
     }
 
-    /// Whether opening the store brought the file up from layout 1.
-    pub fn upgraded(&self) -> bool {
-        self.upgraded
+    /// The earlier layout opening the store brought the file up from, if
+    /// it was one.
+    pub fn upgraded_from(&self) -> Option<i32> {
+        self.upgraded_from
     }
 
     /// Saves the stream's count of lost samples. The count is written
@@ -239,14 +258,17 @@ impl Storage<Sample> for Store {
         let Record { sequence, payload } = record;
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO samples (sequence, time_ms, output_w, soc_permille, lease_w)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO samples
+                 (sequence, time_ms, output_w, soc_permille, lease_w, output_var, lease_var)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 sequence,
                 payload.time_ms,
                 payload.output_w,
                 payload.soc_permille,
                 payload.lease_w,
+                payload.output_var,
+                payload.lease_var,
             ],
         )?;
         tx.execute("UPDATE stream SET last_sequence = ?1", [sequence])?;
@@ -261,8 +283,8 @@ impl Storage<Sample> for Store {
         let record = self
             .db
             .query_row(
-                "SELECT sequence, time_ms, output_w, soc_permille, lease_w FROM samples
-                 WHERE sequence > ?1 ORDER BY sequence LIMIT 1",
+                "SELECT sequence, time_ms, output_w, soc_permille, lease_w, output_var, lease_var
+                 FROM samples WHERE sequence > ?1 ORDER BY sequence LIMIT 1",
                 [after.unwrap_or(0)],
                 |row| {
                     Ok(Record {
@@ -270,8 +292,10 @@ impl Storage<Sample> for Store {
                         payload: Sample {
                             time_ms: row.get(1)?,
                             output_w: row.get(2)?,
+                            output_var: row.get(5)?,
                             soc_permille: row.get(3)?,
                             lease_w: row.get(4)?,
+                            lease_var: row.get(6)?,
                         },
                     })
                 },
@@ -338,9 +362,32 @@ mod tests {
         Sample {
             time_ms: 1_764_370_000_000,
             output_w,
+            output_var: -700,
             soc_permille: 496,
             lease_w: Some(3000),
+            lease_var: Some(-1100),
         }
+    }
+
+    /// A record as one from before layout 3 reads back: 0 var, with a
+    /// lease of 0 var.
+    fn old_record(sequence: u64, output_w: i32) -> Record<Sample> {
+        Record {
+            sequence,
+            payload: Sample {
+                output_var: 0,
+                lease_var: Some(0),
+                ..sample(output_w)
+            },
+        }
+    }
+
+    /// The layout version in the store's file.
+    fn version(store: &Store) -> i32 {
+        store
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
     }
 
     fn record(sequence: u64, output_w: i32) -> Record<Sample> {
@@ -358,7 +405,8 @@ mod tests {
         assert_eq!(store.len(), 0);
         assert_eq!(store.last_sequence(), None);
         assert_eq!(store.lost_at_open(), 0);
-        assert!(!store.upgraded());
+        assert_eq!(store.upgraded_from(), None);
+        assert_eq!(version(&store), VERSION);
     }
 
     #[test]
@@ -434,30 +482,69 @@ mod tests {
                  sequence INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL,
                  output_w INTEGER NOT NULL, soc_permille INTEGER NOT NULL, lease_w INTEGER
              ) STRICT;
-             INSERT INTO stream VALUES (7, 2);
+             INSERT INTO stream VALUES (7, 3);
              INSERT INTO samples VALUES (2, 1764370000000, 2000, 496, 3000);
+             INSERT INTO samples VALUES (3, 1764370001000, 0, 496, NULL);
              PRAGMA user_version = 1;",
         )
         .unwrap();
         drop(db);
 
-        let store = Store::open(&dir.store(), 10, 8).unwrap();
-        assert!(store.upgraded());
+        let mut store = Store::open(&dir.store(), 10, 8).unwrap();
+        assert_eq!(store.upgraded_from(), Some(1));
         assert_eq!(store.stream(), 7);
-        assert_eq!(store.len(), 1);
-        assert_eq!(store.last_sequence(), Some(2));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.last_sequence(), Some(3));
         assert_eq!(store.lost_at_open(), 0);
-        assert_eq!(store.first_after(None).unwrap(), Some(record(2, 2000)));
+        assert_eq!(store.first_after(None).unwrap(), Some(old_record(2, 2000)));
+        let unleased = store.first_after(Some(2)).unwrap().unwrap().payload;
+        assert_eq!((unleased.lease_w, unleased.lease_var), (None, None));
+        // New records keep their vars.
+        store.push(record(4, 3000)).unwrap();
+        assert_eq!(store.first_after(Some(3)).unwrap(), Some(record(4, 3000)));
         drop(store);
 
         // The next open finds the current layout.
         let store = Store::open(&dir.store(), 10, 8).unwrap();
-        assert!(!store.upgraded());
-        let version: i32 = store
-            .db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, VERSION);
+        assert_eq!(store.upgraded_from(), None);
+        assert_eq!(version(&store), VERSION);
+        assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn a_layout_2_store_is_brought_up_to_date_and_keeps_its_records() {
+        let dir = Dir::new("upgrade-2");
+        // A store as layout 2 left it: a loss count, and no vars.
+        let db = Connection::open(dir.store()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE stream (
+                 id INTEGER NOT NULL, last_sequence INTEGER NOT NULL,
+                 lost INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             CREATE TABLE samples (
+                 sequence INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL,
+                 output_w INTEGER NOT NULL, soc_permille INTEGER NOT NULL, lease_w INTEGER
+             ) STRICT;
+             INSERT INTO stream VALUES (7, 6, 4);
+             INSERT INTO samples VALUES (5, 1764370000000, 1000, 496, 3000);
+             INSERT INTO samples VALUES (6, 1764370000000, 2000, 496, 3000);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(db);
+
+        let store = Store::open(&dir.store(), 10, 8).unwrap();
+        assert_eq!(store.upgraded_from(), Some(2));
+        assert_eq!(store.stream(), 7);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.last_sequence(), Some(6));
+        assert_eq!(store.lost_at_open(), 4);
+        assert_eq!(store.first_after(None).unwrap(), Some(old_record(5, 1000)));
+        assert_eq!(
+            store.first_after(Some(5)).unwrap(),
+            Some(old_record(6, 2000))
+        );
+        assert_eq!(version(&store), VERSION);
     }
 
     #[test]
@@ -467,6 +554,7 @@ mod tests {
             sequence: 2,
             payload: Sample {
                 lease_w: None,
+                lease_var: None,
                 ..sample(0)
             },
         };

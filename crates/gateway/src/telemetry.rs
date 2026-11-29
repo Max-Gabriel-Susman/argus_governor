@@ -215,8 +215,10 @@ mod tests {
         Sample {
             time_ms: 0,
             output_w,
+            output_var: 0,
             soc_permille: 500,
             lease_w: None,
+            lease_var: None,
         }
     }
 

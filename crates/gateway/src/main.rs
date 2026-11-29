@@ -95,10 +95,12 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if store.upgraded() {
+    if let Some(from) = store.upgraded_from() {
         info!(
             path = %options.store.display(),
-            "telemetry store brought up to date: it now counts lost samples"
+            from,
+            to = store::VERSION,
+            "telemetry store brought up to date, with every record kept"
         );
     }
     info!(
@@ -223,9 +225,14 @@ impl Reporter {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as u64),
             output_w: (site.output_milliwatts() as f64 / 1000.0).round() as i32,
+            output_var: (site.output_millivars() as f64 / 1000.0).round() as i32,
             soc_permille: site.soc().permille(),
             lease_w: match status {
                 LeaseStatus::Valid { setpoint, .. } => Some(setpoint.0),
+                _ => None,
+            },
+            lease_var: match status {
+                LeaseStatus::Valid { reactive, .. } => Some(reactive.0),
                 _ => None,
             },
         };
@@ -262,10 +269,9 @@ impl Reporter {
             Some(gap) => format!(", steps at most {} ms apart", gap.as_millis()),
             None => String::new(),
         };
-        let output_var = (site.output_millivars() as f64 / 1000.0).round() as i32;
         info!(
-            "output {} W, {output_var} var, soc {soc:.1} %, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
-            sample.output_w
+            "output {} W, {} var, soc {soc:.1} %, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
+            sample.output_w, sample.output_var
         );
     }
 }
