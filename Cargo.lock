@@ -311,6 +311,7 @@ name = "governor_upstream"
 version = "0.1.0"
 dependencies = [
  "governor_uplink",
+ "proptest",
  "serde",
  "serde_json",
  "tokio",

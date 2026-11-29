@@ -13,3 +13,9 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# For the property test of the setpoint stepping, against a plain model.
+proptest = { workspace = true }
+# Paused time, so lease timing can be tested without waiting for it.
+tokio = { workspace = true, features = ["test-util"] }

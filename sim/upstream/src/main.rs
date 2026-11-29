@@ -3,11 +3,14 @@
 //! lease, keeps their telemetry, and does nothing else.
 //!
 //!     cargo run -p governor_upstream -- [--listen ADDRESS] [--setpoint WATTS]
-//!         [--reactive VARS] [--duration MS] [--record PATH]
+//!         [--reactive VARS] [--duration MS] [--record PATH] [--commands ADDRESS]
+//!     cargo run -p governor_upstream -- send COMMAND --to ADDRESS
 //!
 //! It renews each lease three times per duration, so one lost renewal doesn't
 //! cost the site its power, and it numbers leases from just above the last one
-//! the site's birth says it accepted. It keeps each telemetry record once, by
+//! the site's birth says it accepted. With --commands it also takes operator
+//! commands on a loopback address (see `commands`): each steps the setpoints
+//! it holds (see `setpoints`), and every site gets a fresh lease at once. It keeps each telemetry record once, by
 //! (site, stream, sequence), and acknowledges what it has kept once a second.
 //!
 //! Without --record it keeps only its place in each stream, in memory, and
@@ -17,9 +20,13 @@
 //! then on the file is the only copy. A restart reads the file back and
 //! carries on, the way a real host's database would.
 
+mod commands;
+mod setpoints;
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,10 +34,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_uplink::{FromHost, FromSite, Receiver, Sample};
 use serde::{Deserialize, Serialize};
-use tokio::io::BufReader;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
+
+use crate::commands::Desk;
+use crate::setpoints::{Command, Held};
 
 /// The primary host's issuer ID, the only one a site takes leases from.
 const ISSUER: u16 = 1;
@@ -40,26 +51,56 @@ const ACK_PERIOD: Duration = Duration::from_secs(1);
 
 const USAGE: &str =
     "usage: governor_upstream [--listen ADDRESS] [--setpoint WATTS] [--reactive VARS]
-                         [--duration MS] [--record PATH]
+                         [--duration MS] [--record PATH] [--commands ADDRESS]
+       governor_upstream send COMMAND --to ADDRESS
   --listen    where to wait for sites (default 127.0.0.1:7420)
   --setpoint  watts to offer, positive to discharge (default 3000)
   --reactive  vars to offer with them, positive to inject (default 0)
   --duration  each lease's duration in milliseconds, at least 300 (default 6000)
-  --record    a file to keep records in, read back at the next start (default: none)";
+  --record    a file to keep records in, read back at the next start (default: none)
+  --commands  a loopback address to take commands on, such as 127.0.0.1:7422
+              (default: none, and no commands). Each one steps the setpoints, and
+              every site gets a fresh lease at once:
+                real-up        +500 W, to 5000 W discharging
+                real-down      -500 W, to 5000 W charging
+                reactive-up    +550 var, to 2200 var injecting
+                reactive-down  -550 var, to 2200 var absorbing
+              within a 5000 VA rating, real power first. With it, --setpoint
+              and --reactive must be within those ranges and the rating.
+  send        sends one command to the host's command port at --to, and prints
+              the reply; exits 0 if the command was carried out, 1 if not";
 
 /// What the command line asks for.
+enum Invocation {
+    Help,
+    Run(Options),
+    Send { command: Command, to: String },
+}
+
+/// What the host is to do.
 struct Options {
     listen: String,
     offer: Offer,
+    duration_ms: u32,
     record: Option<PathBuf>,
+    /// The command port, if any: a loopback address.
+    commands: Option<SocketAddr>,
 }
 
-/// The lease every site gets.
-#[derive(Clone, Copy)]
+/// The setpoints every site's lease carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Offer {
     setpoint_w: i32,
     setpoint_var: i32,
-    duration_ms: u32,
+}
+
+impl From<Held> for Offer {
+    fn from(held: Held) -> Self {
+        Self {
+            setpoint_w: held.setpoint_w(),
+            setpoint_var: held.setpoint_var(),
+        }
+    }
 }
 
 /// One record the host has kept: a line of the record file.
@@ -168,8 +209,24 @@ async fn main() -> ExitCode {
         .with_ansi(std::io::stdout().is_terminal())
         .init();
     let options = match parse(std::env::args().skip(1)) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
+        Ok(Invocation::Run(options)) => options,
+        Ok(Invocation::Send { command, to }) => {
+            return match commands::send(&to, command).await {
+                Ok(reply) => {
+                    println!("{reply}");
+                    if reply.starts_with("held ") {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("governor_upstream: can't send {command} to {to}: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(Invocation::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
@@ -199,7 +256,7 @@ async fn main() -> ExitCode {
             }
         },
     };
-    let (listen, offer) = (options.listen, options.offer);
+    let (listen, offer, duration_ms) = (options.listen, options.offer, options.duration_ms);
     let listener = match TcpListener::bind(&listen).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -207,11 +264,33 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Where every site's connection learns the setpoints. Without a command
+    // port nothing ever changes them; with one, the desk does.
+    let fixed = watch::Sender::new(offer);
+    let (offers, desk) = match options.commands {
+        None => (fixed.subscribe(), None),
+        Some(address) => {
+            let commands = match TcpListener::bind(address).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    eprintln!("governor_upstream: can't take commands on {address}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let held = Held::new(offer.setpoint_w, offer.setpoint_var)
+                .expect("checked when the options were read");
+            let desk = Arc::new(Desk::new(held));
+            info!(%address, "taking commands");
+            tokio::spawn(take_commands(commands, Arc::clone(&desk)));
+            (desk.watch(), Some(desk))
+        }
+    };
     info!(
         %listen,
         setpoint_w = offer.setpoint_w,
         setpoint_var = offer.setpoint_var,
-        duration_ms = offer.duration_ms,
+        duration_ms,
+        commands = desk.is_some(),
         "waiting for sites"
     );
     let streams = Arc::new(Mutex::new(streams));
@@ -220,8 +299,10 @@ async fn main() -> ExitCode {
             Ok((stream, peer)) => {
                 info!(%peer, "site connected");
                 let streams = Arc::clone(&streams);
+                let offers = offers.clone();
                 tokio::spawn(async move {
-                    match serve(stream, offer, &streams).await {
+                    let (read, write) = stream.into_split();
+                    match serve(read, write, duration_ms, offers, &streams).await {
                         Ok(()) => info!(%peer, "site disconnected"),
                         Err(e) => warn!(%peer, "link: {e}"),
                     }
@@ -232,10 +313,37 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Answers each connection to the command port, until the host stops.
+async fn take_commands(listener: TcpListener, desk: Arc<Desk>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let desk = Arc::clone(&desk);
+                tokio::spawn(async move {
+                    if let Err(e) = commands::serve(stream, &desk).await {
+                        warn!(%peer, "command connection: {e}");
+                    }
+                });
+            }
+            Err(e) => warn!("accept on the command port: {e}"),
+        }
+    }
+}
+
 /// Serves one site: reads its birth, then leases it, stores its telemetry and
-/// acknowledges it, until it goes away.
-async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io::Result<()> {
-    let (read, mut write) = stream.into_split();
+/// acknowledges it, until it goes away. Each lease carries the latest
+/// setpoints from `offers`, and a change sends a fresh lease at once.
+async fn serve<R, W>(
+    read: R,
+    mut write: W,
+    duration_ms: u32,
+    mut offers: watch::Receiver<Offer>,
+    streams: &Mutex<Streams>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut receiver = Receiver::new(BufReader::new(read));
     let Some(FromSite::Birth {
         site,
@@ -267,7 +375,7 @@ async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io:
         Some(last) => last.checked_add(1).ok_or_else(exhausted)?,
         None => 1,
     };
-    let mut renew = tokio::time::interval(Duration::from_millis(u64::from(offer.duration_ms / 3)));
+    let mut renew = tokio::time::interval(Duration::from_millis(u64::from(duration_ms / 3)));
     renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ack = tokio::time::interval(ACK_PERIOD);
     ack.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -278,13 +386,14 @@ async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io:
     loop {
         tokio::select! {
             _ = renew.tick() => {
+                let offer = *offers.borrow_and_update();
                 let lease = FromHost::Lease {
                     issuer: ISSUER,
                     boot_nonce,
                     sequence,
                     setpoint_w: offer.setpoint_w,
                     setpoint_var: offer.setpoint_var,
-                    duration_ms: offer.duration_ms,
+                    duration_ms,
                 };
                 // The outage drill holds the site's output against the leases
                 // the host sent: when, by the wall clock, and the boot nonce
@@ -292,10 +401,22 @@ async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io:
                 // between can only have logged a lease it didn't send, never
                 // sent one it didn't log.
                 let sent_ms = unix_ms();
-                info!(site, boot_nonce, sequence, sent_ms, "sending a lease");
+                info!(
+                    site,
+                    boot_nonce,
+                    sequence,
+                    sent_ms,
+                    setpoint_w = offer.setpoint_w,
+                    setpoint_var = offer.setpoint_var,
+                    "sending a lease"
+                );
                 governor_uplink::send(&mut write, &lease).await?;
                 sequence = sequence.checked_add(1).ok_or_else(exhausted)?;
             }
+            // New setpoints: a fresh lease now, with the next renewal a third
+            // of the duration after it. Changes that come faster than this
+            // connection can send go out together, as the latest setpoints.
+            Ok(()) = offers.changed() => renew.reset_immediately(),
             _ = ack.tick() => {
                 let through = {
                     let streams = streams.lock().unwrap_or_else(PoisonError::into_inner);
@@ -401,18 +522,23 @@ impl Counts {
     }
 }
 
-/// The options, or `None` for --help.
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
+/// What the arguments ask for.
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     let mut options = Options {
         listen: String::from("127.0.0.1:7420"),
         offer: Offer {
             setpoint_w: 3000,
             setpoint_var: 0,
-            duration_ms: 6000,
         },
+        duration_ms: 6000,
         record: None,
+        commands: None,
     };
+    let mut first = true;
     while let Some(flag) = args.next() {
+        if std::mem::take(&mut first) && flag == "send" {
+            return parse_send(args);
+        }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--listen" => options.listen = value()?,
@@ -425,18 +551,50 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
                     value()?.parse().map_err(|e| format!("--reactive: {e}"))?
             }
             "--duration" => {
-                options.offer.duration_ms =
-                    value()?.parse().map_err(|e| format!("--duration: {e}"))?
+                options.duration_ms = value()?.parse().map_err(|e| format!("--duration: {e}"))?
             }
             "--record" => options.record = Some(value()?.into()),
-            "--help" | "-h" => return Ok(None),
+            "--commands" => {
+                options.commands =
+                    Some(commands::loopback(&value()?).map_err(|e| format!("--commands: {e}"))?)
+            }
+            "--help" | "-h" => return Ok(Invocation::Help),
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
-    if options.offer.duration_ms < 300 {
+    if options.duration_ms < 300 {
         return Err("--duration: at least 300 ms".into());
     }
-    Ok(Some(options))
+    // Commands step the setpoints within the ranges and the rating, so they
+    // have to start inside them. Without commands, the host offers whatever
+    // it's told, which is how a site's own limits get tested.
+    if options.commands.is_some() {
+        Held::new(options.offer.setpoint_w, options.offer.setpoint_var)
+            .map_err(|e| format!("with --commands, the starting setpoints: {e}"))?;
+    }
+    Ok(Invocation::Run(options))
+}
+
+/// The arguments after `send`.
+fn parse_send(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
+    let mut command = None;
+    let mut to = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--to" => to = Some(args.next().ok_or("--to needs a value")?),
+            "--help" | "-h" => return Ok(Invocation::Help),
+            _ if command.is_none() => {
+                command = Some(Command::from_name(&arg).ok_or(format!(
+                    "send: {arg:?} isn't a command; the commands are real-up, real-down, \
+                     reactive-up and reactive-down"
+                ))?)
+            }
+            _ => return Err(format!("send: unknown argument {arg}")),
+        }
+    }
+    let command = command.ok_or("send: which command?")?;
+    let to = to.ok_or("send: --to, the host's command port, such as 127.0.0.1:7422")?;
+    Ok(Invocation::Send { command, to })
 }
 
 #[cfg(test)]
@@ -554,10 +712,222 @@ mod tests {
         assert_eq!(samples[1], record("bench-1", 9, 6).sample);
     }
 
-    fn parsed(args: &[&str]) -> Options {
+    fn parse_args(args: &[&str]) -> Result<Invocation, String> {
         parse(args.iter().map(|arg| arg.to_string()))
-            .unwrap()
-            .unwrap()
+    }
+
+    fn parsed(args: &[&str]) -> Options {
+        match parse_args(args) {
+            Ok(Invocation::Run(options)) => options,
+            Ok(_) => panic!("not a run"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn the_command_port_is_off_unless_asked_for() {
+        assert_eq!(parsed(&[]).commands, None);
+        let options = parsed(&["--commands", "127.0.0.1:7422"]);
+        assert_eq!(options.commands, Some("127.0.0.1:7422".parse().unwrap()));
+        assert!(parse_args(&["--commands", "0.0.0.0:7422"]).is_err());
+        assert!(parse_args(&["--commands"]).is_err());
+    }
+
+    #[test]
+    fn with_commands_the_starting_setpoints_must_be_in_range() {
+        let commands = ["--commands", "127.0.0.1:7422"];
+        let with = |more: &[&str]| parse_args(&[&commands[..], more].concat()).map(|_| ());
+        assert!(with(&["--setpoint", "-5000"]).is_ok());
+        assert!(with(&["--setpoint", "4500", "--reactive", "2179"]).is_ok());
+        assert!(with(&["--setpoint", "5500"]).is_err());
+        assert!(with(&["--reactive", "-2750"]).is_err());
+        assert!(
+            with(&["--setpoint", "4500", "--reactive", "2200"]).is_err(),
+            "the rating"
+        );
+        // Without commands, the host offers what it's told.
+        assert_eq!(parsed(&["--setpoint", "5500"]).offer.setpoint_w, 5500);
+    }
+
+    #[test]
+    fn send_takes_a_command_and_an_address() {
+        let Ok(Invocation::Send { command, to }) =
+            parse_args(&["send", "reactive-down", "--to", "127.0.0.1:7422"])
+        else {
+            panic!("not a send");
+        };
+        assert_eq!(
+            (command, to.as_str()),
+            (Command::ReactiveDown, "127.0.0.1:7422")
+        );
+        assert!(matches!(
+            parse_args(&["send", "--to", "127.0.0.1:7422", "real-up"]),
+            Ok(Invocation::Send {
+                command: Command::RealUp,
+                ..
+            })
+        ));
+        assert!(parse_args(&["send", "real-up"]).is_err(), "no address");
+        assert!(
+            parse_args(&["send", "--to", "127.0.0.1:7422"]).is_err(),
+            "no command"
+        );
+        assert!(parse_args(&["send", "left", "--to", "127.0.0.1:7422"]).is_err());
+        assert!(parse_args(&["send", "real-up", "real-up", "--to", "x"]).is_err());
+        // Only as the first argument.
+        assert!(parse_args(&["--setpoint", "0", "send"]).is_err());
+    }
+
+    /// The site's side of a link to `serve`: sends the birth and reads
+    /// leases, as the gateway's link does.
+    struct Site {
+        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        receiver: Receiver<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    }
+
+    impl Site {
+        async fn connect(link: tokio::io::DuplexStream) -> Self {
+            let (read, mut write) = tokio::io::split(link);
+            let birth = FromSite::Birth {
+                site: "bench-1".into(),
+                boot_nonce: 77,
+                last_lease_sequence: Some(4),
+                stream: 9,
+                lost: 0,
+            };
+            governor_uplink::send(&mut write, &birth).await.unwrap();
+            Self {
+                write,
+                receiver: Receiver::new(BufReader::new(read)),
+            }
+        }
+
+        /// The next lease: its sequence and setpoints, and when it came.
+        async fn lease(&mut self) -> (u32, i32, i32, tokio::time::Instant) {
+            loop {
+                match self.receiver.next::<FromHost>().await.unwrap().unwrap() {
+                    FromHost::Lease {
+                        sequence,
+                        setpoint_w,
+                        setpoint_var,
+                        duration_ms,
+                        ..
+                    } => {
+                        assert_eq!(duration_ms, 6000);
+                        let now = tokio::time::Instant::now();
+                        return (sequence, setpoint_w, setpoint_var, now);
+                    }
+                    FromHost::Ack { .. } => {}
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_changes_the_next_lease_at_once() {
+        let desk = Desk::new(Held::new(3000, 1500).unwrap());
+        let streams = Mutex::new(Streams::default());
+        let (host, site) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(host);
+        let host = serve(read, write, 6000, desk.watch(), &streams);
+        let site = async {
+            let mut site = Site::connect(site).await;
+            let (sequence, w, var, first) = site.lease().await;
+            assert_eq!((sequence, w, var), (5, 3000, 1500), "above the birth's 4");
+            // With no commands, the setpoints hold and the lease is renewed
+            // a third of the duration on.
+            let (sequence, w, var, renewed) = site.lease().await;
+            assert_eq!((sequence, w, var), (6, 3000, 1500));
+            assert_eq!(renewed - first, Duration::from_secs(2));
+
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let sent = tokio::time::Instant::now();
+            assert_eq!(desk.apply("real-up"), "held 3500 W, 1500 var");
+            let (sequence, w, var, fresh) = site.lease().await;
+            assert_eq!((sequence, w, var), (7, 3500, 1500), "a fresh lease");
+            assert_eq!(fresh, sent, "at once, not at the next renewal");
+
+            // Renewals carry on from the fresh lease, with the new setpoints.
+            let (sequence, w, var, renewed) = site.lease().await;
+            assert_eq!((sequence, w, var), (8, 3500, 1500));
+            assert_eq!(renewed - fresh, Duration::from_secs(2));
+
+            // Each change is a fresh lease, up to the limit.
+            assert_eq!(desk.apply("reactive-up"), "held 3500 W, 2050 var");
+            let (sequence, _, var, _) = site.lease().await;
+            assert_eq!((sequence, var), (9, 2050));
+            assert_eq!(desk.apply("reactive-up"), "held 3500 W, 2200 var");
+            assert_eq!(site.lease().await.2, 2200);
+
+            // A refused command sends nothing new: the next lease is the
+            // renewal, a third of the duration on.
+            let before = tokio::time::Instant::now();
+            assert!(desk.apply("reactive-up").starts_with("refused"));
+            let (_, _, var, renewed) = site.lease().await;
+            assert_eq!(var, 2200);
+            assert_eq!(renewed - before, Duration::from_secs(2), "only the renewal");
+            drop(site.write);
+        };
+        let (served, ()) = tokio::join!(host, site);
+        served.unwrap();
+    }
+
+    /// The same over loopback sockets, with the command sent the way
+    /// `governor_upstream send` sends it. Leases last a minute, so the next
+    /// renewal is 20 s away and a lease that comes sooner is the fresh one;
+    /// the timeouts only stop a broken build from hanging.
+    #[tokio::test]
+    async fn a_command_sent_by_hand_reaches_the_sites_next_lease() {
+        const HANG: Duration = Duration::from_secs(10);
+        let commands = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let commands_at = commands.local_addr().unwrap().to_string();
+        let sites = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sites_at = sites.local_addr().unwrap();
+        let desk = Arc::new(Desk::new(Held::new(-1000, 0).unwrap()));
+        tokio::spawn(take_commands(commands, Arc::clone(&desk)));
+        let offers = desk.watch();
+        tokio::spawn(async move {
+            let (stream, _) = sites.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let streams = Mutex::new(Streams::default());
+            serve(read, write, 60_000, offers, &streams).await
+        });
+
+        let link = tokio::net::TcpStream::connect(sites_at).await.unwrap();
+        let (read, mut write) = link.into_split();
+        let birth = FromSite::Birth {
+            site: "bench-1".into(),
+            boot_nonce: 77,
+            last_lease_sequence: None,
+            stream: 9,
+            lost: 0,
+        };
+        governor_uplink::send(&mut write, &birth).await.unwrap();
+        let mut receiver = Receiver::new(BufReader::new(read));
+        let mut lease = async || {
+            let message = tokio::time::timeout(HANG, receiver.next())
+                .await
+                .expect("no lease")
+                .unwrap()
+                .unwrap();
+            match message {
+                FromHost::Lease {
+                    sequence,
+                    setpoint_w,
+                    setpoint_var,
+                    ..
+                } => (sequence, setpoint_w, setpoint_var),
+                FromHost::Ack { .. } => panic!("an ack with no telemetry"),
+            }
+        };
+        assert_eq!(lease().await, (1, -1000, 0));
+
+        let reply = tokio::time::timeout(HANG, commands::send(&commands_at, Command::ReactiveDown))
+            .await
+            .expect("no reply")
+            .unwrap();
+        assert_eq!(reply, "held -1000 W, -550 var");
+        assert_eq!(lease().await, (2, -1000, -550));
     }
 
     #[test]
