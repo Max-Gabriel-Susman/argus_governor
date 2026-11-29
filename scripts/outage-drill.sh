@@ -19,18 +19,21 @@
 #      the gateway gets kill -9. The host resumes, and the gateway starts
 #      again on the same store.
 #
+# The host offers 3000 W and 1500 var with every lease.
+#
 # Then two checks, made from the host's side so the gateway doesn't grade
 # itself:
-#   1. Without a valid lease, the output only moves toward 0 W. The output
-#      comes from the host's record file, where the samples taken during an
-#      outage arrive as replays with their original times. The leases are the
-#      ones the host's log says it sent: when, and the boot nonce each quoted.
-#      A gateway run that hasn't been sent a lease quoting its boot nonce is
-#      at 0 W. Once a lease's duration has passed with no renewal, the output
-#      never rises, and from that duration plus setpoint over ramp rate plus
-#      one sample period on (10 s on the bench), it's 0 W. Samples are a
-#      second apart, so a rise between two of them is left to the core's
-#      property test.
+#   1. Without a valid lease, the output only moves toward 0 W and 0 var.
+#      The output comes from the host's record file, where the samples taken
+#      during an outage arrive as replays with their original times. The
+#      leases are the ones the host's log says it sent: when, and the boot
+#      nonce each quoted. A gateway run that hasn't been sent a lease quoting
+#      its boot nonce is at 0 W and 0 var. Once a lease's duration has passed
+#      with no renewal, neither output's magnitude ever rises, and each is 0
+#      from that duration plus its setpoint over the ramp rate plus one
+#      sample period on (10 s for the watts and 8.5 s for the vars on the
+#      bench). Samples are a second apart, so a rise between two of them is
+#      left to the core's property test.
 #   2. Every sample stored exactly once. The host's record file holds the
 #      gateway's stream from sequence 1 on, each number once and none
 #      missing; with what still waits in the gateway's store, it covers every
@@ -71,7 +74,9 @@ found=
 # The bench's numbers, which check 1's bound is worked out from: the lease the
 # host offers (passed to it below), the gateway's ramp limit (`max_ramp` in
 # crates/gateway/src/site.rs) and its sample period (`REPORT` in its main.rs).
+# The ramp limit covers vars too, at the same number per second.
 setpoint_w=3000
+setpoint_var=1500
 duration_ms=6000
 ramp_w_per_s=1000
 sample_ms=1000
@@ -80,10 +85,11 @@ sample_ms=1000
 # it, and acts on a lapse at its next 100 ms control step.
 grace_ms=250
 bound_ms=$((duration_ms + setpoint_w * 1000 / ramp_w_per_s + sample_ms))
+var_bound_ms=$((duration_ms + setpoint_var * 1000 / ramp_w_per_s + sample_ms))
 
-# A status line at full output with at most one sample waiting: the one taken
-# that second.
-steady='output 3000 W, .*, [01] unacknowledged, '
+# A status line at full output, real and reactive, with at most one sample
+# waiting: the one taken that second.
+steady="output $setpoint_w W, $setpoint_var var, .*, [01] unacknowledged, "
 
 say() {
     printf 'outage-drill: %s\n' "$*"
@@ -164,7 +170,7 @@ start_host() {
     local before
     before=$(mark "$host_log")
     "$bin/governor_upstream" --listen "127.0.0.1:$port" --setpoint "$setpoint_w" \
-        --duration "$duration_ms" --record "$records" >>"$host_log" 2>&1 &
+        --reactive "$setpoint_var" --duration "$duration_ms" --record "$records" >>"$host_log" 2>&1 &
     host_pid=$!
     await "$host_log" "waiting for sites" 10 "$before"
 }
@@ -333,12 +339,13 @@ passed=true
 
 # Check 1. The samples of the gateway's stream, from the host's record file,
 # in the order the host kept them, which is sequence order: their time and
-# output. The leases the host sent: when, and the boot nonce each quoted.
+# output, real and reactive. The leases the host sent: when, and the boot
+# nonce each quoted.
 grep -F "\"stream\":$stream," "$records" |
-    sed -E 's/.*"time_ms":([0-9]+),"output_w":(-?[0-9]+),.*/\1 \2/' >"$dir/samples.txt" || true
+    sed -E 's/.*"time_ms":([0-9]+),"output_w":(-?[0-9]+),"output_var":(-?[0-9]+),.*/\1 \2 \3/' >"$dir/samples.txt" || true
 sed -nE 's/.* sending a lease .* boot_nonce=([0-9]+) .* sent_ms=([0-9]+).*/\2 \1/p' "$host_log" >"$dir/leases.txt"
-read -r wrong lapses margin restarted held_over < <(
-    awk -v duration="$duration_ms" -v grace="$grace_ms" -v bound="$bound_ms" '
+read -r wrong lapses margin var_lapses var_margin restarted held_over < <(
+    awk -v duration="$duration_ms" -v grace="$grace_ms" -v bound="$bound_ms" -v var_bound="$var_bound_ms" '
         # The gateway run going at time t: the last one started by then.
         function run_of(t,    r, i) {
             r = 0
@@ -369,7 +376,9 @@ read -r wrong lapses margin restarted held_over < <(
         {
             t = $1 + 0
             w = $2 + 0
+            v = $3 + 0
             size = w < 0 ? -w : w
+            var_size = v < 0 ? -v : v
             r = run_of(t)
             if (r != current) {
                 current = r
@@ -382,6 +391,7 @@ read -r wrong lapses margin restarted held_over < <(
             if (held == 0) {
                 # No lease quoting this run'"'"'s boot nonce yet.
                 if (w != 0) complain(sprintf("run %d at %d W before any lease quoting its boot nonce", r, w))
+                if (v != 0) complain(sprintf("run %d at %d var before any lease quoting its boot nonce", r, v))
                 # After a restart, and while the last run'"'"'s last lease would
                 # still have held: where a lease carried over would show.
                 if (r > 1) {
@@ -396,6 +406,8 @@ read -r wrong lapses margin restarted held_over < <(
                         lapses++
                         last_on[lapses] = -1
                         past[lapses] = 0
+                        var_last_on[lapses] = -1
+                        var_past[lapses] = 0
                     }
                     ago = (t - sent) / 1000
                     if (had && (size > before || (w != 0 && (w < 0) != (was < 0))))
@@ -405,38 +417,64 @@ read -r wrong lapses margin restarted held_over < <(
                         if (w != 0) complain(sprintf("still at %d W %.1f s after the host'"'"'s last lease", w, ago))
                     }
                     if (w != 0) last_on[lapses] = t - sent
+                    # Reactive power, to the same promise within its own bound.
+                    if (had && (var_size > var_before || (v != 0 && (v < 0) != (var_was < 0))))
+                        complain(sprintf("rising, %d var to %d var, %.1f s after the host'"'"'s last lease", var_was, v, ago))
+                    if (t >= sent + var_bound) {
+                        var_past[lapses]++
+                        if (v != 0) complain(sprintf("still at %d var %.1f s after the host'"'"'s last lease", v, ago))
+                    }
+                    if (v != 0) var_last_on[lapses] = t - sent
                 }
             }
             had = 1
             was = w
             before = size
+            var_was = v
+            var_before = var_size
         }
-        END {
-            checked = 0
+        # The lapses that lasted past a bound, and how far inside it the
+        # closest came: the bound less the last sample above 0, counted from
+        # the host'"'"'s last lease.
+        function judge(limit, pasts, ons,    i, m, closest) {
+            judged = 0
             closest = ""
             for (i = 1; i <= lapses; i++) {
-                if (past[i] == 0) continue
-                checked++
-                m = bound - (last_on[i] < 0 ? duration + grace : last_on[i])
+                if (pasts[i] == 0) continue
+                judged++
+                m = limit - (ons[i] < 0 ? duration + grace : ons[i])
                 if (closest == "" || m < closest) closest = m
             }
-            printf "%d %d %s %d %d\n", wrong + 0, checked, (closest == "" ? 0 : closest), restarted + 0, held_over + 0
+            return closest == "" ? 0 : closest
+        }
+        END {
+            margin = judge(bound, past, last_on)
+            checked = judged
+            var_margin = judge(var_bound, var_past, var_last_on)
+            var_checked = judged
+            printf "%d %d %s %d %s %d %d\n", wrong + 0, checked, margin, var_checked, var_margin, restarted + 0, held_over + 0
         }
     ' "$starts" "$dir/leases.txt" "$dir/samples.txt"
 )
 [[ -n "${held_over:-}" ]] || fail "check 1 couldn't be worked out"
-if ((lapses == 0)); then
-    judged="no lapse lasted past the $(seconds $bound_ms) s bound, so none could be judged"
-elif ((margin >= 0)); then
-    judged="$lapses lapses lasted past the $(seconds $bound_ms) s bound, each last above 0 W at least $(seconds "$margin") s before it"
+# How the lapses that outlasted a bound did against it: $1 lapses, the closest
+# margin $2, the bound $3, and the unit $4.
+against() {
+    local count=$1 closest=$2 limit=$3 unit=$4
+    if ((count == 0)); then
+        echo "no lapse lasted past the $(seconds "$limit") s bound for $unit, so none could be judged"
+    elif ((closest >= 0)); then
+        echo "$count lapses lasted past the $(seconds "$limit") s bound for $unit, each last above 0 $unit at least $(seconds "$closest") s before it"
+    else
+        echo "$count lapses lasted past the $(seconds "$limit") s bound for $unit, the slowest still above 0 $unit $(seconds $((-closest))) s after it"
+    fi
+}
+judged="$(against "$lapses" "$margin" "$bound_ms" W); $(against "$var_lapses" "$var_margin" "$var_bound_ms" var)"
+summary="$judged; after the restarts, $restarted samples were 0 W and 0 var until a lease quoted the new boot nonce, $held_over of them while the last lease before would still have held"
+if ((wrong == 0 && lapses >= 2 && var_lapses >= 2 && held_over >= 2)); then
+    say "check 1, without a valid lease the output only moves toward 0 W and 0 var: $summary: PASS"
 else
-    judged="$lapses lapses lasted past the $(seconds $bound_ms) s bound, the slowest still above 0 W $(seconds $((-margin))) s after it"
-fi
-summary="$judged; after the restarts, $restarted samples were 0 W until a lease quoted the new boot nonce, $held_over of them while the last lease before would still have held"
-if ((wrong == 0 && lapses >= 2 && held_over >= 2)); then
-    say "check 1, without a valid lease the output only moves toward 0 W: $summary: PASS"
-else
-    say "check 1, without a valid lease the output only moves toward 0 W: $summary, $wrong samples wrong: FAIL"
+    say "check 1, without a valid lease the output only moves toward 0 W and 0 var: $summary, $wrong samples wrong: FAIL"
     passed=false
 fi
 

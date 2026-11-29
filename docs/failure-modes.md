@@ -4,7 +4,7 @@ What can go wrong between the site and the primary host, how the gateway notices
 
 Everything here protects the site's two promises:
 
-1. Without a valid lease, the output only moves toward 0 W.
+1. Without a valid lease, the output only moves toward 0 W and 0 var.
 2. Telemetry is kept until the host acknowledges it, the host stores each record once, and a sample lost before it was stored is counted and reported.
 
 The drill checks both from the host's side: the output from the samples in the host's record file, against the leases the host's log says it sent. Samples are a second apart, so a rise between two of them is left to the core's property test.

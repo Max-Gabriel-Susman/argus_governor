@@ -29,7 +29,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
-| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh` |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -340,7 +340,7 @@ The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, log
 
 ### The outage drill
 
-`scripts/outage-drill.sh` does all of that by itself, and checks the outcome. It runs the stand-in host and the gateway through four failures, each starting and ending at full output with nothing left waiting:
+`scripts/outage-drill.sh` does all of that by itself, and checks the outcome. The host offers 3000 W and 1500 var with every lease. The drill runs the host and the gateway through four failures, each starting and ending at full output, real and reactive, with nothing left waiting:
 
 1. **Host stopped.** The host stops, the gateway's lease lapses and its output ramps to 0 W, then the host starts again on its record file and takes the backlog.
 2. **Host frozen.** The host is stopped with SIGSTOP, which keeps its connections open. The gateway gives up on it after 5 s without an acknowledgment, the lease lapses, and the host resumes.
@@ -349,7 +349,7 @@ The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, log
 
 Then it checks both promises from the host's side, so the gateway doesn't grade itself:
 
-- **Without a valid lease, the output only moves toward 0 W.** The output comes from the host's record file, where samples taken during an outage arrive as replays with their original times. The leases come from the host's log: when each was sent, and the boot nonce it quoted. A gateway run that hasn't been sent a lease quoting its boot nonce must be at 0 W, which covers the restart, while the old lease would still have held. After a lease's duration passes without a renewal, the output never rises, and from that duration plus setpoint over ramp rate plus one sample period on (10 s after the host's last lease, on the bench) it's 0 W. The drill prints how far inside that bound the closest lapse came. Samples are a second apart, so a rise between two of them is left to the [property test](#property-tests).
+- **Without a valid lease, the output only moves toward 0 W and 0 var.** The output comes from the host's record file, where samples taken during an outage arrive as replays with their original times. The leases come from the host's log: when each was sent, and the boot nonce it quoted. A gateway run that hasn't been sent a lease quoting its boot nonce must be at 0 W and 0 var, which covers the restart, while the old lease would still have held. After a lease's duration passes without a renewal, neither output's magnitude ever rises, and each is 0 from that duration plus its setpoint over the ramp rate plus one sample period on: 10 s after the host's last lease for the 3000 W, and 8.5 s for the 1500 var. The drill prints how far inside each bound the closest lapse came. Samples are a second apart, so a rise between two of them is left to the [property test](#property-tests).
 - **Every sample stored exactly once.** The host's records from sequence 1 on, with what still waits in the gateway's store, cover every sequence number the gateway gave out, each kept by the host once, and the stream's loss count is still 0. The store is read only after the gateway stops, since the gateway holds its lock exclusively.
 
 ```bash
@@ -359,9 +359,9 @@ scripts/outage-drill.sh
 It takes about a minute and ends like this, with your own numbers:
 
 ```text
-outage-drill: check 1, without a valid lease the output only moves toward 0 W: 2 lapses lasted past the 10.0 s bound, each last above 0 W at least 1.8 s before it; after the restarts, 8 samples were 0 W until a lease quoted the new boot nonce, 4 of them while the last lease before would still have held: PASS
-outage-drill: check 2, every sample stored exactly once: the host kept 1 to 58, the store still holds 58, the gateway numbered up to 58, and none was lost: PASS
-outage-drill: PASS, in 57 s; the logs are in target/drill
+outage-drill: check 1, without a valid lease the output only moves toward 0 W and 0 var: 2 lapses lasted past the 10.0 s bound for W, each last above 0 W at least 1.5 s before it; 2 lapses lasted past the 8.5 s bound for var, each last above 0 var at least 1.0 s before it; after the restarts, 9 samples were 0 W and 0 var until a lease quoted the new boot nonce, 5 of them while the last lease before would still have held: PASS
+outage-drill: check 2, every sample stored exactly once: the host kept 1 to 60, the store still holds 61, the gateway numbered up to 61, and none was lost: PASS
+outage-drill: PASS, in 59 s; the logs are in target/drill
 ```
 
 Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through. CI doesn't run that yet, since strace in CI's container is untested.
