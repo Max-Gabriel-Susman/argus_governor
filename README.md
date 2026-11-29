@@ -27,15 +27,15 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
-| CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
+| CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
-| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, and a simulated battery |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh` |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the outage drill, a script that cuts the link and kills the gateway and then checks both promises, and the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
+Next: the first boot on the box when it arrives, and specs for over-the-air updates and remote access. After that, site control moves from the gateway to the node, over a serial cable.
 
 ## Target hardware
 
@@ -110,6 +110,7 @@ argus_governor/
 │   └── uplink/                 governor_uplink: the messages between the site and the host
 │       └── src/lib.rs
 ├── docs/
+│   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── inventory/
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   └── references.md           public specifications and documents the code follows
@@ -117,6 +118,7 @@ argus_governor/
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
+│   ├── outage-drill.sh         the host and the gateway through four failures, then both promises checked
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 ├── sim/
 │   └── upstream/               governor_upstream: a stand-in for the primary host
@@ -139,7 +141,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also cargo-deny: the version CI uses, checked against its published checksum.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with (`sudo apt install sqlite3`), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -224,7 +226,8 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 4. both images, debug and release;
 5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
-7. the dependency policy in `deny.toml` (`cargo deny`).
+7. the dependency policy in `deny.toml` (`cargo deny`);
+8. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`).
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
@@ -290,11 +293,11 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 `governor_gateway` is the Linux service at the site. It keeps the link to the primary host and the site's telemetry, and until milestone 5 moves site control onto the node, it's the site controller too: ten times a second it runs the core's controller against a simulated battery, 10 kWh with no losses and starting half full, under the same kind of limits the node has.
 
-The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, the ID of its telemetry stream, and how many samples the stream has lost (below). `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power. With `--record PATH` it keeps each record it stores in a file, one JSON object per line, and syncs the file to disk before each acknowledgment, because the gateway deletes what an acknowledgment covers. When it starts again, it reads the file back and carries on.
+The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, the ID of its telemetry stream, and how many samples the stream has lost (below). `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power. With `--record PATH` it keeps each record it stores in a file, one JSON object per line, and syncs the file to disk before each acknowledgment, because the gateway deletes what an acknowledgment covers. When it starts again, it reads the file back and carries on. It logs each lease just before sending it, with the boot nonce the lease quotes and the time by the wall clock, which the outage drill holds the gateway's output against.
 
 Once a second the gateway records a sample in the core's outbox: the output, the state of charge, the lease's setpoint and the time. Samples go up oldest first, at most 500 a second, and stay until the host acknowledges them. The host keeps each one once, by (site, stream, sequence), and acknowledges what it has kept once a second. A host that hangs keeps the connection open, so the gateway gives up on one that acknowledges nothing for 5 s, connects again, and sends everything unacknowledged once more, marked as replays.
 
-The outbox keeps its records in SQLite, in `telemetry.db` unless `--store` names another file. Each sample is on disk before it's sent, an acknowledgment deletes everything it covers in one statement, and the file holds a week of samples, or as many as `--capacity` says. It also holds the stream's ID and the last sequence number, so after a crash or `kill -9` the gateway carries on where it stopped, under the same stream, and the host can tell what it already has. It's designed to do the same after a power cut, since every sample is synced to disk, but that hasn't been tested yet. The link and the store run on a thread of their own, so a slow disk never delays a control step.
+The outbox keeps its records in SQLite, in `telemetry.db` unless `--store` names another file. Each sample is on disk before it's sent, an acknowledgment deletes everything it covers in one statement, and the file holds a week of samples, or as many as `--capacity` says. It also holds the stream's ID and the last sequence number, so after a crash or `kill -9` the gateway carries on where it stopped, under the same stream, and the host can tell what it already has. It's designed to do the same after a power cut, since every sample is synced to disk, but that hasn't been tested yet. The link and the store run on a thread of their own, so a slow disk never delays a control step, and on that thread the link serves the host before the store, so a slow disk delays telemetry, not leases.
 
 A sample can still be lost: when the store is full or failing, or when the link falls more than a minute behind and the channel to it fills up. A lost sample never gets a sequence number, so the host can't see a gap where it would have been. So the gateway counts every one, keeps the count in the store beside the records, and sends it in each birth and with each record. A store from before the count existed is brought up to date when it's opened, and its count starts at 0.
 
@@ -313,7 +316,7 @@ Logs go to stdout through tracing-appender's non-blocking writer: a thread of it
 | Streaming | go into the store, and every 100 ms up to 50 go up, oldest first | the host closes the link, a read or write fails, a write takes over 2 s, or 5 s pass with records out and no acknowledgment | Backing off |
 | Backing off | go into the store | 1 s plus up to 1 s of jitter | Connecting |
 
-While streaming, leases go to the control loop with the time they arrived, and each acknowledgment deletes what it covers and starts the 5 s wait afresh for whatever is still out. When a session ends, everything unacknowledged goes out again on the next one, marked as replays. The channel holds 64 samples, about a minute's worth: samples wait there while the link connects and sends the birth, and one that doesn't fit is lost and counted. Each outage is logged once, not once per attempt.
+While streaming, leases go to the control loop with the time they arrived, and each acknowledgment deletes what it covers and starts the 5 s wait afresh for whatever is still out. The link takes what the host sends first, then its own sends, then new samples, and after each write to the store, which blocks its thread until the write is on disk, it lets the runtime catch up on the socket and the timers. So a slow disk costs telemetry, not leases: samples wait in the channel, and past 64 they're lost and counted. Without that, a disk slow enough that a sample was always waiting kept the link storing samples and never reading a lease, which the drill's slow-disk run found (`a_slow_store_doesnt_hold_up_leases` covers it). When a session ends, everything unacknowledged goes out again on the next one, marked as replays. The channel holds 64 samples, about a minute's worth: samples wait there while the link connects and sends the birth, and one that doesn't fit is lost and counted. Each outage is logged once, not once per attempt.
 
 ### Watching it
 
@@ -330,6 +333,36 @@ cargo run -p governor_gateway
 ```
 
 The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, logging its status line every second, and the host logs what it stored. Press Ctrl-C in the host's terminal to stop it: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again with the same command: it reads its record file back, the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted and ramps back up, and the host keeps each sample once. Ctrl-Z in the host's terminal suspends it instead, and `fg` resumes it, to see a host that hangs rather than goes away. While samples wait, kill the gateway from a third terminal with `pkill -KILL -f target/debug/governor_gateway`, then start it again in the second: it finds them still in the store and sends them under the same stream. Started with `--capacity 5`, the gateway shows the loss count at work: suspend the host, and once five samples wait, each new one is lost and counted, in the gateway's status line and in the host's log.
+
+### The outage drill
+
+`scripts/outage-drill.sh` does all of that by itself, and checks the outcome. It runs the stand-in host and the gateway through four failures, each starting and ending at full output with nothing left waiting:
+
+1. **Host stopped.** The host stops, the gateway's lease lapses and its output ramps to 0 W, then the host starts again on its record file and takes the backlog.
+2. **Host frozen.** The host is stopped with SIGSTOP, which keeps its connections open. The gateway gives up on it after 5 s without an acknowledgment, the lease lapses, and the host resumes.
+3. **Gateway restarted while the host is down.** The gateway restarts inside the last lease's duration, and the host comes back only after that lease would have run out.
+4. **Gateway killed.** With the host frozen and at least 8 samples waiting, the gateway gets `kill -9`, then starts again on the same store and sends them under the same stream.
+
+Then it checks both promises from the host's side, so the gateway doesn't grade itself:
+
+- **Without a valid lease, the output only moves toward 0 W.** The output comes from the host's record file, where samples taken during an outage arrive as replays with their original times. The leases come from the host's log: when each was sent, and the boot nonce it quoted. A gateway run that hasn't been sent a lease quoting its boot nonce must be at 0 W, which covers the restart, while the old lease would still have held. After a lease's duration passes without a renewal, the output never rises, and from that duration plus setpoint over ramp rate plus one sample period on (10 s after the host's last lease, on the bench) it's 0 W. The drill prints how far inside that bound the closest lapse came. Samples are a second apart, so a rise between two of them is left to the [property test](#property-tests).
+- **Every sample stored exactly once.** The host's records from sequence 1 on, with what still waits in the gateway's store, cover every sequence number the gateway gave out, each kept by the host once, and the stream's loss count is still 0. The store is read only after the gateway stops, since the gateway holds its lock exclusively.
+
+```bash
+scripts/outage-drill.sh
+```
+
+It takes about a minute and ends like this, with your own numbers:
+
+```text
+outage-drill: check 1, without a valid lease the output only moves toward 0 W: 2 lapses lasted past the 10.0 s bound, each last above 0 W at least 1.8 s before it; after the restarts, 8 samples were 0 W until a lease quoted the new boot nonce, 4 of them while the last lease before would still have held: PASS
+outage-drill: check 2, every sample stored exactly once: the host kept 1 to 58, the store still holds 58, the gateway numbered up to 58, and none was lost: PASS
+outage-drill: PASS, in 57 s; the logs are in target/drill
+```
+
+Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through. CI doesn't run that yet, since strace in CI's container is untested.
+
+The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway; that waits for a battery simulator of its own. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
 
 ## Hardware inventory
 

@@ -86,9 +86,13 @@ impl Link {
             tokio::pin!(retry);
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut retry => break,
                     sample = self.samples.recv() => match sample {
-                        Some(sample) => telemetry.record(sample),
+                        Some(sample) => {
+                            telemetry.record(sample);
+                            settle().await;
+                        }
                         None => return,
                     },
                 }
@@ -131,11 +135,9 @@ impl Link {
         let mut waiting: Option<(u64, Instant)> = None;
         loop {
             tokio::select! {
-                sample = self.samples.recv() => match sample {
-                    Some(sample) => telemetry.record(sample),
-                    // The control loop has stopped.
-                    None => return Ok(()),
-                },
+                // The host first, then sends, then new samples: when the
+                // store is slow, it's telemetry that waits, not leases.
+                biased;
                 message = receiver.next::<FromHost>() => match message {
                     Ok(Some(FromHost::Lease { issuer, boot_nonce, sequence, setpoint_w, duration_ms })) => {
                         // Stamped here, as it comes off the wire, and not when
@@ -155,6 +157,7 @@ impl Link {
                     }
                     Ok(Some(FromHost::Ack { stream: acked, through })) if acked == stream => {
                         telemetry.ack(through);
+                        settle().await;
                         // Progress: wait afresh for whatever is still unacknowledged.
                         waiting = match waiting {
                             Some((sent, _)) if telemetry.acked() < Some(sent) => Some((sent, Instant::now())),
@@ -191,9 +194,28 @@ impl Link {
                         ));
                     }
                 }
+                sample = self.samples.recv() => match sample {
+                    Some(sample) => {
+                        telemetry.record(sample);
+                        settle().await;
+                    }
+                    // The control loop has stopped.
+                    None => return Ok(()),
+                },
             }
         }
     }
+}
+
+/// Called after each write to the store. A write blocks this thread until it's
+/// on disk, and while it does, the runtime can't look at the socket or the
+/// timers. Yielding lets it catch up before the next branch is chosen.
+/// Without it, a slow disk with a sample always waiting kept the link storing
+/// samples and never reading a lease: the runtime only looks for new I/O
+/// when the task runs out of ready work, and with a sample ready after every
+/// write, it never did.
+async fn settle() {
+    tokio::task::yield_now().await;
 }
 
 /// Sends one message, or fails if the write takes too long: a host that has
@@ -414,5 +436,61 @@ mod tests {
         };
         let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
         session.unwrap();
+    }
+
+    /// Every write to the store blocks the thread for 200 ms, as a slow disk's
+    /// flushes would, and a sample is always waiting: leases still get
+    /// through. As in the gateway, the link runs on a thread and a runtime of
+    /// its own, over a real connection, since what starved was the runtime's
+    /// view of the socket.
+    #[test]
+    fn a_slow_store_doesnt_hold_up_leases() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, last_sequence) = watch::channel(None);
+        let (leases, mut leases_rx) = mpsc::channel(16);
+        let (samples_tx, samples) = mpsc::channel(2);
+        let link = Link {
+            upstream: listener.local_addr().unwrap().to_string(),
+            site: "bench-1".into(),
+            boot_nonce: BootNonce(1),
+            clock: Clock::start(),
+            last_sequence,
+            leases,
+            samples,
+        };
+        let mut store = Store::in_memory(1000, STREAM);
+        store.slow_writes(Duration::from_millis(200));
+        let (backlog, _) = watch::channel(Backlog::default());
+        let telemetry = Telemetry::new(store, backlog, Behind::default());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let thread = std::thread::spawn(move || runtime.block_on(link.run(telemetry)));
+
+        let (mut host, _) = listener.accept().unwrap();
+        let lease = r#"{"type":"lease","issuer":1,"boot_nonce":1,"sequence":1,"setpoint_w":1000,"duration_ms":6000}"#;
+        let start = std::time::Instant::now();
+        let mut first = None;
+        while first.is_none() && start.elapsed() < Duration::from_secs(3) {
+            // A sample always waiting, and the host renewing.
+            let _ = samples_tx.try_send(sample(1));
+            host.write_all(format!("{lease}\n").as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            if leases_rx.try_recv().is_ok() {
+                first = Some(start.elapsed());
+            }
+        }
+        // What the link needs to stop: the control loop's ends of both
+        // channels, the connection and the listener.
+        drop((samples_tx, leases_rx, host, listener));
+        thread.join().unwrap();
+        let first = first.expect("no lease got through in 3 s");
+        assert!(
+            first < Duration::from_secs(1),
+            "the first lease took {first:?}"
+        );
     }
 }

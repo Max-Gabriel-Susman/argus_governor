@@ -1,0 +1,476 @@
+#!/usr/bin/env bash
+# The outage drill: runs the stand-in host and the gateway, puts them through
+# the failures milestone 4 is built for, then checks the site's two promises
+# against what the host saw. One command, ending in PASS or FAIL:
+#
+#     scripts/outage-drill.sh
+#
+# Four phases, each starting and ending with the gateway at full output and
+# at most one sample waiting for an acknowledgment:
+#   1. Host stopped: the host stops (SIGTERM), and starts again once the
+#      gateway's lease has lapsed and its output is down to 0 W.
+#   2. Host frozen: the host is stopped with SIGSTOP, which keeps its
+#      connections open, and resumed once the gateway has given up on it and
+#      its output is down to 0 W.
+#   3. Gateway restarted while the host is down: the host stops, the gateway
+#      restarts within the last lease's duration, and the host starts again
+#      only once that lease would have run out.
+#   4. Gateway killed: with the host frozen and at least 8 samples waiting,
+#      the gateway gets kill -9. The host resumes, and the gateway starts
+#      again on the same store.
+#
+# Then two checks, made from the host's side so the gateway doesn't grade
+# itself:
+#   1. Without a valid lease, the output only moves toward 0 W. The output
+#      comes from the host's record file, where the samples taken during an
+#      outage arrive as replays with their original times. The leases are the
+#      ones the host's log says it sent: when, and the boot nonce each quoted.
+#      A gateway run that hasn't been sent a lease quoting its boot nonce is
+#      at 0 W. Once a lease's duration has passed with no renewal, the output
+#      never rises, and from that duration plus setpoint over ramp rate plus
+#      one sample period on (10 s on the bench), it's 0 W. Samples are a
+#      second apart, so a rise between two of them is left to the core's
+#      property test.
+#   2. Every sample stored exactly once. The host's record file holds the
+#      gateway's stream from sequence 1 on, each number once and none
+#      missing; with what still waits in the gateway's store, it covers every
+#      number the gateway gave out; and the stream has lost nothing.
+#
+#     scripts/outage-drill.sh --slow-disk
+#
+# runs the gateway under strace instead, with every fsync and fdatasync held
+# up 2 s, for 30 s at full output, and checks that the control loop kept its
+# 10 Hz (no gap over 150 ms between two steps) and that leases kept getting
+# through (the output held at 3000 W). It needs strace, and CI doesn't run it
+# yet.
+#
+# Everything goes in target/drill, emptied first: the logs, the host's record
+# file and the gateway's store, left there to read afterwards. Needs sqlite3,
+# to read the store. DRILL_PORT is the host's port (default 7421, so a host
+# already running on 7420 isn't in the way).
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+target="${CARGO_TARGET_DIR:-target}"
+bin="$target/debug"
+dir="$target/drill"
+port="${DRILL_PORT:-7421}"
+host_log="$dir/host.log"
+gateway_log="$dir/gateway.log"
+records="$dir/records.jsonl"
+store="$dir/telemetry.db"
+# When each gateway run started, by the wall clock, one per line.
+starts="$dir/starts.txt"
+host_pid=
+gateway_pid=
+strace_pid=
+# The line the last await found.
+found=
+
+# The bench's numbers, which check 1's bound is worked out from: the lease the
+# host offers (passed to it below), the gateway's ramp limit (`max_ramp` in
+# crates/gateway/src/site.rs) and its sample period (`REPORT` in its main.rs).
+setpoint_w=3000
+duration_ms=6000
+ramp_w_per_s=1000
+sample_ms=1000
+# How long past a lease's duration the output may still be rising: the
+# gateway counts the lease from when it arrived, a moment after the host sent
+# it, and acts on a lapse at its next 100 ms control step.
+grace_ms=250
+bound_ms=$((duration_ms + setpoint_w * 1000 / ramp_w_per_s + sample_ms))
+
+# A status line at full output with at most one sample waiting: the one taken
+# that second.
+steady='output 3000 W, .*, [01] unacknowledged, '
+
+say() {
+    printf 'outage-drill: %s\n' "$*"
+}
+
+fail() {
+    printf 'outage-drill: FAIL: %s\n' "$*" >&2
+    printf 'outage-drill: the logs are in %s\n' "$dir" >&2
+    exit 1
+}
+
+# However the drill ends, Ctrl-C included, nothing it started keeps running.
+cleanup() {
+    for pid in $host_pid $gateway_pid $strace_pid; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# Milliseconds since the Unix epoch, the time base of the samples and of the
+# host's lease log.
+now_ms() {
+    date +%s%3N
+}
+
+# A span in milliseconds, as seconds to one decimal place.
+seconds() {
+    local ms=$1 sign=
+    if ((ms < 0)); then
+        sign=-
+        ms=$((-ms))
+    fi
+    printf '%s%d.%d' "$sign" $((ms / 1000)) $((ms % 1000 / 100))
+}
+
+# Sleeps until the wall clock passes $1, in milliseconds since the epoch.
+sleep_until() {
+    while (($(now_ms) < $1)); do
+        sleep 0.2
+    done
+}
+
+# How many lines a log has, so a wait can look only at what comes after.
+mark() {
+    wc -l <"$1"
+}
+
+# Waits up to $3 seconds for a line of log $1, past its first $4 lines, that
+# matches the extended regular expression $2, and keeps it in $found.
+await() {
+    local log=$1 pattern=$2 seconds=$3 after=$4
+    local deadline=$((SECONDS + seconds))
+    while :; do
+        found=$(tail -n "+$((after + 1))" "$log" | grep -E -m1 "$pattern" || true)
+        if [[ -n "$found" ]]; then
+            return
+        fi
+        if ((SECONDS >= deadline)); then
+            tail -n 3 "$log" | sed 's/^/    /' >&2
+            fail "nothing like /$pattern/ in $(basename "$log") within $seconds s"
+        fi
+        sleep 0.2
+    done
+}
+
+# The number of samples waiting, from a status line.
+waiting() {
+    sed -E 's/.*, ([0-9]+) unacknowledged, .*/\1/' <<<"$1"
+}
+
+# When the host last sent a lease, from its log.
+last_lease() {
+    sed -nE 's/.* sending a lease .* sent_ms=([0-9]+).*/\1/p' "$host_log" | tail -n 1
+}
+
+start_host() {
+    local before
+    before=$(mark "$host_log")
+    "$bin/governor_upstream" --listen "127.0.0.1:$port" --setpoint "$setpoint_w" \
+        --duration "$duration_ms" --record "$records" >>"$host_log" 2>&1 &
+    host_pid=$!
+    await "$host_log" "waiting for sites" 10 "$before"
+}
+
+start_gateway() {
+    now_ms >>"$starts"
+    "$bin/governor_gateway" --upstream "127.0.0.1:$port" --store "$store" >>"$gateway_log" 2>&1 &
+    gateway_pid=$!
+}
+
+stop() {
+    kill -TERM "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+}
+
+# Builds both programs and starts with an empty target/drill.
+prepare() {
+    say "building"
+    cargo build --quiet -p governor_upstream -p governor_gateway
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    : >"$host_log"
+    : >"$gateway_log"
+    : >"$starts"
+}
+
+# The gateway under strace, with every fsync and fdatasync held up 2 s, at
+# full output for 30 s. The control loop must keep its 10 Hz, and leases must
+# keep getting through.
+slow_disk() {
+    command -v strace >/dev/null || {
+        echo "outage-drill: --slow-disk needs strace: sudo apt install strace" >&2
+        exit 2
+    }
+    prepare
+    start_host
+    now_ms >>"$starts"
+    # --seccomp-bpf stops the gateway at the two traced calls only, so the
+    # rest of it runs at full speed.
+    strace -f --seccomp-bpf -qq -o "$dir/strace.log" -e trace=fsync,fdatasync \
+        -e inject=fsync,fdatasync:delay_enter=2000000 \
+        "$bin/governor_gateway" --upstream "127.0.0.1:$port" --store "$store" >>"$gateway_log" 2>&1 &
+    strace_pid=$!
+    await "$gateway_log" "telemetry store open" 30 0
+    # The gateway is strace's child. Stopping strace would leave it running.
+    gateway_pid=$(cat "/proc/$strace_pid/task/$strace_pid/children")
+    gateway_pid=${gateway_pid%% *}
+    await "$gateway_log" "output 3000 W" 30 0
+    local m
+    m=$(mark "$gateway_log")
+    say "slow disk: the gateway is at 3000 W, with every fsync held up 2 s; watching it for 30 s"
+    sleep 30
+    stop "$gateway_pid"
+    wait "$strace_pid" 2>/dev/null || true
+    stop "$host_pid"
+
+    local gaps lines widest delayed lowest
+    gaps=$(tail -n "+$((m + 1))" "$gateway_log" | sed -nE 's/.*steps at most ([0-9]+) ms apart.*/\1/p')
+    lines=$(grep -c . <<<"$gaps" || true)
+    widest=$(sort -n <<<"$gaps" | tail -n 1)
+    delayed=$(grep -c 'DELAY' "$dir/strace.log" || true)
+    lowest=$(tail -n "+$((m + 1))" "$gateway_log" |
+        sed -nE 's/.* INFO output (-?[0-9]+) W, .*/\1/p' | sort -n | head -n 1)
+    local summary="$delayed syncs held up 2 s each; over $lines status lines the widest gap between two control steps was ${widest:-?} ms, and the output never went below ${lowest:-?} W"
+    if ((lines >= 20 && delayed >= 3)) && [[ -n "$widest" && -n "$lowest" ]] && ((widest <= 150 && lowest == setpoint_w)); then
+        say "slow disk: $summary: PASS"
+    else
+        say "slow disk: $summary: FAIL"
+        fail "the control loop didn't keep its 10 Hz (a gap over 150 ms), leases stopped getting through (the output fell), or the drill saw too little"
+    fi
+}
+
+command -v sqlite3 >/dev/null || {
+    echo "outage-drill: needs sqlite3, to read the gateway's store: sudo apt install sqlite3" >&2
+    exit 2
+}
+
+case "${1:-}" in
+    "") ;;
+    --slow-disk)
+        slow_disk
+        exit 0
+        ;;
+    *)
+        echo "usage: scripts/outage-drill.sh [--slow-disk]" >&2
+        exit 2
+        ;;
+esac
+
+prepare
+start_host
+start_gateway
+await "$gateway_log" "$steady" 20 0
+stream=$(sed -nE 's/.*telemetry store open .*stream=([0-9]+).*/\1/p' "$gateway_log" | head -n 1)
+say "started: the gateway is at 3000 W, on stream $stream"
+
+say "phase 1, host stopped: stopping the host"
+m=$(mark "$gateway_log")
+stop "$host_pid"
+last=$(last_lease)
+await "$gateway_log" "output 0 W, .*lease lapsed" 20 "$m"
+# Past the bound, with a sample to show it, before the next lease can come.
+sleep_until $((last + bound_ms + sample_ms + 500))
+say "  the lease lapsed and the output is at 0 W, with $(waiting "$found") samples waiting; starting the host"
+m=$(mark "$gateway_log")
+start_host
+await "$gateway_log" "connected, birth sent" 15 "$m"
+await "$gateway_log" "$steady" 25 "$m"
+say "  reconnected, the backlog went up, and the gateway is back at 3000 W"
+
+say "phase 2, host frozen: stopping the host with SIGSTOP"
+m=$(mark "$gateway_log")
+kill -STOP "$host_pid"
+last=$(last_lease)
+await "$gateway_log" "the host acknowledged nothing for 5 s" 15 "$m"
+await "$gateway_log" "output 0 W, .*lease lapsed" 20 "$m"
+sleep_until $((last + bound_ms + sample_ms + 500))
+say "  the gateway gave up on the host after 5 s, and the output is at 0 W, with $(waiting "$found") samples waiting; resuming the host"
+m=$(mark "$gateway_log")
+kill -CONT "$host_pid"
+await "$gateway_log" "$steady" 30 "$m"
+say "  the backlog went up, and the gateway is back at 3000 W"
+
+say "phase 3, gateway restarted while the host is down: stopping the host"
+stop "$host_pid"
+last=$(last_lease)
+sleep 1
+stop "$gateway_pid"
+m=$(mark "$gateway_log")
+start_gateway
+restarted=$(tail -n 1 "$starts")
+await "$gateway_log" " INFO output " 10 "$m"
+# Until the last lease would have run out, and a few samples after. What the
+# output did meanwhile is for check 1 to judge.
+sleep_until $((last + duration_ms + 3 * sample_ms))
+say "  restarted $(seconds $((restarted - last))) s after the host's last lease, inside its $(seconds $duration_ms) s; starting the host once that lease would have run out"
+m=$(mark "$gateway_log")
+start_host
+await "$gateway_log" "lease accepted" 15 "$m"
+await "$gateway_log" "$steady" 25 "$m"
+say "  a lease quoting the new boot nonce came, and the gateway is back at 3000 W"
+
+say "phase 4, gateway killed: freezing the host until 8 samples wait"
+m=$(mark "$gateway_log")
+kill -STOP "$host_pid"
+await "$gateway_log" ', ([89]|[1-9][0-9]+) unacknowledged, ' 25 "$m"
+waited=$(waiting "$found")
+kill -KILL "$gateway_pid"
+wait "$gateway_pid" 2>/dev/null || true
+say "  killed the gateway with $waited samples waiting; resuming the host and starting the gateway again"
+kill -CONT "$host_pid"
+m=$(mark "$gateway_log")
+start_gateway
+await "$gateway_log" "telemetry store open" 10 "$m"
+again=$(sed -nE 's/.* stream=([0-9]+) .* unacknowledged=([0-9]+).*/\1 \2/p' <<<"$found")
+read -r restream kept <<<"$again"
+[[ "$restream" == "$stream" ]] || fail "the gateway came back on stream $restream, not $stream"
+((kept >= waited)) || fail "the gateway came back with $kept samples waiting, not $waited"
+await "$gateway_log" "$steady" 25 "$m"
+say "  it came back on stream $stream with $kept samples waiting, sent them, and is back at 3000 W"
+
+stop "$gateway_pid"
+stop "$host_pid"
+
+passed=true
+
+# Check 1. The samples of the gateway's stream, from the host's record file,
+# in the order the host kept them, which is sequence order: their time and
+# output. The leases the host sent: when, and the boot nonce each quoted.
+grep -F "\"stream\":$stream," "$records" |
+    sed -E 's/.*"time_ms":([0-9]+),"output_w":(-?[0-9]+),.*/\1 \2/' >"$dir/samples.txt" || true
+sed -nE 's/.* sending a lease .* boot_nonce=([0-9]+) .* sent_ms=([0-9]+).*/\2 \1/p' "$host_log" >"$dir/leases.txt"
+read -r wrong lapses margin restarted held_over < <(
+    awk -v duration="$duration_ms" -v grace="$grace_ms" -v bound="$bound_ms" '
+        # The gateway run going at time t: the last one started by then.
+        function run_of(t,    r, i) {
+            r = 0
+            for (i = 1; i <= runs; i++) if (start[i] <= t) r = i
+            return r
+        }
+        function complain(what) {
+            wrong++
+            if (wrong <= 5) print "    " what > "/dev/stderr"
+        }
+        FILENAME == ARGV[1] { start[++runs] = $1 + 0; next }
+        FILENAME == ARGV[2] {
+            # A boot nonce first quoted after a run started is that run'"'"'s;
+            # one quoted before belongs to an earlier run, even if the host
+            # sends it again to a connection that just died. Boot nonces are
+            # 64-bit, so they stay strings here.
+            t = $1 + 0
+            nonce = $2 ""
+            if (!(nonce in owner)) {
+                r = run_of(t)
+                owner[nonce] = (r > 0 && !(r in taken)) ? r : 0
+                if (owner[nonce] > 0) taken[r] = 1
+            }
+            r = owner[nonce]
+            if (r > 0) lease[r, ++leases[r]] = t
+            next
+        }
+        {
+            t = $1 + 0
+            w = $2 + 0
+            size = w < 0 ? -w : w
+            r = run_of(t)
+            if (r != current) {
+                current = r
+                held = 0
+                had = 0
+                lapse = ""
+            }
+            # The latest lease sent to this run by the time of the sample.
+            while (held < leases[r] && lease[r, held + 1] <= t) held++
+            if (held == 0) {
+                # No lease quoting this run'"'"'s boot nonce yet.
+                if (w != 0) complain(sprintf("run %d at %d W before any lease quoting its boot nonce", r, w))
+                # After a restart, and while the last run'"'"'s last lease would
+                # still have held: where a lease carried over would show.
+                if (r > 1) {
+                    restarted++
+                    if (leases[r - 1] > 0 && t < lease[r - 1, leases[r - 1]] + duration) held_over++
+                }
+            } else {
+                sent = lease[r, held]
+                if (t > sent + duration + grace) {
+                    if (lapse != r SUBSEP held) {
+                        lapse = r SUBSEP held
+                        lapses++
+                        last_on[lapses] = -1
+                        past[lapses] = 0
+                    }
+                    ago = (t - sent) / 1000
+                    if (had && (size > before || (w != 0 && (w < 0) != (was < 0))))
+                        complain(sprintf("rising, %d W to %d W, %.1f s after the host'"'"'s last lease", was, w, ago))
+                    if (t >= sent + bound) {
+                        past[lapses]++
+                        if (w != 0) complain(sprintf("still at %d W %.1f s after the host'"'"'s last lease", w, ago))
+                    }
+                    if (w != 0) last_on[lapses] = t - sent
+                }
+            }
+            had = 1
+            was = w
+            before = size
+        }
+        END {
+            checked = 0
+            closest = ""
+            for (i = 1; i <= lapses; i++) {
+                if (past[i] == 0) continue
+                checked++
+                m = bound - (last_on[i] < 0 ? duration + grace : last_on[i])
+                if (closest == "" || m < closest) closest = m
+            }
+            printf "%d %d %s %d %d\n", wrong + 0, checked, (closest == "" ? 0 : closest), restarted + 0, held_over + 0
+        }
+    ' "$starts" "$dir/leases.txt" "$dir/samples.txt"
+)
+[[ -n "${held_over:-}" ]] || fail "check 1 couldn't be worked out"
+if ((lapses == 0)); then
+    judged="no lapse lasted past the $(seconds $bound_ms) s bound, so none could be judged"
+elif ((margin >= 0)); then
+    judged="$lapses lapses lasted past the $(seconds $bound_ms) s bound, each last above 0 W at least $(seconds "$margin") s before it"
+else
+    judged="$lapses lapses lasted past the $(seconds $bound_ms) s bound, the slowest still above 0 W $(seconds $((-margin))) s after it"
+fi
+summary="$judged; after the restarts, $restarted samples were 0 W until a lease quoted the new boot nonce, $held_over of them while the last lease before would still have held"
+if ((wrong == 0 && lapses >= 2 && held_over >= 2)); then
+    say "check 1, without a valid lease the output only moves toward 0 W: $summary: PASS"
+else
+    say "check 1, without a valid lease the output only moves toward 0 W: $summary, $wrong samples wrong: FAIL"
+    passed=false
+fi
+
+# Check 2. The host's record file holds each record it kept, in the order it
+# kept them.
+sequences=$(grep -F "\"stream\":$stream," "$records" | sed -E 's/.*"sequence":([0-9]+),.*/\1/' || true)
+stored=$(grep -c . <<<"$sequences" || true)
+misplaced=$(awk 'NF && NR != $1 { print "line " NR " holds " $1 }' <<<"$sequences" | head -n 3)
+other=$(grep -v -c -F "\"stream\":$stream," "$records" || true)
+lost_sent=$(grep -F "\"stream\":$stream," "$records" | grep -c '"lost":[1-9]' || true)
+IFS='|' read -r last lost < <(sqlite3 -batch -noheader "$store" 'SELECT last_sequence, lost FROM stream;')
+IFS='|' read -r left first final < <(
+    sqlite3 -batch -noheader "$store" \
+        'SELECT count(*), coalesce(min(sequence), 0), coalesce(max(sequence), 0) FROM samples;'
+)
+[[ -n "${lost:-}" && -n "${final:-}" ]] || fail "couldn't read the gateway's store"
+if ((left == 0)); then
+    still="the store is empty"
+    covered=$((stored == last))
+else
+    still="the store still holds $first to $final"
+    ((left > 1)) || still="the store still holds $first"
+    covered=$((first <= stored + 1 && final == last && final - first + 1 == left))
+fi
+if ((stored > 0 && covered && other == 0 && lost == 0 && lost_sent == 0)) && [[ -z "$misplaced" ]]; then
+    say "check 2, every sample stored exactly once: the host kept 1 to $stored, $still, the gateway numbered up to $last, and none was lost: PASS"
+else
+    say "check 2, every sample stored exactly once: the host kept $stored records ($other from another stream), $still, the gateway numbered up to $last, and the stream lost $lost: FAIL"
+    [[ -z "$misplaced" ]] || sed 's/^/    /' <<<"$misplaced" >&2
+    passed=false
+fi
+
+if [[ "$passed" == true ]]; then
+    say "PASS, in $SECONDS s; the logs are in $dir"
+else
+    fail "a check failed"
+fi

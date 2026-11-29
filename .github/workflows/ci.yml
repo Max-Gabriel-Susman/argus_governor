@@ -34,7 +34,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-            ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf
+            ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf sqlite3
 
       # Actions are pinned to commits; each comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

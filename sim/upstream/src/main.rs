@@ -23,7 +23,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_uplink::{FromHost, FromSite, Receiver, Sample};
 use serde::{Deserialize, Serialize};
@@ -281,8 +281,14 @@ async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io:
                     setpoint_w: offer.setpoint_w,
                     duration_ms: offer.duration_ms,
                 };
+                // The outage drill holds the site's output against the leases
+                // the host sent: when, by the wall clock, and the boot nonce
+                // each quoted. The line comes first, so a host killed in
+                // between can only have logged a lease it didn't send, never
+                // sent one it didn't log.
+                let sent_ms = unix_ms();
+                info!(site, boot_nonce, sequence, sent_ms, "sending a lease");
                 governor_uplink::send(&mut write, &lease).await?;
-                info!(site, sequence, "lease sent");
                 sequence = sequence.checked_add(1).ok_or_else(exhausted)?;
             }
             _ = ack.tick() => {
@@ -340,6 +346,13 @@ async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io:
             }
         }
     }
+}
+
+/// Milliseconds since the Unix epoch, the time base of the samples' `time_ms`.
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// What arrived on one connection since its last summary line.

@@ -89,6 +89,10 @@ pub struct Store {
     lost_at_open: u64,
     /// Whether opening it brought the file up from layout 1.
     upgraded: bool,
+    /// How long each write blocks the thread first, in tests that need a
+    /// slow disk.
+    #[cfg(test)]
+    slow: Duration,
 }
 
 impl Store {
@@ -163,6 +167,8 @@ impl Store {
             last_sequence: (last > 0).then_some(last),
             lost_at_open: lost,
             upgraded,
+            #[cfg(test)]
+            slow: Duration::ZERO,
         })
     }
 
@@ -212,6 +218,13 @@ impl Store {
     pub fn reopen(self) -> Self {
         Self::load(self.db, self.capacity, 0).unwrap()
     }
+
+    /// Makes every write block the thread for `delay` first, as a slow
+    /// disk's flushes would.
+    #[cfg(test)]
+    pub fn slow_writes(&mut self, delay: Duration) {
+        self.slow = delay;
+    }
 }
 
 impl Storage<Sample> for Store {
@@ -221,6 +234,8 @@ impl Storage<Sample> for Store {
         if self.len >= self.capacity {
             return Err(Error::Full);
         }
+        #[cfg(test)]
+        std::thread::sleep(self.slow);
         let Record { sequence, payload } = record;
         let tx = self.db.transaction()?;
         tx.execute(
@@ -266,6 +281,8 @@ impl Storage<Sample> for Store {
     }
 
     fn delete_through(&mut self, through: u64) -> Result<(), Error> {
+        #[cfg(test)]
+        std::thread::sleep(self.slow);
         let deleted = self
             .db
             .execute("DELETE FROM samples WHERE sequence <= ?1", [through])?;

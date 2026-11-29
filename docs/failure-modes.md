@@ -1,0 +1,69 @@
+# Failure modes
+
+What can go wrong between the site and the primary host, how the gateway notices, what it does, and what shows it works. "Drill" means `scripts/outage-drill.sh`; tests are named with their crate.
+
+Everything here protects the site's two promises:
+
+1. Without a valid lease, the output only moves toward 0 W.
+2. Telemetry is kept until the host acknowledges it, the host stores each record once, and a sample lost before it was stored is counted and reported.
+
+The drill checks both from the host's side: the output from the samples in the host's record file, against the leases the host's log says it sent. Samples are a second apart, so a rise between two of them is left to the core's property test.
+
+## The link
+
+| Failure | Noticed by | What the gateway does | Shown by |
+| --- | --- | --- | --- |
+| The host stops, or the connection drops | the read ends, or connecting fails | Connects again every 1 to 2 s (1 s plus up to 1 s of jitter) and logs the outage once. Keeps recording samples. With no renewals the lease lapses within its duration, 6 s on the bench, and the output ramps to 0 W | drill, phase 1 |
+| The host hangs: its process is stopped, but the kernel keeps its connections open and even accepts new ones | no acknowledgment for 5 s while records are out | Drops the connection, connects again, and sends everything unacknowledged once more, marked as replays | drill, phase 2; `a_silent_host_is_given_up_on_and_nothing_is_lost` (gateway) |
+| The host stops reading, so writes block | a write that takes over 2 s | Drops the connection and connects again | `send_within` in the gateway's `link.rs` |
+| Connecting hangs | a connect that takes over 2 s | Tries again | the connect timeout in the gateway's `link.rs` |
+| An acknowledgment is lost | the record is still in the store | Sends it again after the next reconnect; the host drops it as a duplicate | drill, check 2; `after_a_reconnect_unacknowledged_records_go_up_again_as_replays` (gateway) |
+| An acknowledgment arrives late, or reaches past what was sent | the outbox's two guards | A stale one changes nothing; one past what was sent deletes only what was sent | `a_stale_ack_changes_nothing`, `an_ack_never_reaches_past_what_was_sent` (core) |
+| An acknowledgment names another stream | its stream ID | Ignores it, and logs it | the gateway's `link.rs` |
+| A line from the host isn't a message | it doesn't parse | Skips it | `a_line_that_isnt_a_message_is_skipped` (uplink) |
+| A line runs past 64 KiB | the receiver's limit | Ends the connection | `a_line_over_the_limit_ends_the_link` (uplink) |
+| Many sites come back at once | | Jitter spreads their reconnects over a second, and each sends its backlog at 500 records a second at most | the gateway's `link.rs` |
+
+## Leases
+
+| Failure | Noticed by | What the site does | Shown by |
+| --- | --- | --- | --- |
+| Renewals stop, for any reason above | expiry, measured from receipt on the gateway's monotonic clock | Ramps to 0 W at the ramp limit, 1 kW/s on the bench, so it's at 0 W within the lease's duration plus 3 s of the last renewal | drill, check 1, in every phase; property `no_output_without_a_valid_lease` (core) |
+| The gateway restarts | it draws a new boot nonce | Starts at 0 W, and a lease from before the restart can't be accepted, since it quotes the old boot nonce | drill, phase 3 and check 1; `a_lease_from_before_a_restart_is_refused` (core) |
+| A lease that's late, repeated or out of order | its sequence number isn't above the last one accepted | Refuses it | `a_late_or_repeated_lease_changes_nothing` (core) |
+| A lease from anyone but the primary host | its issuer | Refuses it | `only_the_primary_host_grants_leases` (core) |
+| A lease longer than the site allows | its duration, over 10 s on the bench | Cuts it to the cap, which bounds how long a delayed lease can act | `a_long_lease_is_cut_to_the_maximum` (core) |
+| The control loop runs late | | The link thread stamps each lease as it comes off the wire, so a lease waiting for the loop doesn't get its full duration from when the loop gets to it | `a_lease_is_stamped_when_it_arrives_not_when_it_is_taken` (gateway) |
+| The host restarts and forgets its lease numbers | the birth carries the last sequence the site accepted | The host carries on above it | the host's `serve` |
+| The wall clock steps | leases use the monotonic clock only | Nothing; only the samples' timestamps move | `a_clock_that_steps_back_moves_nothing` (core) |
+
+## The gateway
+
+| Failure | Noticed by | What the gateway does | Shown by |
+| --- | --- | --- | --- |
+| A crash, a panic (the workspace aborts on panic) or `kill -9` | nothing needs to notice | Each sample is committed before the gateway goes on. A restart gets back the records, the stream ID, the last sequence number and the loss count, and sends what's left as replays under the same stream | drill, phase 4 and check 2; `records_and_their_stream_outlast_a_restart`, `the_loss_count_outlasts_a_restart` (gateway) |
+| The gateway dies with a sample on its way to the store | | Lost by design. The control loop hands each sample to the link over a channel, and one still in the channel, normally none or one, dies with the process, with no sequence number and no count, since the count of what didn't fit is kept in memory until the link saves it | by design; nothing can show it |
+| A power cut | | WAL with `synchronous=FULL` keeps every committed sample, as long as the disk honors its flushes | `on_disk_it_runs_in_wal_mode_with_full_sync_and_a_lock` (gateway) checks the settings; not drilled |
+| A slow disk | | The link and the store run on a thread of their own, so a control step never waits for a commit | `scripts/outage-drill.sh --slow-disk`: with every fsync held up 2 s, the control loop keeps its 10 Hz |
+| The disk fails | SQLite errors | A sample it can't store is lost and counted, a failed delete is tried again at the next acknowledgment, a count it couldn't save is saved with the next one, and each kind of failure is logged when it starts and when it stops | `a_failed_write_changes_nothing`, `a_count_the_store_couldnt_save_is_saved_once_it_can` (gateway) |
+| The disk fills up | SQLite reports it full | The same as a failing disk: each sample it can't store is lost and counted, and the count is saved once a write gets through again | the same tests, with writes made to fail; not drilled |
+| An outage outlasts the store: a week of samples | the store's capacity | Keeps the oldest samples and loses new ones, counted; warns at four fifths full, and logs the count once there's room again | `a_full_store_refuses_a_record_until_there_is_room` (gateway), `a_full_store_keeps_its_records_and_counts_the_drop` (core) |
+| The link falls behind the control loop | the 64-sample channel is full | Loses that sample, counted, and warns once per streak; the control loop never waits | `samples_that_never_reached_the_link_count_as_lost` (gateway) |
+| Stdout stops taking log lines: a paused terminal, a pipe nobody reads, a busy journald | | The non-blocking writer drops lines instead of holding up a control step | checked by hand, with stdout jammed into a pipe nobody read; no test |
+| The store can't be opened, or the file isn't a store | opening fails | Doesn't start, since someone has to look at it | `other_databases_are_left_alone` (gateway) |
+| A damaged store | opening or reading fails | Planned: move the file aside and start a new stream, so a site with no one nearby carries on, with the loss reported. Today it doesn't start | not handled yet |
+| A second gateway on the same store | the store's exclusive lock | The second one doesn't start | `a_second_gateway_cant_open_a_store_in_use` (gateway) |
+| The machine it runs on suspends | | Nothing yet. The lease clock is CLOCK_MONOTONIC, which stops during suspend, so a lease with time left carries on after the machine wakes. Planned: the gateway's machine never suspends (its sleep targets masked), or the lease clock reads CLOCK_BOOTTIME | not handled yet |
+| The battery dies with the gateway | | The battery is simulated inside the gateway, so it stops with it, and no drill can see the output while the gateway is down. A battery controller of its own, planned, brings its own heartbeat timeout | not drilled |
+
+## The stand-in host
+
+It isn't the product, but the drill leans on its behavior. It stores each record once by (site, stream, sequence), dropping duplicates and anything past a gap, so the site resends the missing record first. With `--record`, each record goes into a file, and the file is synced to disk before each acknowledgment, because the site deletes what an acknowledgment covers: the host never acknowledges a record it could still lose. A restart reads the file back. And it logs each lease just before it sends it, with the boot nonce the lease quotes and the time by the wall clock, which is what the drill's first check holds the output against; a host killed in between can only have logged a lease it didn't send. Shown by `each_record_is_stored_once_and_in_order`, `the_record_file_is_read_back_after_a_restart` and `a_damaged_record_file_is_refused` (upstream), by the drill's phase 1, and by strace, which shows an fdatasync on the record file before each acknowledgment.
+
+## Not handled yet
+
+- Downsampling before the store fills, the plan's policy for long outages; today, new samples are lost, and counted, once it's full.
+- A control loop that stalls: when it runs again, it applies all the elapsed time in one step, so the output can jump by several seconds' worth of ramp. Planned: cap the elapsed time for moves away from 0 W.
+- A real host's side: its database, TLS, and Sparkplug B's STATE topic (milestone 4b).
+- A link that's slow or lossy rather than down: the drill only cuts it (netem profiles are planned).
+- Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC (milestone 3b) and the node (milestone 5).

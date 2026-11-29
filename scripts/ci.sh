@@ -18,12 +18,16 @@
 #      against the Goldmont model: the QEMU image must report success, and
 #      the hardware image must reach its Embassy task and halt;
 #   7. the dependency policy in deny.toml: licenses, banned crates, RustSec
-#      advisories and sources (cargo deny).
+#      advisories and sources (cargo deny);
+#   8. the outage drill (scripts/outage-drill.sh): the stand-in host and the
+#      gateway through a stopped host, a frozen host, a gateway restarted
+#      while the host is down and a gateway killed, then the site's two
+#      promises checked from the host's side.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
-# objdump (binutils) and cargo-deny. QEMU_TIMEOUT bounds the QEMU image's
-# boot (default 120 s here) and HALT_TIMEOUT the hardware image's, which only
-# ends at the timeout because it halts (default 30 s).
+# objdump (binutils), cargo-deny and sqlite3. QEMU_TIMEOUT bounds the QEMU
+# image's boot (default 120 s here) and HALT_TIMEOUT the hardware image's,
+# which only ends at the timeout because it halts (default 30 s).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -110,5 +114,8 @@ echo "ci: the hardware image reached its Embassy task and halted, as it should"
 
 step "Dependency policy"
 cargo deny check
+
+step "Outage drill"
+scripts/outage-drill.sh
 
 printf '\nci: all checks passed\n'
