@@ -28,12 +28,13 @@ The drill checks both from the host's side: the output from the samples in the h
 
 | Failure | Noticed by | What the site does | Shown by |
 | --- | --- | --- | --- |
-| Renewals stop, for any reason above | expiry, measured from receipt on the gateway's monotonic clock | Ramps to 0 W at the ramp limit, 1 kW/s on the bench, so it's at 0 W within the lease's duration plus 3 s of the last renewal | drill, check 1, in every phase; property `no_output_without_a_valid_lease` (core) |
-| The gateway restarts | it draws a new boot nonce | Starts at 0 W, and a lease from before the restart can't be accepted, since it quotes the old boot nonce | drill, phase 3 and check 1; `a_lease_from_before_a_restart_is_refused` (core) |
+| Renewals stop, for any reason above | expiry, measured from receipt on the gateway's monotonic clock | Ramps to 0 W and 0 var at the ramp limit, 1 kW/s and 1 kvar/s on the bench, so from 3000 W and 1500 var it's at 0 W within the lease's duration plus 3 s of the last renewal, and at 0 var within the duration plus 1.5 s | drill, check 1, in every phase; property `no_output_without_a_valid_lease` (core) |
+| The gateway restarts | it draws a new boot nonce | Starts at 0 W and 0 var, and a lease from before the restart can't be accepted, since it quotes the old boot nonce | drill, phase 3 and check 1; `a_lease_from_before_a_restart_is_refused` (core) |
 | A lease that's late, repeated or out of order | its sequence number isn't above the last one accepted | Refuses it | `a_late_or_repeated_lease_changes_nothing` (core) |
 | A lease from anyone but the primary host | its issuer | Refuses it | `only_the_primary_host_grants_leases` (core) |
 | A lease longer than the site allows | its duration, over 10 s on the bench | Cuts it to the cap, which bounds how long a delayed lease can act | `a_long_lease_is_cut_to_the_maximum` (core) |
 | The control loop runs late | | The link thread stamps each lease as it comes off the wire, so a lease waiting for the loop doesn't get its full duration from when the loop gets to it | `a_lease_is_stamped_when_it_arrives_not_when_it_is_taken` (gateway) |
+| A host from before reactive power sends leases without `setpoint_var` | the field is missing | Takes the lease as 0 var | `a_lease_without_vars_from_an_older_host_means_0_var` (uplink) |
 | The host restarts and forgets its lease numbers | the birth carries the last sequence the site accepted | The host carries on above it | the host's `serve` |
 | The wall clock steps | leases use the monotonic clock only | Nothing; only the samples' timestamps move | `a_clock_that_steps_back_moves_nothing` (core) |
 

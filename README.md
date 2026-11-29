@@ -28,8 +28,8 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
-| Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
-| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh` |
+| Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh` |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -73,7 +73,7 @@ argus_governor/
 │   │   │   ├── outbox.rs           store-and-forward: telemetry kept until acknowledged
 │   │   │   ├── ring.rs             records in RAM, without an allocator
 │   │   │   ├── time.rs             Instant, from whatever monotonic clock the caller has
-│   │   │   └── units.rs            Watts, and Soc for the state of charge
+│   │   │   └── units.rs            Watts, Vars, and Soc for the state of charge
 │   │   └── tests/
 │   │       └── properties.rs       property tests for the core's two promises
 │   ├── gateway/                governor_gateway: the Linux service at the site
@@ -244,7 +244,7 @@ Each is written out as a table beside the code it describes, and checked against
 
 ## Leases and limits
 
-The node only runs on a lease: permission to run at a setpoint, for a limited time. The primary host grants one and keeps renewing it while it wants the power. When the renewals stop, for whatever reason, the lease lapses and takes the setpoint with it. The rules, in `governor_core::lease`:
+The node only runs on a lease: permission to run at a setpoint, for a limited time. A lease carries two setpoints: real power in watts (positive discharges the battery) and reactive power in vars (positive injects). The primary host grants one and keeps renewing it while it wants the power. When the renewals stop, for whatever reason, the lease lapses and takes the setpoint with it. The rules, in `governor_core::lease`:
 
 - A lease names its issuer, and only the primary host's leases count.
 - It quotes the node's boot nonce, drawn fresh at every start, so a lease recorded before a restart can't be replayed after it.
@@ -255,18 +255,20 @@ A rejected lease changes nothing: the lease in force, if any, stays as it was.
 
 The setpoint then goes through the battery's limits, in `governor_core::dispatch`. It's held to the power ratings; there's no discharging at or below the state-of-charge floor and no charging at or above the ceiling; and without a lease, or without a known state of charge, the target is 0 W. The output moves toward the target no faster than the ramp limit, so a lapsed lease ramps the battery down to 0 W at the fastest rate allowed instead of dropping it at once. The limits come with the node's image, and nothing that arrives over a link changes them, so even a forged lease can't command more than they allow. `governor_core::controller` puts the two together: leases in, the battery's output out.
 
+Reactive power is the inverter's other output. IEEE 1547-2018 requires a DER to be able to inject and absorb it, and SunSpec's DER controls model has a reactive setpoint beside the real one. Dispatch holds the reactive setpoint to the injection and absorption limits (2.2 kvar each way on the bench), and it shares the inverter's apparent-power rating (5 kVA on the bench) with real power: real power is set first, and reactive power gets what the rating leaves beside it, so every real-power promise holds as it did without vars. One ramp limit covers both, so a lapsed lease takes reactive power to 0 var at the full ramp rate too, and without a lease, or without a known state of charge, the reactive target is 0 var.
+
 The core does no I/O and reads no clock. The caller passes the time in, so the same code runs on the node, in the gateway, and in unit tests on a made-up clock.
 
 ### The lease's states
 
 `LeaseStatus`, in `governor_core::lease`:
 
-| State | The output | Event | Next state |
+| State | The output, real and reactive | Event | Next state |
 | --- | --- | --- | --- |
-| `NeverHeld`: no lease accepted since this start | 0 W | a lease accepted | `Valid` |
-| `Valid`: a lease in force | moves toward its setpoint, held to the limits and the ramp | a lease accepted (a renewal) | `Valid`, with the new setpoint and expiry |
+| `NeverHeld`: no lease accepted since this start | 0 W and 0 var | a lease accepted | `Valid` |
+| `Valid`: a lease in force | each moves toward its setpoint, held to the limits and the ramp, with reactive power within what the rating leaves | a lease accepted (a renewal) | `Valid`, with the new setpoints and expiry |
 | | | the lease expires | `Lapsed` |
-| `Lapsed`: the last lease ran out | moves toward 0 W at the full ramp rate, then stays there | a lease accepted | `Valid` |
+| `Lapsed`: the last lease ran out | each moves toward 0 at the full ramp rate, then stays there | a lease accepted | `Valid` |
 | any | | a lease rejected | no change |
 | any | | a restart | `NeverHeld`, under a new boot nonce |
 
@@ -293,7 +295,7 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 `governor_gateway` is the Linux service at the site. It keeps the link to the primary host and the site's telemetry, and until milestone 5 moves site control onto the node, it's the site controller too: ten times a second it runs the core's controller against a simulated battery, 10 kWh with no losses and starting half full, under the same kind of limits the node has.
 
-The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, the ID of its telemetry stream, and how many samples the stream has lost (below). `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power. With `--record PATH` it keeps each record it stores in a file, one JSON object per line, and syncs the file to disk before each acknowledgment, because the gateway deletes what an acknowledgment covers. When it starts again, it reads the file back and carries on. It logs each lease just before sending it, with the boot nonce the lease quotes and the time by the wall clock, which the outage drill holds the gateway's output against.
+The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, the ID of its telemetry stream, and how many samples the stream has lost (below). A lease on the link carries the issuer, the boot nonce, the sequence number, `setpoint_w`, `setpoint_var` and `duration_ms`; a lease without `setpoint_var`, from a host written before reactive power, means 0 var. `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease, `--setpoint` watts (3000 unless told otherwise) and `--reactive` vars (0 unless told otherwise), and renews it three times per duration, so one lost renewal doesn't cost the site its power. With `--record PATH` it keeps each record it stores in a file, one JSON object per line, and syncs the file to disk before each acknowledgment, because the gateway deletes what an acknowledgment covers. When it starts again, it reads the file back and carries on. It logs each lease just before sending it, with the boot nonce the lease quotes and the time by the wall clock, which the outage drill holds the gateway's output against.
 
 Once a second the gateway records a sample in the core's outbox: the output, the state of charge, the lease's setpoint and the time. Samples go up oldest first, at most 500 a second, and stay until the host acknowledges them. The host keeps each one once, by (site, stream, sequence), and acknowledges what it has kept once a second. A host that hangs keeps the connection open, so the gateway gives up on one that acknowledges nothing for 5 s, connects again, and sends everything unacknowledged once more, marked as replays.
 
@@ -301,7 +303,7 @@ The outbox keeps its records in SQLite, in `telemetry.db` unless `--store` names
 
 A sample can still be lost: when the store is full or failing, or when the link falls more than a minute behind and the channel to it fills up. A lost sample never gets a sequence number, so the host can't see a gap where it would have been. So the gateway counts every one, keeps the count in the store beside the records, and sends it in each birth and with each record. A store from before the count existed is brought up to date when it's opened, and its count starts at 0.
 
-Logs go to stdout through tracing-appender's non-blocking writer: a thread of its own writes them out, and if stdout stops taking them (a paused terminal, a pipe nobody reads, a busy journald), lines are dropped rather than holding up a control step. Once a second the status line gives the output, the state of charge, the lease, how many samples wait for an acknowledgment, how many were lost, and the widest gap between two control steps, about 100 ms when nothing holds the loop up.
+Logs go to stdout through tracing-appender's non-blocking writer: a thread of its own writes them out, and if stdout stops taking them (a paused terminal, a pipe nobody reads, a busy journald), lines are dropped rather than holding up a control step. Once a second the status line gives the output, real and reactive, the state of charge, the lease, how many samples wait for an acknowledgment, how many were lost, and the widest gap between two control steps, about 100 ms when nothing holds the loop up.
 
 ### The link's states
 
@@ -332,7 +334,7 @@ Then start the gateway in a second terminal:
 cargo run -p governor_gateway
 ```
 
-The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, logging its status line every second, and the host logs what it stored. Press Ctrl-C in the host's terminal to stop it: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again with the same command: it reads its record file back, the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted and ramps back up, and the host keeps each sample once. Ctrl-Z in the host's terminal suspends it instead, and `fg` resumes it, to see a host that hangs rather than goes away. While samples wait, kill the gateway from a third terminal with `pkill -KILL -f target/debug/governor_gateway`, then start it again in the second: it finds them still in the store and sends them under the same stream. Started with `--capacity 5`, the gateway shows the loss count at work: suspend the host, and once five samples wait, each new one is lost and counted, in the gateway's status line and in the host's log.
+The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, logging its status line every second, and the host logs what it stored. Press Ctrl-C in the host's terminal to stop it: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again with the same command: it reads its record file back, the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted and ramps back up, and the host keeps each sample once. Ctrl-Z in the host's terminal suspends it instead, and `fg` resumes it, to see a host that hangs rather than goes away. While samples wait, kill the gateway from a third terminal with `pkill -KILL -f target/debug/governor_gateway`, then start it again in the second: it finds them still in the store and sends them under the same stream. Started with `--capacity 5`, the gateway shows the loss count at work: suspend the host, and once five samples wait, each new one is lost and counted, in the gateway's status line and in the host's log. Start the host with `--reactive 1500` to offer 1500 var beside the 3000 W: the gateway ramps the vars up with the watts, and a lapse takes both back to 0.
 
 ### The outage drill
 

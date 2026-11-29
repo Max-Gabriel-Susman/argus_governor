@@ -174,6 +174,7 @@ async fn main() -> ExitCode {
                     Ok(expires) => info!(
                         sequence = lease.sequence,
                         setpoint_w = lease.setpoint.0,
+                        setpoint_var = lease.reactive.0,
                         "lease accepted, for {:.1} s",
                         expires.saturating_duration_since(clock.now()).as_secs_f32()
                     ),
@@ -242,11 +243,12 @@ impl Reporter {
             LeaseStatus::NeverHeld => "no lease yet".to_string(),
             LeaseStatus::Valid {
                 setpoint,
+                reactive,
                 remaining,
-                ..
             } => format!(
-                "lease for {} W, {:.1} s left",
+                "lease for {} W and {} var, {:.1} s left",
                 setpoint.0,
+                reactive.0,
                 remaining.as_secs_f32()
             ),
             LeaseStatus::Lapsed { since } => {
@@ -260,8 +262,9 @@ impl Reporter {
             Some(gap) => format!(", steps at most {} ms apart", gap.as_millis()),
             None => String::new(),
         };
+        let output_var = (site.output_millivars() as f64 / 1000.0).round() as i32;
         info!(
-            "output {} W, soc {soc:.1} %, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
+            "output {} W, {output_var} var, soc {soc:.1} %, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
             sample.output_w
         );
     }

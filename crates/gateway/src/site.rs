@@ -74,6 +74,12 @@ impl Site {
         self.controller.output_milliwatts()
     }
 
+    /// The reactive output in millivars. It costs the battery nothing here:
+    /// the simulation has no losses.
+    pub fn output_millivars(&self) -> i64 {
+        self.controller.output_millivars()
+    }
+
     pub fn soc(&self) -> Soc {
         self.battery.soc()
     }
@@ -105,6 +111,23 @@ mod tests {
             reactive: Vars::ZERO,
             duration: Duration::from_secs(6),
         }
+    }
+
+    #[test]
+    fn a_leases_vars_ramp_up_and_a_lapse_ramps_them_down() {
+        let mut site = Site::new(NONCE, Instant::ZERO);
+        let lease = Lease {
+            reactive: Vars(1500),
+            ..lease(1, 3000)
+        };
+        site.offer(&lease, Instant::ZERO).unwrap();
+        run(&mut site, 100, 1000);
+        assert_eq!(site.output_millivars(), 1000 * W, "1 kvar/s, for 1 s");
+        run(&mut site, 1100, 5900);
+        assert_eq!(site.output_millivars(), 1500 * W);
+        // The lease lapses at 6 s, and the vars are gone by 7.5 s.
+        run(&mut site, 6000, 7500);
+        assert_eq!(site.output_millivars(), 0);
     }
 
     /// Steps the site every 100 ms from `from` up to and including `to`.

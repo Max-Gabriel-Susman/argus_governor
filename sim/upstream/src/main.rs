@@ -3,7 +3,7 @@
 //! lease, keeps their telemetry, and does nothing else.
 //!
 //!     cargo run -p governor_upstream -- [--listen ADDRESS] [--setpoint WATTS]
-//!         [--duration MS] [--record PATH]
+//!         [--reactive VARS] [--duration MS] [--record PATH]
 //!
 //! It renews each lease three times per duration, so one lost renewal doesn't
 //! cost the site its power, and it numbers leases from just above the last one
@@ -38,10 +38,12 @@ const ISSUER: u16 = 1;
 /// How often the host acknowledges what it has stored.
 const ACK_PERIOD: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "usage: governor_upstream [--listen ADDRESS] [--setpoint WATTS] [--duration MS]
-                         [--record PATH]
+const USAGE: &str =
+    "usage: governor_upstream [--listen ADDRESS] [--setpoint WATTS] [--reactive VARS]
+                         [--duration MS] [--record PATH]
   --listen    where to wait for sites (default 127.0.0.1:7420)
   --setpoint  watts to offer, positive to discharge (default 3000)
+  --reactive  vars to offer with them, positive to inject (default 0)
   --duration  each lease's duration in milliseconds, at least 300 (default 6000)
   --record    a file to keep records in, read back at the next start (default: none)";
 
@@ -56,6 +58,7 @@ struct Options {
 #[derive(Clone, Copy)]
 struct Offer {
     setpoint_w: i32,
+    setpoint_var: i32,
     duration_ms: u32,
 }
 
@@ -207,6 +210,7 @@ async fn main() -> ExitCode {
     info!(
         %listen,
         setpoint_w = offer.setpoint_w,
+        setpoint_var = offer.setpoint_var,
         duration_ms = offer.duration_ms,
         "waiting for sites"
     );
@@ -279,6 +283,7 @@ async fn serve(stream: TcpStream, offer: Offer, streams: &Mutex<Streams>) -> io:
                     boot_nonce,
                     sequence,
                     setpoint_w: offer.setpoint_w,
+                    setpoint_var: offer.setpoint_var,
                     duration_ms: offer.duration_ms,
                 };
                 // The outage drill holds the site's output against the leases
@@ -399,6 +404,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         listen: String::from("127.0.0.1:7420"),
         offer: Offer {
             setpoint_w: 3000,
+            setpoint_var: 0,
             duration_ms: 6000,
         },
         record: None,
@@ -410,6 +416,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--setpoint" => {
                 options.offer.setpoint_w =
                     value()?.parse().map_err(|e| format!("--setpoint: {e}"))?
+            }
+            "--reactive" => {
+                options.offer.setpoint_var =
+                    value()?.parse().map_err(|e| format!("--reactive: {e}"))?
             }
             "--duration" => {
                 options.offer.duration_ms =
@@ -514,6 +524,21 @@ mod tests {
             .map(|line| serde_json::from_str::<Record>(line).unwrap().sequence)
             .collect();
         assert_eq!(sequences, [5, 6, 7], "each record once, in order");
+    }
+
+    fn parsed(args: &[&str]) -> Options {
+        parse(args.iter().map(|arg| arg.to_string()))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_offer_has_no_vars_unless_asked_for() {
+        assert_eq!(parsed(&[]).offer.setpoint_var, 0);
+        let options = parsed(&["--setpoint", "-2000", "--reactive", "-1100"]);
+        assert_eq!(options.offer.setpoint_w, -2000);
+        assert_eq!(options.offer.setpoint_var, -1100, "absorbing");
+        assert!(parse(["--reactive", "lots"].map(String::from).into_iter()).is_err());
     }
 
     #[test]

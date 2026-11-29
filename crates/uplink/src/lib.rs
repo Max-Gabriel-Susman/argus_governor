@@ -69,12 +69,17 @@ pub enum FromSite {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromHost {
-    /// Permission to run at `setpoint_w` for `duration_ms` from receipt.
+    /// Permission to run at `setpoint_w` and `setpoint_var` for
+    /// `duration_ms` from receipt. Positive watts discharge and positive
+    /// vars inject. A host from before reactive power sends no
+    /// `setpoint_var`, which means 0 var.
     Lease {
         issuer: u16,
         boot_nonce: u64,
         sequence: u32,
         setpoint_w: i32,
+        #[serde(default)]
+        setpoint_var: i32,
         duration_ms: u32,
     },
     /// The host has stored every record of `stream` through `through`, so
@@ -157,6 +162,7 @@ mod tests {
             boot_nonce: 7,
             sequence,
             setpoint_w: -2500,
+            setpoint_var: 1100,
             duration_ms: 6000,
         }
     }
@@ -208,8 +214,18 @@ mod tests {
 
     #[test]
     fn a_lease_on_the_wire() {
-        let line = r#"{"type":"lease","issuer":1,"boot_nonce":7,"sequence":3,"setpoint_w":-2500,"duration_ms":6000}"#;
+        let line = r#"{"type":"lease","issuer":1,"boot_nonce":7,"sequence":3,"setpoint_w":-2500,"setpoint_var":1100,"duration_ms":6000}"#;
         assert_eq!(serde_json::from_str::<FromHost>(line).unwrap(), lease(3));
+        assert_eq!(serde_json::to_string(&lease(3)).unwrap(), line);
+    }
+
+    #[test]
+    fn a_lease_without_vars_from_an_older_host_means_0_var() {
+        let line = r#"{"type":"lease","issuer":1,"boot_nonce":7,"sequence":3,"setpoint_w":-2500,"duration_ms":6000}"#;
+        let FromHost::Lease { setpoint_var, .. } = serde_json::from_str(line).unwrap() else {
+            panic!("expected a lease");
+        };
+        assert_eq!(setpoint_var, 0);
     }
 
     #[tokio::test]

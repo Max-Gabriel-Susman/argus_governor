@@ -139,7 +139,7 @@ impl Link {
                 // store is slow, it's telemetry that waits, not leases.
                 biased;
                 message = receiver.next::<FromHost>() => match message {
-                    Ok(Some(FromHost::Lease { issuer, boot_nonce, sequence, setpoint_w, duration_ms })) => {
+                    Ok(Some(FromHost::Lease { issuer, boot_nonce, sequence, setpoint_w, setpoint_var, duration_ms })) => {
                         // Stamped here, as it comes off the wire, and not when
                         // the control loop takes it from the channel: a loop
                         // that runs late mustn't stretch the lease.
@@ -149,8 +149,7 @@ impl Link {
                             boot_nonce: BootNonce(boot_nonce),
                             sequence,
                             setpoint: Watts(setpoint_w),
-                            // The link doesn't carry reactive power yet.
-                            reactive: Vars::ZERO,
+                            reactive: Vars(setpoint_var),
                             duration: Duration::from_millis(duration_ms.into()),
                         };
                         if self.leases.send(Received { lease, at }).await.is_err() {
@@ -399,6 +398,7 @@ mod tests {
                 boot_nonce: 1,
                 sequence: 1,
                 setpoint_w: 3000,
+                setpoint_var: 0,
                 duration_ms: 6000,
             };
             send(&mut host_write, &lease).await.unwrap();
@@ -414,6 +414,34 @@ mod tests {
             Duration::from_secs(2),
             "stamped on arrival, 3 s before the control loop took it"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_reaches_the_control_loop_with_its_watts_and_vars() {
+        let (mut link, mut telemetry, _samples, mut leases) = link();
+        let (read, write, host) = connection();
+        let host = async move {
+            let (_host_read, mut host_write) = split(host);
+            let lease = FromHost::Lease {
+                issuer: 1,
+                boot_nonce: 1,
+                sequence: 4,
+                setpoint_w: -2000,
+                setpoint_var: -1100,
+                duration_ms: 5000,
+            };
+            send(&mut host_write, &lease).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        session.unwrap();
+        let lease = leases.try_recv().unwrap().lease;
+        assert_eq!(lease.issuer, IssuerId(1));
+        assert_eq!(lease.boot_nonce, BootNonce(1));
+        assert_eq!(lease.sequence, 4);
+        assert_eq!(lease.setpoint, Watts(-2000));
+        assert_eq!(lease.reactive, Vars(-1100), "absorbing");
+        assert_eq!(lease.duration, Duration::from_secs(5));
     }
 
     #[tokio::test(start_paused = true)]
