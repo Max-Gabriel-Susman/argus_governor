@@ -14,7 +14,7 @@ Development happens in QEMU first, on a q35 machine with OVMF firmware and a Gol
 
 ## Scope
 
-This is a learning and portfolio project. The lease timeout, the local limits and, later, a PLC watchdog are designed as protective functions that fail to a de-energized state. None of them is a certified safety function, and nothing here has been evaluated against IEC 61508, UL 1741 or UL 9540. The battery and its controller are simulated.
+This is a learning and portfolio project. The lease timeout and the local limits are protective limits: without a valid lease, the output ramps down to 0 W as fast as the limits allow. A PLC trip, planned, is fail-safe behavior: it de-energizes, dropping the battery's enable and opening its contactor. None of them is a certified safety function, and nothing here has been evaluated against IEC 61508, UL 1741 or UL 9540. The battery and its controller are simulated.
 
 ## Status
 
@@ -29,7 +29,7 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
-| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, and a simulated battery |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, and a simulated battery |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -80,6 +80,7 @@ argus_governor/
 │   │   └── src/
 │   │       ├── main.rs             the control loop ten times a second, a sample every second
 │   │       ├── battery.rs          a simulated battery, for the bench
+│   │       ├── clock.rs            the clock the control loop and the link share
 │   │       ├── link.rs             the link to the primary host: birth, leases, telemetry, acks
 │   │       ├── site.rs             the site's limits, and the core driving the battery
 │   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
@@ -231,6 +232,13 @@ The policy allows four licenses (Apache-2.0, MIT, MPL-2.0 and Unicode-3.0), bans
 
 CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
 
+## State machines
+
+Each is written out as a table beside the code it describes, and checked against that code:
+
+- [The lease](#the-leases-states): `NeverHeld`, `Valid` and `Lapsed`, in `governor_core::lease`.
+- [The link to the primary host](#the-links-states): connecting, sending the birth, streaming and backing off, in `crates/gateway/src/link.rs`.
+
 ## Leases and limits
 
 The node only runs on a lease: permission to run at a setpoint, for a limited time. The primary host grants one and keeps renewing it while it wants the power. When the renewals stop, for whatever reason, the lease lapses and takes the setpoint with it. The rules, in `governor_core::lease`:
@@ -246,6 +254,21 @@ The setpoint then goes through the battery's limits, in `governor_core::dispatch
 
 The core does no I/O and reads no clock. The caller passes the time in, so the same code runs on the node, in the gateway, and in unit tests on a made-up clock.
 
+### The lease's states
+
+`LeaseStatus`, in `governor_core::lease`:
+
+| State | The output | Event | Next state |
+| --- | --- | --- | --- |
+| `NeverHeld`: no lease accepted since this start | 0 W | a lease accepted | `Valid` |
+| `Valid`: a lease in force | moves toward its setpoint, held to the limits and the ramp | a lease accepted (a renewal) | `Valid`, with the new setpoint and expiry |
+| | | the lease expires | `Lapsed` |
+| `Lapsed`: the last lease ran out | moves toward 0 W at the full ramp rate, then stays there | a lease accepted | `Valid` |
+| any | | a lease rejected | no change |
+| any | | a restart | `NeverHeld`, under a new boot nonce |
+
+A lease is accepted when it names the primary host, quotes this start's boot nonce, carries a sequence number above the last accepted one, and has a duration above zero. Otherwise it's rejected with the reason (`Rejected`), and nothing changes. An accepted lease expires its duration after it was received, by the node's own clock, with the duration capped first: at 10 s in the gateway (`MAX_LEASE` in `crates/gateway/src/site.rs`). In the gateway, the link thread takes the receipt time as each lease comes off the wire, so a control loop that gets to it late doesn't stretch it. A restart draws a new boot nonce, so no lease from before it can be accepted.
+
 ## Store-and-forward
 
 Telemetry is kept until the primary host acknowledges it, in `governor_core::outbox`. Every record gets the next sequence number when it's recorded, and stays stored until the host acknowledges that sequence or a later one. Records go out oldest first. After a reconnect, everything unacknowledged goes out again, marked as a replay, and the host drops what it already has by sequence number. That's at-least-once delivery: a record can arrive twice, but no stored record is lost.
@@ -256,7 +279,7 @@ Two guards keep a bad acknowledgment from losing data: an ack below one already 
 
 Unit tests check the cases someone thought of. `crates/core/tests/properties.rs` checks the core's two promises on cases nobody picked: proptest generates 2,000 random sequences of up to 200 events for each promise, and runs the core beside a model that states the rules as plainly as possible, comparing the two after every event. Each run draws new sequences, so every CI run, the weekly one included, tries new cases.
 
-- **No output without a valid lease.** Leases arrive from the primary host and from another issuer, from this boot and an earlier one, late or twice, with no duration or more than the cap, at random times between control steps, and the state of charge is sometimes unknown. After every step, the output is within the battery's ratings and has moved no further than the ramp limit allows. Without a valid lease or a known state of charge, it has moved straight toward 0 W at the full ramp rate and never past it, so it stays at 0 W until the first lease is accepted. The lease status the node reports agrees with the rules after every event.
+- **Without a valid lease, the output only moves toward 0 W.** Leases arrive from the primary host and from another issuer, from this boot and an earlier one, late or twice, with no duration or more than the cap, at random times between control steps, and the state of charge is sometimes unknown. After every step, the output is within the battery's ratings and has moved no further than the ramp limit allows. Without a valid lease or a known state of charge, it has moved straight toward 0 W at the full ramp rate and never past it, so it reaches 0 W within the largest rating over the ramp rate (5 s at the gateway's limits), and it stays at 0 W until the first lease is accepted. The lease status the node reports agrees with the rules after every event.
 - **Nothing is lost without an acknowledgment.** Records, sends, acks (stale ones, and ones that reach past what was sent), reconnects and restarts come in any order, into a store small enough to fill. After every event, every record not yet acknowledged is still stored, every refused record has been counted, no sequence number has been used twice, and nothing has been deleted that couldn't have reached the host. At the end, a reconnect sends exactly the unacknowledged records again, oldest first.
 
 The gateway's store has one more, in `crates/gateway/src/store.rs`: 500 random sequences of records, sends, acks, reconnects and restarts go into an outbox over the store and into one over the core's ring, and the two must give the same answers throughout. Each restart reads the store's state back from the database, so the counts it keeps in memory are checked against what's in the file.
@@ -267,20 +290,46 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 `governor_gateway` is the Linux service at the site. It keeps the link to the primary host and the site's telemetry, and until milestone 5 moves site control onto the node, it's the site controller too: ten times a second it runs the core's controller against a simulated battery, 10 kWh with no losses and starting half full, under the same kind of limits the node has.
 
-The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, and the ID of its telemetry stream. `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power.
+The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, the ID of its telemetry stream, and how many samples the stream has lost (below). `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power. With `--record PATH` it keeps each record it stores in a file, one JSON object per line, and syncs the file to disk before each acknowledgment, because the gateway deletes what an acknowledgment covers. When it starts again, it reads the file back and carries on.
 
 Once a second the gateway records a sample in the core's outbox: the output, the state of charge, the lease's setpoint and the time. Samples go up oldest first, at most 500 a second, and stay until the host acknowledges them. The host keeps each one once, by (site, stream, sequence), and acknowledges what it has kept once a second. A host that hangs keeps the connection open, so the gateway gives up on one that acknowledges nothing for 5 s, connects again, and sends everything unacknowledged once more, marked as replays.
 
-The outbox keeps its records in SQLite, in `telemetry.db` unless `--store` names another file. Each sample is on disk before the gateway goes on, an acknowledgment deletes everything it covers in one statement, and the file holds a week of samples. It also holds the stream's ID and the last sequence number, so after a crash, `kill -9` or a power cut the gateway carries on where it stopped, under the same stream, and the host can tell what it already has. The link and the store run on a thread of their own, so a slow disk never delays a control step.
+The outbox keeps its records in SQLite, in `telemetry.db` unless `--store` names another file. Each sample is on disk before it's sent, an acknowledgment deletes everything it covers in one statement, and the file holds a week of samples, or as many as `--capacity` says. It also holds the stream's ID and the last sequence number, so after a crash or `kill -9` the gateway carries on where it stopped, under the same stream, and the host can tell what it already has. It's designed to do the same after a power cut, since every sample is synced to disk, but that hasn't been tested yet. The link and the store run on a thread of their own, so a slow disk never delays a control step.
 
-In two terminals:
+A sample can still be lost: when the store is full or failing, or when the link falls more than a minute behind and the channel to it fills up. A lost sample never gets a sequence number, so the host can't see a gap where it would have been. So the gateway counts every one, keeps the count in the store beside the records, and sends it in each birth and with each record. A store from before the count existed is brought up to date when it's opened, and its count starts at 0.
+
+Logs go to stdout through tracing-appender's non-blocking writer: a thread of its own writes them out, and if stdout stops taking them (a paused terminal, a pipe nobody reads, a busy journald), lines are dropped rather than holding up a control step. Once a second the status line gives the output, the state of charge, the lease, how many samples wait for an acknowledgment, how many were lost, and the widest gap between two control steps, about 100 ms when nothing holds the loop up.
+
+### The link's states
+
+`Link::run` and `Link::session`, in `crates/gateway/src/link.rs`:
+
+| State | Samples | Leaves on | Next state |
+| --- | --- | --- | --- |
+| Connecting | wait in the channel | connected | Sending the birth |
+| | | refused, or no connection within 2 s | Backing off |
+| Sending the birth | wait in the channel | the birth written | Streaming |
+| | | the write fails or takes over 2 s | Backing off |
+| Streaming | go into the store, and every 100 ms up to 50 go up, oldest first | the host closes the link, a read or write fails, a write takes over 2 s, or 5 s pass with records out and no acknowledgment | Backing off |
+| Backing off | go into the store | 1 s plus up to 1 s of jitter | Connecting |
+
+While streaming, leases go to the control loop with the time they arrived, and each acknowledgment deletes what it covers and starts the 5 s wait afresh for whatever is still out. When a session ends, everything unacknowledged goes out again on the next one, marked as replays. The channel holds 64 samples, about a minute's worth: samples wait there while the link connects and sends the birth, and one that doesn't fit is lost and counted. Each outage is logged once, not once per attempt.
+
+### Watching it
+
+Start the stand-in host in one terminal, keeping its records in a file:
 
 ```bash
-cargo run -p governor_upstream -- --setpoint 3000 --duration 6000
+cargo run -p governor_upstream -- --record target/records.jsonl
+```
+
+Then start the gateway in a second terminal:
+
+```bash
 cargo run -p governor_gateway
 ```
 
-The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s. Every second it logs its output, the battery's state of charge, the lease and how many samples wait for an acknowledgment, and the host logs what it stored. Stop the host with Ctrl-C: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again, and the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted, and ramps back up. Suspend the host with Ctrl-Z instead, and resume it with `fg` after a while, to see a host that hangs rather than goes away. And while samples wait, kill the gateway from a third terminal with `pkill -KILL -f target/debug/governor_gateway`, then start it again: it finds them still in the store and sends them under the same stream, and the host keeps each one once.
+The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s, logging its status line every second, and the host logs what it stored. Press Ctrl-C in the host's terminal to stop it: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again with the same command: it reads its record file back, the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted and ramps back up, and the host keeps each sample once. Ctrl-Z in the host's terminal suspends it instead, and `fg` resumes it, to see a host that hangs rather than goes away. While samples wait, kill the gateway from a third terminal with `pkill -KILL -f target/debug/governor_gateway`, then start it again in the second: it finds them still in the store and sends them under the same stream. Started with `--capacity 5`, the gateway shows the loss count at work: suspend the host, and once five samples wait, each new one is lost and counted, in the gateway's status line and in the host's log.
 
 ## Hardware inventory
 

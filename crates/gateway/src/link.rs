@@ -1,6 +1,7 @@
 //! The link to the primary host: connect, send the birth, hand leases to the
-//! control loop, send telemetry and take acknowledgments, and connect again
-//! whenever the link drops or the host stops answering.
+//! control loop with the time each arrived, send telemetry and take
+//! acknowledgments, and connect again whenever the link drops or the host
+//! stops answering.
 
 use std::io;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tracing::{info, warn};
 
+use crate::clock::Clock;
 use crate::telemetry::Telemetry;
 
 /// How long to wait before connecting again, before the jitter.
@@ -33,13 +35,23 @@ pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_PERIOD: Duration = Duration::from_millis(100);
 const SEND_BURST: usize = 50;
 
+/// A lease, and when the link received it. Its duration counts from then,
+/// however long the control loop takes to get to it.
+#[derive(Clone, Copy, Debug)]
+pub struct Received {
+    pub lease: Lease,
+    pub at: governor_core::time::Instant,
+}
+
 pub struct Link {
     pub upstream: String,
     pub site: String,
     pub boot_nonce: BootNonce,
+    /// The control loop's clock, to stamp each lease as it arrives.
+    pub clock: Clock,
     /// The last lease sequence the controller accepted, for each birth.
     pub last_sequence: watch::Receiver<Option<u32>>,
-    pub leases: mpsc::Sender<Lease>,
+    pub leases: mpsc::Sender<Received>,
     pub samples: mpsc::Receiver<Sample>,
 }
 
@@ -102,6 +114,7 @@ impl Link {
             boot_nonce: self.boot_nonce.0,
             last_lease_sequence: *self.last_sequence.borrow(),
             stream,
+            lost: telemetry.lost(),
         };
         send_within(&mut write, &birth).await?;
         info!(
@@ -125,6 +138,10 @@ impl Link {
                 },
                 message = receiver.next::<FromHost>() => match message {
                     Ok(Some(FromHost::Lease { issuer, boot_nonce, sequence, setpoint_w, duration_ms })) => {
+                        // Stamped here, as it comes off the wire, and not when
+                        // the control loop takes it from the channel: a loop
+                        // that runs late mustn't stretch the lease.
+                        let at = self.clock.now();
                         let lease = Lease {
                             issuer: IssuerId(issuer),
                             boot_nonce: BootNonce(boot_nonce),
@@ -132,7 +149,7 @@ impl Link {
                             setpoint: Watts(setpoint_w),
                             duration: Duration::from_millis(duration_ms.into()),
                         };
-                        if self.leases.send(lease).await.is_err() {
+                        if self.leases.send(Received { lease, at }).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -160,6 +177,7 @@ impl Link {
                             stream,
                             sequence: out.record.sequence,
                             replay: out.replay,
+                            lost: telemetry.lost(),
                             sample: out.record.payload,
                         };
                         send_within(&mut write, &record).await?;
@@ -201,6 +219,7 @@ fn jitter() -> Duration {
 mod tests {
     use super::*;
     use crate::store::Store;
+    use crate::telemetry::{Backlog, Behind};
     use governor_uplink::send;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
 
@@ -215,23 +234,38 @@ mod tests {
         }
     }
 
-    /// A link and its telemetry, with nothing connected yet, and the sender
-    /// of its samples, which the test keeps so the link keeps running.
-    fn link() -> (Link, Telemetry, mpsc::Sender<Sample>) {
+    /// A link and its telemetry, with nothing connected yet, the sender of
+    /// its samples, which the test keeps so the link keeps running, and the
+    /// control loop's end of the lease channel.
+    fn link() -> (
+        Link,
+        Telemetry,
+        mpsc::Sender<Sample>,
+        mpsc::Receiver<Received>,
+    ) {
         let (_, last_sequence) = watch::channel(None);
-        let (leases, _) = mpsc::channel(16);
+        let (leases, leases_rx) = mpsc::channel(16);
         let (samples_tx, samples) = mpsc::channel(16);
-        let (waiting, _) = watch::channel(0);
         let link = Link {
             upstream: "test".into(),
             site: "bench-1".into(),
             boot_nonce: BootNonce(1),
+            clock: Clock::start(),
             last_sequence,
             leases,
             samples,
         };
-        let telemetry = Telemetry::new(Store::in_memory(16, STREAM), waiting);
-        (link, telemetry, samples_tx)
+        (link, telemetry(16), samples_tx, leases_rx)
+    }
+
+    /// Telemetry over a store in RAM with room for `capacity` samples.
+    fn telemetry(capacity: usize) -> Telemetry {
+        let (backlog, _) = watch::channel(Backlog::default());
+        Telemetry::new(
+            Store::in_memory(capacity, STREAM),
+            backlog,
+            Behind::default(),
+        )
     }
 
     /// The site's ends of an in-memory connection, and the host's.
@@ -259,7 +293,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn records_go_up_and_an_ack_deletes_them() {
-        let (mut link, mut telemetry, _samples) = link();
+        let (mut link, mut telemetry, _samples, _leases) = link();
         telemetry.record(sample(1));
         telemetry.record(sample(2));
         let (read, write, host) = connection();
@@ -283,7 +317,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_host_is_given_up_on_and_nothing_is_lost() {
-        let (mut link, mut telemetry, _samples) = link();
+        let (mut link, mut telemetry, _samples, _leases) = link();
         telemetry.record(sample(1));
         // The host keeps the connection open but never answers, as if hung.
         let (read, write, _host) = connection();
@@ -300,7 +334,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn after_a_reconnect_unacknowledged_records_go_up_again_as_replays() {
-        let (mut link, mut telemetry, _samples) = link();
+        let (mut link, mut telemetry, _samples, _leases) = link();
         telemetry.record(sample(1));
 
         // The first connection carries the record, then drops without an ack.
@@ -327,5 +361,58 @@ mod tests {
         let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
         session.unwrap();
         assert_eq!(telemetry.pending(), 2, "nothing was acknowledged");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_is_stamped_when_it_arrives_not_when_it_is_taken() {
+        let (mut link, mut telemetry, _samples, mut leases) = link();
+        let (read, write, host) = connection();
+        let host = async move {
+            let (_host_read, mut host_write) = split(host);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let lease = FromHost::Lease {
+                issuer: 1,
+                boot_nonce: 1,
+                sequence: 1,
+                setpoint_w: 3000,
+                duration_ms: 6000,
+            };
+            send(&mut host_write, &lease).await.unwrap();
+            // The control loop doesn't get to it for another 3 s.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        };
+        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        session.unwrap();
+        let received = leases.try_recv().unwrap();
+        assert_eq!(received.lease.sequence, 1);
+        assert_eq!(
+            received.at.since_start(),
+            Duration::from_secs(2),
+            "stamped on arrival, 3 s before the control loop took it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_birth_and_each_record_carry_the_loss_count() {
+        let (mut link, _, _samples, _leases) = link();
+        // Room for one sample: the second is refused, and counted as lost.
+        let mut telemetry = telemetry(1);
+        telemetry.record(sample(1));
+        telemetry.record(sample(2));
+        let (read, write, host) = connection();
+        let host = async move {
+            let (host_read, _host_write) = split(host);
+            let mut receiver = Receiver::new(BufReader::new(host_read));
+            match receiver.next::<FromSite>().await.unwrap().unwrap() {
+                FromSite::Birth { lost, .. } => assert_eq!(lost, 1),
+                other => panic!("expected the birth, got {other:?}"),
+            }
+            match receiver.next::<FromSite>().await.unwrap().unwrap() {
+                FromSite::Telemetry { sequence, lost, .. } => assert_eq!((sequence, lost), (1, 1)),
+                other => panic!("expected a record, got {other:?}"),
+            }
+        };
+        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        session.unwrap();
     }
 }

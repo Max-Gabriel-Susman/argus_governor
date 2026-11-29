@@ -1,5 +1,8 @@
 //! The site's telemetry: samples kept in the core's outbox, over the SQLite
-//! store, until the host acknowledges them.
+//! store, until the host acknowledges them, and a count of the ones lost.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use governor_core::outbox::{Outbox, Outgoing};
 use governor_uplink::Sample;
@@ -12,40 +15,78 @@ use crate::store::{self, Store};
 /// lasts longer needs someone at the site anyway.
 pub const CAPACITY: usize = 7 * 24 * 60 * 60;
 
+/// Samples the control loop couldn't hand to the link, because the channel
+/// between them was full. The control loop counts them, and the telemetry
+/// adds them to the stream's loss count.
+#[derive(Clone, Debug, Default)]
+pub struct Behind(Arc<AtomicU64>);
+
+impl Behind {
+    /// One more sample that didn't fit.
+    pub fn count(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn total(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Where the telemetry stands, for the status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backlog {
+    /// Records waiting for an acknowledgment.
+    pub waiting: usize,
+    /// Samples the stream has lost, as `Telemetry::lost` counts them.
+    pub lost: u64,
+}
+
 pub struct Telemetry {
     outbox: Outbox<Sample, Store>,
     /// The store's stream ID, which never changes while it's open.
     stream: u64,
-    /// How many records wait for an acknowledgment, for the status line.
-    waiting: watch::Sender<usize>,
+    /// Samples the stream lost before this start, from the store.
+    lost_before: u64,
+    /// Samples the control loop couldn't hand over since this start.
+    behind: Behind,
+    /// The loss count the store holds.
+    lost_saved: u64,
+    /// The backlog, published for the status line.
+    backlog: watch::Sender<Backlog>,
     /// Whether this outage's high-water and full warnings have been logged.
     warned_high: bool,
     warned_full: bool,
-    /// Whether the store's last write, read and delete failed. A failing
-    /// disk fails every second, so each is logged when it starts failing and
-    /// when it works again, not every time.
+    /// Whether the store's last write, read, delete and save of the loss
+    /// count failed. A failing disk fails every second, so each is logged
+    /// when it starts failing and when it works again, not every time.
     writes_failing: bool,
     reads_failing: bool,
     deletes_failing: bool,
+    counts_failing: bool,
 }
 
 impl Telemetry {
-    pub fn new(store: Store, waiting: watch::Sender<usize>) -> Self {
+    pub fn new(store: Store, backlog: watch::Sender<Backlog>, behind: Behind) -> Self {
         // Four fifths full: the store is filling up, and the outage has
         // lasted long enough to say so.
         let high_water = store.capacity() * 4 / 5;
         let stream = store.stream();
+        let lost_before = store.lost_at_open();
         let telemetry = Self {
             outbox: Outbox::new(store, high_water),
             stream,
-            waiting,
+            lost_before,
+            behind,
+            lost_saved: lost_before,
+            backlog,
             warned_high: false,
             warned_full: false,
             writes_failing: false,
             reads_failing: false,
             deletes_failing: false,
+            counts_failing: false,
         };
-        // The store may hold records from before a restart.
+        // The store may hold records and losses from before a restart.
         telemetry.publish();
         telemetry
     }
@@ -55,14 +96,22 @@ impl Telemetry {
         self.stream
     }
 
+    /// How many samples the stream has lost: refused by a full or failing
+    /// store, or never handed to the link because it had fallen behind. A
+    /// lost sample never gets a sequence number, so the host can't see a gap
+    /// where it would have been; this count goes in each birth and with each
+    /// record instead.
+    pub fn lost(&self) -> u64 {
+        self.lost_before + self.outbox.dropped() + self.behind.total()
+    }
+
     /// Keeps a sample until the host acknowledges it. A full store refuses
-    /// it, and so does a failing one; either way the outbox counts it as
-    /// dropped.
+    /// it, and so does a failing one; either way it counts as lost.
     pub fn record(&mut self, sample: Sample) {
         match self.outbox.record(sample) {
             Err(store::Error::Full) => {
                 if !self.warned_full {
-                    warn!("the telemetry store is full: new samples are dropped, and counted");
+                    warn!("the telemetry store is full: new samples are lost, and counted");
                     self.warned_full = true;
                 }
             }
@@ -72,10 +121,7 @@ impl Telemetry {
         }
         if !self.outbox.above_high_water() {
             if self.warned_full {
-                info!(
-                    dropped = self.outbox.dropped(),
-                    "the telemetry store has room again"
-                );
+                info!(lost = self.lost(), "the telemetry store has room again");
             }
             self.warned_high = false;
             self.warned_full = false;
@@ -86,6 +132,7 @@ impl Telemetry {
             );
             self.warned_high = true;
         }
+        self.save_lost();
         self.publish();
     }
 
@@ -101,6 +148,7 @@ impl Telemetry {
     pub fn ack(&mut self, through: u64) {
         let deleted = self.outbox.ack(through);
         checked(&mut self.deletes_failing, "delete samples", deleted);
+        self.save_lost();
         self.publish();
     }
 
@@ -117,8 +165,25 @@ impl Telemetry {
         self.outbox.pending()
     }
 
+    /// Saves the loss count when it has changed, so it outlasts a restart.
+    /// It's written whole, so a save that fails is made good by the next.
+    fn save_lost(&mut self) {
+        let lost = self.lost();
+        if lost == self.lost_saved {
+            return;
+        }
+        let saved = self.outbox.storage().save_lost(lost);
+        let what = "save the count of lost samples";
+        if checked(&mut self.counts_failing, what, saved).is_some() {
+            self.lost_saved = lost;
+        }
+    }
+
     fn publish(&self) {
-        self.waiting.send_replace(self.outbox.pending());
+        self.backlog.send_replace(Backlog {
+            waiting: self.outbox.pending(),
+            lost: self.lost(),
+        });
     }
 }
 
@@ -139,5 +204,87 @@ fn checked<T>(failing: &mut bool, action: &str, result: Result<T, store::Error>)
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(output_w: i32) -> Sample {
+        Sample {
+            time_ms: 0,
+            output_w,
+            soc_permille: 500,
+            lease_w: None,
+        }
+    }
+
+    /// Telemetry over a store in RAM with room for `capacity` samples, the
+    /// control loop's counter, and the published backlog.
+    fn telemetry(capacity: usize) -> (Telemetry, Behind, watch::Receiver<Backlog>) {
+        let (backlog, backlog_rx) = watch::channel(Backlog::default());
+        let behind = Behind::default();
+        let telemetry = Telemetry::new(Store::in_memory(capacity, 9), backlog, behind.clone());
+        (telemetry, behind, backlog_rx)
+    }
+
+    #[test]
+    fn samples_a_full_store_refuses_are_lost_counted_and_saved() {
+        let (mut telemetry, _behind, backlog) = telemetry(2);
+        for output_w in [1, 2, 3, 4] {
+            telemetry.record(sample(output_w));
+        }
+        assert_eq!(telemetry.pending(), 2);
+        assert_eq!(telemetry.lost(), 2);
+        assert_eq!(telemetry.outbox.storage().saved_lost(), 2);
+        let Backlog { waiting, lost } = *backlog.borrow();
+        assert_eq!((waiting, lost), (2, 2), "for the status line");
+    }
+
+    #[test]
+    fn samples_that_never_reached_the_link_count_as_lost() {
+        let (mut telemetry, behind, _backlog) = telemetry(10);
+        behind.count();
+        behind.count();
+        assert_eq!(telemetry.lost(), 2, "counted at once, for the next birth");
+        assert_eq!(telemetry.outbox.storage().saved_lost(), 0);
+        telemetry.record(sample(1));
+        assert_eq!(telemetry.lost(), 2);
+        assert_eq!(
+            telemetry.outbox.storage().saved_lost(),
+            2,
+            "saved with the next sample"
+        );
+    }
+
+    #[test]
+    fn the_count_carries_on_after_a_restart() {
+        let (mut telemetry, _behind, _backlog) = telemetry(1);
+        telemetry.record(sample(1));
+        telemetry.record(sample(2));
+        assert_eq!(telemetry.lost(), 1);
+
+        let store = telemetry.outbox.into_storage().reopen();
+        let (backlog, backlog_rx) = watch::channel(Backlog::default());
+        let mut telemetry = Telemetry::new(store, backlog, Behind::default());
+        assert_eq!(telemetry.lost(), 1);
+        let Backlog { waiting, lost } = *backlog_rx.borrow();
+        assert_eq!((waiting, lost), (1, 1), "published at the start");
+        telemetry.record(sample(3));
+        assert_eq!(telemetry.lost(), 2);
+    }
+
+    #[test]
+    fn a_count_the_store_couldnt_save_is_saved_once_it_can() {
+        let (mut telemetry, _behind, _backlog) = telemetry(10);
+        telemetry.outbox.storage().fail_writes(true);
+        telemetry.record(sample(1));
+        assert_eq!(telemetry.lost(), 1, "the failed write lost the sample");
+        telemetry.outbox.storage().fail_writes(false);
+        assert_eq!(telemetry.outbox.storage().saved_lost(), 0);
+        telemetry.record(sample(2));
+        assert_eq!(telemetry.outbox.storage().saved_lost(), 1);
+        assert_eq!(telemetry.pending(), 1);
     }
 }

@@ -1,11 +1,13 @@
 //! The gateway's telemetry store: the outbox's records in SQLite, kept
-//! through a crash, `kill -9` or a power cut until the host acknowledges
-//! them.
+//! through a crash or `kill -9` until the host acknowledges them. It's
+//! designed to keep them through a power cut too, since each record is synced
+//! to disk before `push` returns, but that hasn't been tested yet.
 //!
-//! One file holds the records, the ID of their stream and the last sequence
-//! number used. The stream ID is chosen when the file is made and stays with
-//! it, so after a restart the records carry on under the same stream, and the
-//! host can tell which ones it already has. A new file starts a new stream.
+//! One file holds the records, the ID of their stream, the last sequence
+//! number used, and how many samples the stream has lost. The stream ID is
+//! chosen when the file is made and stays with it, so after a restart the
+//! records carry on under the same stream, and the host can tell which ones
+//! it already has. A new file starts a new stream.
 //!
 //! Each record is its own transaction, and `push` returns only once it's on
 //! disk: WAL mode, with `synchronous=FULL`. An acknowledgment deletes
@@ -20,16 +22,20 @@ use governor_core::outbox::{Record, Storage};
 use governor_uplink::Sample;
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// The layout's version, kept in the file's `user_version`. A file with any
-/// other version is refused rather than misread.
-const VERSION: i32 = 1;
+/// The layout's version, kept in the file's `user_version`. A file from
+/// layout 1 is brought up to this one when it's opened; a file with any other
+/// version is refused rather than misread.
+const VERSION: i32 = 2;
 
 const SCHEMA: &str = "
     CREATE TABLE stream (
         id INTEGER NOT NULL,
         -- 0 until the first record. Kept here and not worked out from the
         -- records, so it outlasts them.
-        last_sequence INTEGER NOT NULL
+        last_sequence INTEGER NOT NULL,
+        -- Samples the stream has lost: refused by the store, or never handed
+        -- to it. Layout 2 added it.
+        lost INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     CREATE TABLE samples (
         sequence INTEGER PRIMARY KEY,
@@ -78,6 +84,11 @@ pub struct Store {
     /// touch the disk.
     len: usize,
     last_sequence: Option<u64>,
+    /// The stream's loss count as the file had it when it was opened.
+    /// `Telemetry` keeps the running count and saves it with `save_lost`.
+    lost_at_open: u64,
+    /// Whether opening it brought the file up from layout 1.
+    upgraded: bool,
 }
 
 impl Store {
@@ -105,32 +116,42 @@ impl Store {
         Self::load(db, capacity, new_stream).expect("a new store")
     }
 
-    /// Makes the tables if the file is new, then reads back what the outbox
-    /// asks about.
+    /// Makes the tables if the file is new, brings a layout 1 file up to
+    /// date, then reads back what the outbox asks about.
     fn load(mut db: Connection, capacity: usize, new_stream: u64) -> Result<Self, Error> {
         let tx = db.transaction()?;
         let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version == 0 {
-            // A new file, unless something else already uses it.
-            let tables: u64 =
-                tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
-            if tables > 0 {
-                return Err(Error::NotAStore);
+        let upgraded = match version {
+            0 => {
+                // A new file, unless something else already uses it.
+                let tables: u64 =
+                    tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+                if tables > 0 {
+                    return Err(Error::NotAStore);
+                }
+                tx.execute_batch(SCHEMA)?;
+                // SQLite's integers are signed, so the stream ID goes in as
+                // its bits, and comes out the same way below.
+                tx.execute(
+                    "INSERT INTO stream (id, last_sequence) VALUES (?1, 0)",
+                    [new_stream.cast_signed()],
+                )?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+                false
             }
-            tx.execute_batch(SCHEMA)?;
-            // SQLite's integers are signed, so the stream ID goes in as its
-            // bits, and comes out the same way below.
-            tx.execute(
-                "INSERT INTO stream (id, last_sequence) VALUES (?1, 0)",
-                [new_stream.cast_signed()],
-            )?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        } else if version != VERSION {
-            return Err(Error::NotAStore);
-        }
-        let (id, last): (i64, u64) =
-            tx.query_row("SELECT id, last_sequence FROM stream", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+            // Layout 1 kept no loss count, so the count starts at 0. The
+            // change commits with the rest of the transaction, or not at all.
+            1 => {
+                tx.execute_batch("ALTER TABLE stream ADD COLUMN lost INTEGER NOT NULL DEFAULT 0")?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+                true
+            }
+            VERSION => false,
+            _ => return Err(Error::NotAStore),
+        };
+        let (id, last, lost): (i64, u64, u64) =
+            tx.query_row("SELECT id, last_sequence, lost FROM stream", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
         let len = tx.query_row("SELECT count(*) FROM samples", [], |row| row.get(0))?;
         tx.commit()?;
@@ -140,6 +161,8 @@ impl Store {
             capacity,
             len,
             last_sequence: (last > 0).then_some(last),
+            lost_at_open: lost,
+            upgraded,
         })
     }
 
@@ -153,15 +176,40 @@ impl Store {
         self.capacity
     }
 
+    /// How many samples the stream had lost when the store was opened.
+    pub fn lost_at_open(&self) -> u64 {
+        self.lost_at_open
+    }
+
+    /// Whether opening the store brought the file up from layout 1.
+    pub fn upgraded(&self) -> bool {
+        self.upgraded
+    }
+
+    /// Saves the stream's count of lost samples. The count is written
+    /// whole, so after a failed write the next one catches up.
+    pub fn save_lost(&self, lost: u64) -> Result<(), Error> {
+        self.db.execute("UPDATE stream SET lost = ?1", [lost])?;
+        Ok(())
+    }
+
+    /// The loss count in the file now.
+    #[cfg(test)]
+    pub fn saved_lost(&self) -> u64 {
+        self.db
+            .query_row("SELECT lost FROM stream", [], |row| row.get(0))
+            .unwrap()
+    }
+
     /// Makes every write fail, as a failing disk would, or stops doing so.
     #[cfg(test)]
-    fn fail_writes(&self, fail: bool) {
+    pub fn fail_writes(&self, fail: bool) {
         self.db.pragma_update(None, "query_only", fail).unwrap();
     }
 
     /// The same database, read back from scratch, as at a restart.
     #[cfg(test)]
-    fn reopen(self) -> Self {
+    pub fn reopen(self) -> Self {
         Self::load(self.db, self.capacity, 0).unwrap()
     }
 }
@@ -292,6 +340,8 @@ mod tests {
         assert_eq!(store.stream(), 7);
         assert_eq!(store.len(), 0);
         assert_eq!(store.last_sequence(), None);
+        assert_eq!(store.lost_at_open(), 0);
+        assert!(!store.upgraded());
     }
 
     #[test]
@@ -344,6 +394,53 @@ mod tests {
         let store = Store::open(&dir.store(), 10, 7).unwrap();
         assert_eq!(store.len(), 0);
         assert_eq!(store.last_sequence(), Some(2));
+    }
+
+    #[test]
+    fn the_loss_count_outlasts_a_restart() {
+        let dir = Dir::new("lost");
+        let store = Store::open(&dir.store(), 10, 7).unwrap();
+        assert_eq!(store.lost_at_open(), 0);
+        store.save_lost(3).unwrap();
+        drop(store);
+        assert_eq!(Store::open(&dir.store(), 10, 7).unwrap().lost_at_open(), 3);
+    }
+
+    #[test]
+    fn a_layout_1_store_is_brought_up_to_date_and_keeps_its_records() {
+        let dir = Dir::new("upgrade");
+        // A store as layout 1 left it: no loss count.
+        let db = Connection::open(dir.store()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE stream (id INTEGER NOT NULL, last_sequence INTEGER NOT NULL) STRICT;
+             CREATE TABLE samples (
+                 sequence INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL,
+                 output_w INTEGER NOT NULL, soc_permille INTEGER NOT NULL, lease_w INTEGER
+             ) STRICT;
+             INSERT INTO stream VALUES (7, 2);
+             INSERT INTO samples VALUES (2, 1764370000000, 2000, 496, 3000);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(db);
+
+        let store = Store::open(&dir.store(), 10, 8).unwrap();
+        assert!(store.upgraded());
+        assert_eq!(store.stream(), 7);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.last_sequence(), Some(2));
+        assert_eq!(store.lost_at_open(), 0);
+        assert_eq!(store.first_after(None).unwrap(), Some(record(2, 2000)));
+        drop(store);
+
+        // The next open finds the current layout.
+        let store = Store::open(&dir.store(), 10, 8).unwrap();
+        assert!(!store.upgraded());
+        let version: i32 = store
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, VERSION);
     }
 
     #[test]

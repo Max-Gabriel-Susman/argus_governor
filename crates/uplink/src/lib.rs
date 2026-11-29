@@ -44,14 +44,23 @@ pub enum FromSite {
         boot_nonce: u64,
         last_lease_sequence: Option<u32>,
         stream: u64,
+        /// How many samples the stream has lost so far: ones the site's store
+        /// was too full or too broken to take, and ones its link fell too far
+        /// behind to receive. A lost sample never gets a sequence number, so
+        /// the host sees no gap where it would have been; this count is how
+        /// it finds out. It only grows.
+        lost: u64,
     },
     /// One record of the site's telemetry stream. `replay` marks a record
     /// that may have gone out before, Sparkplug's `is_historical`; the host
-    /// drops any it already has, by (site, stream, sequence).
+    /// drops any it already has, by (site, stream, sequence). `lost` is the
+    /// stream's count of lost samples when the record was sent, as in the
+    /// birth.
     Telemetry {
         stream: u64,
         sequence: u64,
         replay: bool,
+        lost: u64,
         sample: Sample,
     },
 }
@@ -159,10 +168,11 @@ mod tests {
             boot_nonce: 7,
             last_lease_sequence: None,
             stream: 9,
+            lost: 0,
         };
         assert_eq!(
             serde_json::to_string(&birth).unwrap(),
-            r#"{"type":"birth","site":"bench-1","boot_nonce":7,"last_lease_sequence":null,"stream":9}"#
+            r#"{"type":"birth","site":"bench-1","boot_nonce":7,"last_lease_sequence":null,"stream":9,"lost":0}"#
         );
     }
 
@@ -172,6 +182,7 @@ mod tests {
             stream: 9,
             sequence: 42,
             replay: true,
+            lost: 2,
             sample: Sample {
                 time_ms: 1_764_370_000_000,
                 output_w: 3000,
@@ -181,7 +192,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
-            r#"{"type":"telemetry","stream":9,"sequence":42,"replay":true,"sample":{"time_ms":1764370000000,"output_w":3000,"soc_permille":496,"lease_w":3000}}"#
+            r#"{"type":"telemetry","stream":9,"sequence":42,"replay":true,"lost":2,"sample":{"time_ms":1764370000000,"output_w":3000,"soc_permille":496,"lease_w":3000}}"#
         );
     }
 

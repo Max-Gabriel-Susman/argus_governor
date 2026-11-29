@@ -162,6 +162,12 @@ impl<P: Copy, S: Storage<P>> Outbox<P, S> {
         self.acked
     }
 
+    /// The storage, for what the outbox doesn't keep itself, such as a count
+    /// the gateway stores beside the records.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
     /// The storage back, as at a restart.
     pub fn into_storage(self) -> S {
         self.storage

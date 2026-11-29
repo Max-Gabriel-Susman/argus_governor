@@ -12,7 +12,10 @@ The public specifications and documents this repository is written from. Nothing
 - Supermicro A2SAN-E motherboard and SYS-E100-9AP-IA system manuals.
 - Linux `arch/x86/kernel/tsc.c`: CPUID leaf 0x15 on Goldmont.
 - QEMU documentation (the q35 machine, CPU models, `isa-debug-exit`) and TianoCore EDK II's OVMF.
-- The documentation of the `uefi` and `embassy-executor` crates.
+- SQLite documentation: write-ahead logging, `PRAGMA synchronous`, `PRAGMA locking_mode`, `PRAGMA user_version`, STRICT tables and `ALTER TABLE ... ADD COLUMN`, for the gateway's telemetry store.
+- RFC 8259, the JSON data interchange format, for the uplink's messages and the stand-in host's record file.
+- Linux man pages: `fsync(2)` and `fdatasync(2)`, for the stand-in host's record file.
+- The documentation of the `uefi`, `embassy-executor`, `tokio`, `rusqlite`, `serde_json`, `tracing`, `tracing-appender` and `proptest` crates.
 
 ## For the planned work
 

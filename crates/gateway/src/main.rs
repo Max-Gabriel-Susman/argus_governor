@@ -4,8 +4,10 @@
 //! controller against a simulated battery.
 //!
 //!     cargo run -p governor_gateway -- [--upstream ADDRESS] [--site NAME] [--store PATH]
+//!         [--capacity SAMPLES]
 
 mod battery;
+mod clock;
 mod link;
 mod site;
 mod store;
@@ -24,10 +26,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
-use crate::link::Link;
+use crate::clock::Clock;
+use crate::link::{Link, Received};
 use crate::site::Site;
 use crate::store::Store;
-use crate::telemetry::{CAPACITY, Telemetry};
+use crate::telemetry::{Backlog, Behind, CAPACITY, Telemetry};
 
 /// How often the control loop runs.
 const PERIOD: Duration = Duration::from_millis(100);
@@ -37,22 +40,31 @@ const PERIOD: Duration = Duration::from_millis(100);
 const REPORT: Duration = Duration::from_secs(1);
 
 const USAGE: &str = "usage: governor_gateway [--upstream ADDRESS] [--site NAME] [--store PATH]
+                        [--capacity SAMPLES]
   --upstream  the primary host, or its stand-in (default 127.0.0.1:7420)
   --site      this site's name, sent in each birth (default bench-1)
-  --store     the telemetry store, made if it isn't there (default telemetry.db)";
+  --store     the telemetry store, made if it isn't there (default telemetry.db)
+  --capacity  the most samples the store keeps, at least 2 (default 604800, a week)";
 
 /// What the command line asks for.
 struct Options {
     upstream: String,
     site: String,
     store: PathBuf,
+    capacity: usize,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    // Log lines go through a buffer to a thread of their own. When stdout
+    // can't keep up (a terminal that's paused, a pipe nobody reads, journald
+    // under load), lines are dropped instead of holding up a control step.
+    // The guard writes out what's buffered when main returns.
+    let (log_writer, _log_guard) = tracing_appender::non_blocking(std::io::stdout());
     tracing_subscriber::fmt()
         .with_target(false)
         .with_ansi(std::io::stdout().is_terminal())
+        .with_writer(log_writer)
         .init();
     let options = match parse(std::env::args().skip(1)) {
         Ok(Some(options)) => options,
@@ -75,7 +87,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let store = match Store::open(&options.store, CAPACITY, new_stream) {
+    let store = match Store::open(&options.store, options.capacity, new_stream) {
         Ok(store) => store,
         Err(e) => {
             let path = options.store.display();
@@ -83,31 +95,41 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if store.upgraded() {
+        info!(
+            path = %options.store.display(),
+            "telemetry store brought up to date: it now counts lost samples"
+        );
+    }
     info!(
         path = %options.store.display(),
         stream = store.stream(),
+        last_sequence = store.last_sequence().unwrap_or(0),
+        lost = store.lost_at_open(),
         unacknowledged = store.len(),
+        capacity = store.capacity(),
         "telemetry store open"
     );
 
-    // The core's clock: the OS's monotonic clock, from the gateway's start.
-    let start = tokio::time::Instant::now();
-    let now = || Instant::ZERO.saturating_add(start.elapsed());
-
-    let mut site = Site::new(boot_nonce, now());
+    let clock = Clock::start();
+    let mut site = Site::new(boot_nonce, clock.now());
     let (lease_tx, mut lease_rx) = mpsc::channel(16);
     let (sequence_tx, sequence_rx) = watch::channel(None);
+    // A minute of samples. If the link falls further behind than that, the
+    // control loop drops the next ones and counts them.
     let (sample_tx, sample_rx) = mpsc::channel(64);
-    let (waiting_tx, waiting_rx) = watch::channel(0);
+    let (backlog_tx, backlog_rx) = watch::channel(Backlog::default());
+    let behind = Behind::default();
     let link = Link {
         upstream: options.upstream,
         site: options.site,
         boot_nonce,
+        clock,
         last_sequence: sequence_rx,
         leases: lease_tx,
         samples: sample_rx,
     };
-    let telemetry = Telemetry::new(store, waiting_tx);
+    let telemetry = Telemetry::new(store, backlog_tx, behind.clone());
     // The link gets a thread and a runtime of its own, because SQLite blocks
     // until each sample is on disk, and a slow disk mustn't hold up a control
     // step.
@@ -127,6 +149,14 @@ async fn main() -> ExitCode {
     let mut control = tokio::time::interval(PERIOD);
     control.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut report = tokio::time::interval(REPORT);
+    let mut reporter = Reporter {
+        samples: sample_tx,
+        behind,
+        backlog: backlog_rx,
+        falling_behind: false,
+        last_step: None,
+        widest_gap: None,
+    };
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     info!(boot_nonce = boot_nonce.0, "starting at 0 W, with no lease");
@@ -134,22 +164,24 @@ async fn main() -> ExitCode {
     loop {
         tokio::select! {
             _ = control.tick() => {
-                site.step(now());
+                let now = clock.now();
+                reporter.stepped(now);
+                site.step(now);
             }
-            Some(lease) = lease_rx.recv() => {
-                let arrived = now();
-                match site.offer(&lease, arrived) {
+            Some(Received { lease, at }) = lease_rx.recv() => {
+                // The lease counts from when the link received it.
+                match site.offer(&lease, at) {
                     Ok(expires) => info!(
                         sequence = lease.sequence,
                         setpoint_w = lease.setpoint.0,
                         "lease accepted, for {:.1} s",
-                        expires.saturating_duration_since(arrived).as_secs_f32()
+                        expires.saturating_duration_since(clock.now()).as_secs_f32()
                     ),
                     Err(why) => warn!(sequence = lease.sequence, ?why, "lease rejected"),
                 }
                 sequence_tx.send_replace(site.last_lease_sequence());
             }
-            _ = report.tick() => report_status(&site, now(), &sample_tx, *waiting_rx.borrow()),
+            _ = report.tick() => reporter.report(&site, clock.now()),
             _ = &mut shutdown => {
                 info!("stopping");
                 return ExitCode::SUCCESS;
@@ -158,43 +190,80 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Once a second: a telemetry sample for the host, and a line on where the
-/// site stands, with how many samples wait for an acknowledgment.
-fn report_status(site: &Site, now: Instant, samples: &mpsc::Sender<Sample>, waiting: usize) {
-    let status = site.lease_status(now);
-    let sample = Sample {
-        time_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64),
-        output_w: (site.output_milliwatts() as f64 / 1000.0).round() as i32,
-        soc_permille: site.soc().permille(),
-        lease_w: match status {
-            LeaseStatus::Valid { setpoint, .. } => Some(setpoint.0),
-            _ => None,
-        },
-    };
-    if samples.try_send(sample).is_err() {
-        warn!("the link fell behind, and lost a sample");
-    }
-    let lease = match status {
-        LeaseStatus::NeverHeld => "no lease yet".to_string(),
-        LeaseStatus::Valid {
-            setpoint,
-            remaining,
-        } => format!(
-            "lease for {} W, {:.1} s left",
-            setpoint.0,
-            remaining.as_secs_f32()
-        ),
-        LeaseStatus::Lapsed { since } => {
-            format!("lease lapsed {:.1} s ago", since.as_secs_f32())
+/// The once-a-second report: a telemetry sample for the host, and a line on
+/// where the site stands.
+struct Reporter {
+    samples: mpsc::Sender<Sample>,
+    /// Where the control loop counts samples that didn't fit in the channel.
+    behind: Behind,
+    backlog: watch::Receiver<Backlog>,
+    /// Whether the last sample didn't fit, so each streak is logged once.
+    falling_behind: bool,
+    /// When the control loop last stepped, and the widest gap between two
+    /// steps since the last report: about 100 ms when all is well.
+    last_step: Option<Instant>,
+    widest_gap: Option<Duration>,
+}
+
+impl Reporter {
+    /// The control loop stepped at `now`.
+    fn stepped(&mut self, now: Instant) {
+        if let Some(last) = self.last_step {
+            let gap = now.saturating_duration_since(last);
+            self.widest_gap = Some(self.widest_gap.map_or(gap, |widest| widest.max(gap)));
         }
-    };
-    let soc = f64::from(sample.soc_permille) / 10.0;
-    info!(
-        "output {} W, soc {soc:.1} %, {lease}, {waiting} unacknowledged",
-        sample.output_w
-    );
+        self.last_step = Some(now);
+    }
+
+    fn report(&mut self, site: &Site, now: Instant) {
+        let status = site.lease_status(now);
+        let sample = Sample {
+            time_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+            output_w: (site.output_milliwatts() as f64 / 1000.0).round() as i32,
+            soc_permille: site.soc().permille(),
+            lease_w: match status {
+                LeaseStatus::Valid { setpoint, .. } => Some(setpoint.0),
+                _ => None,
+            },
+        };
+        if self.samples.try_send(sample).is_ok() {
+            if std::mem::take(&mut self.falling_behind) {
+                info!("the link has caught up");
+            }
+        } else {
+            self.behind.count();
+            if !std::mem::replace(&mut self.falling_behind, true) {
+                warn!("the link has fallen behind: samples are lost, and counted");
+            }
+        }
+        let lease = match status {
+            LeaseStatus::NeverHeld => "no lease yet".to_string(),
+            LeaseStatus::Valid {
+                setpoint,
+                remaining,
+            } => format!(
+                "lease for {} W, {:.1} s left",
+                setpoint.0,
+                remaining.as_secs_f32()
+            ),
+            LeaseStatus::Lapsed { since } => {
+                format!("lease lapsed {:.1} s ago", since.as_secs_f32())
+            }
+        };
+        let Backlog { waiting, lost } = *self.backlog.borrow();
+        let soc = f64::from(sample.soc_permille) / 10.0;
+        // Nothing to say about the steps until two have been taken.
+        let steps = match self.widest_gap.take() {
+            Some(gap) => format!(", steps at most {} ms apart", gap.as_millis()),
+            None => String::new(),
+        };
+        info!(
+            "output {} W, soc {soc:.1} %, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
+            sample.output_w
+        );
+    }
 }
 
 /// The options, or `None` for --help.
@@ -203,6 +272,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         upstream: String::from("127.0.0.1:7420"),
         site: String::from("bench-1"),
         store: PathBuf::from("telemetry.db"),
+        capacity: CAPACITY,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
@@ -210,9 +280,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--upstream" => options.upstream = value()?,
             "--site" => options.site = value()?,
             "--store" => options.store = value()?.into(),
+            "--capacity" => {
+                options.capacity = value()?.parse().map_err(|e| format!("--capacity: {e}"))?
+            }
             "--help" | "-h" => return Ok(None),
             _ => return Err(format!("unknown argument {flag}")),
         }
+    }
+    if options.capacity < 2 {
+        return Err("--capacity: at least 2 samples".into());
     }
     Ok(Some(options))
 }

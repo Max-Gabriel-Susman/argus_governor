@@ -3,10 +3,11 @@
 //! states the rules as plainly as possible, comparing the two after every
 //! event:
 //!
-//! 1. No output without a valid lease. Without one, the output only moves
-//!    toward 0 W, at the full ramp rate. With one, it moves toward the
-//!    setpoint as the limits allow. Either way it stays within the battery's
-//!    ratings and never changes faster than the ramp limit.
+//! 1. Without a valid lease, the output only moves toward 0 W, at the full
+//!    ramp rate, so it gets there within the largest rating over the ramp
+//!    rate. With one, it moves toward the setpoint as the limits allow.
+//!    Either way it stays within the battery's ratings and never changes
+//!    faster than the ramp limit.
 //! 2. Telemetry is kept until it's acknowledged. No record disappears without
 //!    an acknowledgment that covers it, sequence numbers never repeat, even
 //!    across a restart, and after a reconnect everything unacknowledged goes
