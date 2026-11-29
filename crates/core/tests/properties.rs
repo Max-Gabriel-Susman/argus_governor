@@ -7,7 +7,9 @@
 //!    ramp rate, so it gets there within the largest rating over the ramp
 //!    rate. With one, it moves toward the setpoint as the limits allow.
 //!    Either way it stays within the battery's ratings and never changes
-//!    faster than the ramp limit.
+//!    faster than the ramp limit. Reactive power does the same in vars,
+//!    except that it gives way to real power: the two together always stay
+//!    within the inverter's apparent-power rating.
 //! 2. Telemetry is kept until it's acknowledged. No record disappears without
 //!    an acknowledgment that covers it, sequence numbers never repeat, even
 //!    across a restart, and after a reconnect everything unacknowledged goes
@@ -27,7 +29,7 @@ use governor_core::lease::{BootNonce, IssuerId, Lease, LeaseConfig, LeaseStatus}
 use governor_core::outbox::Outbox;
 use governor_core::ring::{Full, RingStorage};
 use governor_core::time::Instant;
-use governor_core::units::{Soc, Watts};
+use governor_core::units::{Soc, Vars, Watts};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
@@ -41,10 +43,14 @@ const NONCE: BootNonce = BootNonce(0x5EED_0002);
 const EARLIER_BOOT: BootNonce = BootNonce(0x5EED_0001);
 const MAX_DURATION: Duration = Duration::from_secs(10);
 const LIMITS: Limits = Limits {
-    max_discharge: 5_000,
+    // Above the rating, so the rating is what holds real power in.
+    max_discharge: 6_000,
     max_charge: 4_000,
     soc_floor: Soc::from_permille(100),
     soc_ceiling: Soc::from_permille(900),
+    max_inject: 2_200,
+    max_absorb: 1_250,
+    max_apparent: 5_000,
     max_ramp: 1_000,
 };
 
@@ -59,6 +65,7 @@ enum ControlEvent {
         this_boot: bool,
         sequence_step: i64,
         setpoint: i32,
+        reactive: i32,
         duration_ms: u64,
     },
     /// A pass of the control loop, with the state of charge if it's known.
@@ -72,16 +79,18 @@ fn control_event() -> impl Strategy<Value = ControlEvent> {
         prop::bool::weighted(0.9),
         -2..4i64,
         -8_000..8_000i32,
+        -4_000..4_000i32,
         prop_oneof![1 => Just(0), 9 => 1..15_000u64],
     )
         .prop_map(
-            |(wait_ms, from_host, this_boot, sequence_step, setpoint, duration_ms)| {
+            |(wait_ms, from_host, this_boot, sequence_step, setpoint, reactive, duration_ms)| {
                 ControlEvent::Offer {
                     wait_ms,
                     from_host,
                     this_boot,
                     sequence_step,
                     setpoint,
+                    reactive,
                     duration_ms,
                 }
             },
@@ -92,28 +101,35 @@ fn control_event() -> impl Strategy<Value = ControlEvent> {
 }
 
 /// What the rules say about leases: the last accepted sequence number, and
-/// the setpoint and expiry of the lease in force.
+/// the setpoints and expiry of the lease in force.
 #[derive(Default)]
 struct LeaseModel {
     last_sequence: Option<u32>,
-    held: Option<(Watts, Instant)>,
+    held: Option<(Watts, Vars, Instant)>,
 }
 
 impl LeaseModel {
     fn setpoint(&self, now: Instant) -> Option<Watts> {
         self.held
-            .filter(|&(_, expires)| now < expires)
-            .map(|(setpoint, _)| setpoint)
+            .filter(|&(_, _, expires)| now < expires)
+            .map(|(setpoint, _, _)| setpoint)
+    }
+
+    fn reactive(&self, now: Instant) -> Option<Vars> {
+        self.held
+            .filter(|&(_, _, expires)| now < expires)
+            .map(|(_, reactive, _)| reactive)
     }
 
     fn status(&self, now: Instant) -> LeaseStatus {
         match self.held {
             None => LeaseStatus::NeverHeld,
-            Some((setpoint, expires)) if now < expires => LeaseStatus::Valid {
+            Some((setpoint, reactive, expires)) if now < expires => LeaseStatus::Valid {
                 setpoint,
+                reactive,
                 remaining: expires.saturating_duration_since(now),
             },
-            Some((_, expires)) => LeaseStatus::Lapsed {
+            Some((_, _, expires)) => LeaseStatus::Lapsed {
                 since: now.saturating_duration_since(expires),
             },
         }
@@ -126,8 +142,8 @@ fn target_mw(setpoint: Option<Watts>, soc: Option<Soc>) -> i64 {
         return 0;
     };
     let mut watts = i64::from(setpoint.0)
-        .max(-i64::from(LIMITS.max_charge))
-        .min(i64::from(LIMITS.max_discharge));
+        .max(-i64::from(LIMITS.max_charge.min(LIMITS.max_apparent)))
+        .min(i64::from(LIMITS.max_discharge.min(LIMITS.max_apparent)));
     if soc <= LIMITS.soc_floor {
         watts = watts.min(0);
     }
@@ -135,6 +151,30 @@ fn target_mw(setpoint: Option<Watts>, soc: Option<Soc>) -> i64 {
         watts = watts.max(0);
     }
     watts * 1000
+}
+
+/// What the limits say the reactive target is, before the rating is shared.
+fn reactive_target_mvar(reactive: Option<Vars>, soc: Option<Soc>) -> i64 {
+    match (reactive, soc) {
+        (Some(reactive), Some(_)) => {
+            let vars = i64::from(reactive.0)
+                .max(-i64::from(LIMITS.max_absorb))
+                .min(i64::from(LIMITS.max_inject));
+            vars * 1000
+        }
+        _ => 0,
+    }
+}
+
+/// The millivars the rating leaves beside `real_mw`: the largest whole number
+/// whose square, added to the real output's, is within the rating's.
+fn room_mvar(real_mw: i64) -> i64 {
+    let rating = i128::from(LIMITS.max_apparent) * 1000;
+    let left = rating * rating - i128::from(real_mw) * i128::from(real_mw);
+    if left <= 0 {
+        return 0;
+    }
+    left.isqrt() as i64
 }
 
 /// Runs the controller and the model through `events`, checking after each.
@@ -157,6 +197,7 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                 this_boot,
                 sequence_step,
                 setpoint,
+                reactive,
                 duration_ms,
             } => {
                 now_ms += wait_ms;
@@ -168,6 +209,7 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                     boot_nonce: if this_boot { NONCE } else { EARLIER_BOOT },
                     sequence,
                     setpoint: Watts(setpoint),
+                    reactive: Vars(reactive),
                     duration: Duration::from_millis(duration_ms),
                 };
                 let fresh = model.last_sequence.is_none_or(|last| sequence > last);
@@ -178,7 +220,7 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                     let held_for = lease.duration.min(MAX_DURATION);
                     prop_assert_eq!(expires, now.saturating_add(held_for));
                     model.last_sequence = Some(sequence);
-                    model.held = Some((lease.setpoint, expires));
+                    model.held = Some((lease.setpoint, lease.reactive, expires));
                 }
                 // What the node reports upward agrees with the rules.
                 prop_assert_eq!(controller.lease_status(now), model.status(now));
@@ -189,8 +231,10 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                 let now = Instant::from_millis(now_ms);
                 let soc = soc.map(Soc::from_permille);
                 let before = controller.output_milliwatts();
+                let before_mvar = controller.output_millivars();
                 let output = controller.step(now, soc);
                 let after = controller.output_milliwatts();
+                let after_mvar = controller.output_millivars();
                 let elapsed_ms = now_ms - last_step_ms;
                 last_step_ms = now_ms;
 
@@ -212,6 +256,28 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                 } else {
                     let target = target_mw(setpoint, soc);
                     prop_assert_eq!(after, before + (target - before).clamp(-allowed, allowed));
+                }
+
+                // Reactive power: within its limits, and with real power
+                // within the rating, at every step.
+                let rating = i128::from(LIMITS.max_apparent) * 1000;
+                let apparent = i128::from(after).pow(2) + i128::from(after_mvar).pow(2);
+                prop_assert!(apparent <= rating * rating);
+                prop_assert!(after_mvar <= i64::from(LIMITS.max_inject) * 1000);
+                prop_assert!(after_mvar >= -i64::from(LIMITS.max_absorb) * 1000);
+                let reported = controller.reactive_output();
+                prop_assert_eq!(reported, Vars((after_mvar / 1000) as i32));
+                // It moves toward its target as the ramp allows, within the
+                // room the rating leaves beside the new real output, and drops
+                // back at once if that room has shrunk below it.
+                let room = room_mvar(after);
+                let target = reactive_target_mvar(model.reactive(now), soc).clamp(-room, room);
+                let moved = before_mvar + (target - before_mvar).clamp(-allowed, allowed);
+                prop_assert_eq!(after_mvar, moved.clamp(-room, room));
+                if model.reactive(now).is_none() || soc.is_none() {
+                    // Without a valid lease: only toward 0 var, never past it.
+                    prop_assert!(after_mvar.abs() <= before_mvar.abs());
+                    prop_assert!(after_mvar == 0 || after_mvar.signum() == before_mvar.signum());
                 }
             }
         }

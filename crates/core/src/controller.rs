@@ -9,7 +9,7 @@
 use crate::dispatch::{Dispatch, Limits};
 use crate::lease::{BootNonce, Lease, LeaseConfig, LeaseStatus, Leases, Rejected};
 use crate::time::Instant;
-use crate::units::{Soc, Watts};
+use crate::units::{Soc, Vars, Watts};
 
 #[derive(Debug)]
 pub struct Controller {
@@ -40,7 +40,8 @@ impl Controller {
     /// `soc` is None when the battery's state of charge isn't known.
     pub fn step(&mut self, now: Instant, soc: Option<Soc>) -> Watts {
         let setpoint = self.leases.setpoint(now);
-        self.dispatch.step(now, setpoint, soc)
+        let reactive = self.leases.reactive(now);
+        self.dispatch.step(now, setpoint, reactive, soc)
     }
 
     /// The output the battery was last told.
@@ -51,6 +52,16 @@ impl Controller {
     /// The output in milliwatts, as the ramp counts it.
     pub fn output_milliwatts(&self) -> i64 {
         self.dispatch.output_milliwatts()
+    }
+
+    /// The reactive output the inverter was last told.
+    pub fn reactive_output(&self) -> Vars {
+        self.dispatch.reactive_output()
+    }
+
+    /// The reactive output in millivars, as the ramp counts it.
+    pub fn output_millivars(&self) -> i64 {
+        self.dispatch.output_millivars()
     }
 
     pub fn lease_status(&self, now: Instant) -> LeaseStatus {
@@ -84,6 +95,9 @@ mod tests {
             max_charge: 5_000,
             soc_floor: Soc::from_permille(100),
             soc_ceiling: Soc::from_permille(900),
+            max_inject: 2_200,
+            max_absorb: 2_200,
+            max_apparent: 5_000,
             max_ramp: 1_000,
         };
         Controller::new(leases, limits, NONCE, at(0))
@@ -95,6 +109,7 @@ mod tests {
             boot_nonce: NONCE,
             sequence,
             setpoint: Watts(watts),
+            reactive: Vars(watts / 2),
             duration: Duration::from_secs(secs),
         }
     }
@@ -140,5 +155,18 @@ mod tests {
         controller.offer(&lease(2, 2_000, 3), at(2_000)).unwrap();
         assert_eq!(controller.step(at(2_500), HALF), Watts(2_000));
         assert_eq!(controller.step(at(4_500), HALF), Watts(2_000));
+    }
+
+    #[test]
+    fn a_lapsed_lease_takes_reactive_power_to_zero_too() {
+        let mut controller = controller();
+        controller.offer(&lease(1, 2_000, 3), at(0)).unwrap();
+        controller.step(at(2_500), HALF);
+        assert_eq!(controller.reactive_output(), Vars(1_000));
+        // From the lapse at 3 s, 1 kvar a second toward 0 var.
+        controller.step(at(3_200), HALF);
+        assert_eq!(controller.reactive_output(), Vars(300));
+        controller.step(at(4_000), HALF);
+        assert_eq!(controller.reactive_output(), Vars::ZERO);
     }
 }

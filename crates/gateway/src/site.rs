@@ -23,6 +23,10 @@ pub const LIMITS: Limits = Limits {
     max_charge: 5_000,
     soc_floor: Soc::from_permille(100),
     soc_ceiling: Soc::from_permille(900),
+    // IEEE 1547-2018's Category B: 44% of the rating, injected or absorbed.
+    max_inject: 2_200,
+    max_absorb: 2_200,
+    max_apparent: 5_000,
     max_ramp: 1_000,
 };
 
@@ -86,6 +90,7 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use governor_core::units::Vars;
 
     const NONCE: BootNonce = BootNonce(0x5EED);
     /// A watt, in milliwatts.
@@ -97,6 +102,7 @@ mod tests {
             boot_nonce: NONCE,
             sequence,
             setpoint: Watts(setpoint),
+            reactive: Vars::ZERO,
             duration: Duration::from_secs(6),
         }
     }

@@ -9,6 +9,17 @@ impl Watts {
     pub const ZERO: Self = Self(0);
 }
 
+/// Reactive power at the inverter's terminals, in vars. Positive injects
+/// reactive power into the site, which raises its voltage; negative absorbs
+/// it, which lowers it. Losses aside, it moves no energy in or out of the
+/// battery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Vars(pub i32);
+
+impl Vars {
+    pub const ZERO: Self = Self(0);
+}
+
 /// A battery's state of charge, in tenths of a percent: 0 is empty, 1000 is
 /// full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

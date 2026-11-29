@@ -243,6 +243,7 @@ impl Reporter {
             LeaseStatus::Valid {
                 setpoint,
                 remaining,
+                ..
             } => format!(
                 "lease for {} W, {:.1} s left",
                 setpoint.0,

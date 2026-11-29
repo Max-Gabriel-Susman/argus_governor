@@ -15,13 +15,14 @@
 //!   need to agree, and caps it, which bounds how long a delayed lease can
 //!   keep the power on.
 //!
-//! A rejected lease changes nothing: whatever lease was in force stays as it
-//! was.
+//! A lease grants real and reactive power together, for the same time: both
+//! setpoints hold while it's valid, and both go when it lapses. A rejected
+//! lease changes nothing: whatever lease was in force stays as it was.
 
 use core::time::Duration;
 
 use crate::time::Instant;
-use crate::units::Watts;
+use crate::units::{Vars, Watts};
 
 /// Who issued a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +42,9 @@ pub struct Lease {
     /// Must be above every sequence number accepted before it.
     pub sequence: u32,
     pub setpoint: Watts,
-    /// How long the setpoint holds, counted from receipt.
+    /// The reactive power setpoint, granted with the real one.
+    pub reactive: Vars,
+    /// How long the setpoints hold, counted from receipt.
     pub duration: Duration,
 }
 
@@ -75,6 +78,7 @@ pub enum LeaseStatus {
     /// A lease is in force.
     Valid {
         setpoint: Watts,
+        reactive: Vars,
         remaining: Duration,
     },
     /// The last lease ran out this long ago.
@@ -85,6 +89,7 @@ pub enum LeaseStatus {
 #[derive(Clone, Copy, Debug)]
 struct Held {
     setpoint: Watts,
+    reactive: Vars,
     expires: Instant,
 }
 
@@ -137,6 +142,7 @@ impl Leases {
         self.last_sequence = Some(lease.sequence);
         self.held = Some(Held {
             setpoint: lease.setpoint,
+            reactive: lease.reactive,
             expires,
         });
         Ok(expires)
@@ -155,11 +161,20 @@ impl Leases {
             .map(|held| held.setpoint)
     }
 
+    /// The reactive power setpoint in force at `now`, on the same terms as
+    /// the real one.
+    pub fn reactive(&self, now: Instant) -> Option<Vars> {
+        self.held
+            .filter(|held| now < held.expires)
+            .map(|held| held.reactive)
+    }
+
     pub fn status(&self, now: Instant) -> LeaseStatus {
         match self.held {
             None => LeaseStatus::NeverHeld,
             Some(held) if now < held.expires => LeaseStatus::Valid {
                 setpoint: held.setpoint,
+                reactive: held.reactive,
                 remaining: held.expires.saturating_duration_since(now),
             },
             Some(held) => LeaseStatus::Lapsed {
@@ -191,6 +206,7 @@ mod tests {
             boot_nonce: NONCE,
             sequence,
             setpoint: Watts(watts),
+            reactive: Vars(watts / 2),
             duration,
         }
     }
@@ -291,8 +307,27 @@ mod tests {
         leases.offer(&lease(1, -3_000, 3 * SECOND), at(0)).unwrap();
         let valid = LeaseStatus::Valid {
             setpoint: Watts(-3_000),
+            reactive: Vars(-1_500),
             remaining: 2 * SECOND,
         };
         assert_eq!(leases.status(at(1_000)), valid);
+    }
+
+    #[test]
+    fn reactive_power_holds_and_lapses_with_the_lease() {
+        let mut leases = leases();
+        assert_eq!(leases.reactive(at(0)), None);
+        leases
+            .offer(&lease(1, 2_000, 3 * SECOND), at(1_000))
+            .unwrap();
+        assert_eq!(leases.reactive(at(3_999)), Some(Vars(1_000)));
+        assert_eq!(leases.reactive(at(4_000)), None);
+        // A refused lease leaves the reactive setpoint alone too.
+        let late = lease(1, -4_000, 9 * SECOND);
+        leases
+            .offer(&lease(2, 2_000, 3 * SECOND), at(4_000))
+            .unwrap();
+        assert_eq!(leases.offer(&late, at(5_000)), Err(Rejected::StaleSequence));
+        assert_eq!(leases.reactive(at(5_000)), Some(Vars(1_000)));
     }
 }

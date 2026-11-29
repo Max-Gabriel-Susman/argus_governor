@@ -7,7 +7,7 @@ use std::io;
 use std::time::Duration;
 
 use governor_core::lease::{BootNonce, IssuerId, Lease};
-use governor_core::units::Watts;
+use governor_core::units::{Vars, Watts};
 use governor_uplink::{FromHost, FromSite, Receiver, Sample};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
@@ -149,6 +149,8 @@ impl Link {
                             boot_nonce: BootNonce(boot_nonce),
                             sequence,
                             setpoint: Watts(setpoint_w),
+                            // The link doesn't carry reactive power yet.
+                            reactive: Vars::ZERO,
                             duration: Duration::from_millis(duration_ms.into()),
                         };
                         if self.leases.send(Received { lease, at }).await.is_err() {
