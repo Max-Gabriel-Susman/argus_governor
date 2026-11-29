@@ -30,7 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
-| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, with unit and property tests. The adapter that feeds it and sends the commands, and the decoder's front end, are planned |
+| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, with unit and property tests, and the decoder's cross-validated probabilities on recorded data, offline. The adapter that feeds the filter and sends the commands, the sweep and the decoder's front end are planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -114,6 +114,9 @@ argus_governor/
 │   │   └── src/lib.rs
 │   └── uplink/                 governor_uplink: the messages between the site and the host
 │       └── src/lib.rs
+├── decoder/                    Python for the decoder input, run by hand and not by CI
+│   ├── cv_probabilities.py     the decoder's held-out class probabilities, offline
+│   └── test_cv_probabilities.py    its tests, on synthetic data
 ├── docs/
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── inventory/
@@ -416,6 +419,17 @@ So far there's the filter, `governor_intent`, which decides when the decoder's o
 - the input isn't stale: 3 missed bins in a row clear the window, and nothing fires until it's full again.
 
 A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The starting values are placeholders until a sweep over recorded data picks them. The adapter that feeds the filter and sends the commands, the decoder's front end and the sweep are planned.
+
+### Probabilities for the sweep
+
+The sweep needs the decoder's output on bins it wasn't fitted to. `decoder/cv_probabilities.py` makes it, offline, from the recorded session the Argus decoder is trained on (indy_20161005_06, cited in [docs/references.md](docs/references.md)). It imports argus_sim's `tools/decode_test.py` from its path and takes everything from it: the bins, the labels, the features decode_test cached beside the recording, and the classifier (a StandardScaler, then LDA). Its defaults are the settings argus_sim gives for the saved model: crossings at 3.5 sigma and spike-band power, 192 features, and LDA with shrinkage. The session is split into contiguous folds, 5 by default, never shuffled, and each fold's bins get the probabilities of a model fitted on the other folds. The output is one CSV file, one row per bin: its index and time, its fold, its true class, the four probabilities, and the priors of the model that held it out, which the filter divides out. It runs on the system's Python 3 with numpy, scikit-learn and h5py, as decode_test does:
+
+```bash
+python3 decoder/cv_probabilities.py --out ~/cv_probabilities.csv
+python3 -m unittest discover -s decoder -v   # the tests, on synthetic data
+```
+
+It refuses an output path inside the repository: the data and what's made from it are never committed. On the full session it gives 7,451 bins and 51.0% accuracy over the five folds (47.0% to 54.2% per fold), against 36.9% for always picking the most common class. That's a little under decode_test's own 53.5%, whose folds are shuffled, so a held-out bin there has neighbors 50 ms away in the training set.
 
 ## Hardware inventory
 

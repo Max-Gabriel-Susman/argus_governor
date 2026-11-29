@@ -15,6 +15,8 @@ The public specifications and documents this repository is written from. Nothing
 - SQLite documentation: write-ahead logging, `PRAGMA synchronous`, `PRAGMA locking_mode`, `PRAGMA user_version`, STRICT tables and `ALTER TABLE ... ADD COLUMN`, for the gateway's telemetry store.
 - RFC 8259, the JSON data interchange format, for the uplink's messages and the stand-in host's record file.
 - Linux man pages: `fsync(2)` and `fdatasync(2)`, for the stand-in host's record file.
+- J. E. O'Doherty, M. M. B. Cardoso, J. G. Makin and P. N. Sabes, "Nonhuman Primate Reaching with Multichannel Sensorimotor Cortex Electrophysiology", Zenodo, doi:10.5281/zenodo.583331 (CC-BY-4.0): session indy_20161005_06, whose cursor and target positions give the decoder input's labels. Its broadband recording, from which the features are computed, is in the companion record doi:10.5281/zenodo.1419774. The data isn't in this repository.
+- scikit-learn's documentation: `LinearDiscriminantAnalysis` (its `priors_` and `predict_proba`), `StandardScaler` and pipelines, for the decoder's cross-validated probabilities.
 - The documentation of the `uefi`, `embassy-executor`, `tokio`, `rusqlite`, `serde_json`, `tracing`, `tracing-appender` and `proptest` crates.
 
 ## For the planned work
