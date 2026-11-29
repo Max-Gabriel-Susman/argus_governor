@@ -64,6 +64,12 @@ serde_json = "=1.0.154"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
 getrandom = "=0.4.3"
+# The gateway's telemetry store. SQLite is compiled in, so the workstation, CI
+# and the site run the same version whatever the OS ships. Without the default
+# features: their statement cache adds three crates, one under the Zlib
+# license, which deny.toml doesn't allow, for queries that are cheap to
+# prepare anyway. fallible_uint passes u64s in and out, range-checked.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_platform = { path = "crates/platform" }

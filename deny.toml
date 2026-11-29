@@ -1,9 +1,9 @@
 # Dependency policy, checked by `cargo deny check` in scripts/ci.sh.
 
 [graph]
-# The machines this code builds for: the host (xtask, the tests, later the
-# gateway), UEFI (the loader) and bare metal (the kernel). Dependencies that
-# only some other platform would pull in don't count.
+# The machines this code builds for: the host (xtask, the tests, the gateway
+# and the stand-in host), UEFI (the loader) and bare metal (the kernel).
+# Dependencies that only some other platform would pull in don't count.
 targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-uefi", "x86_64-unknown-none"]
 all-features = true
 

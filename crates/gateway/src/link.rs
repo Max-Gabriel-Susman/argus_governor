@@ -37,8 +37,6 @@ pub struct Link {
     pub upstream: String,
     pub site: String,
     pub boot_nonce: BootNonce,
-    /// The telemetry stream's ID, for the birth, each record and each ack.
-    pub stream: u64,
     /// The last lease sequence the controller accepted, for each birth.
     pub last_sequence: watch::Receiver<Option<u32>>,
     pub leases: mpsc::Sender<Lease>,
@@ -97,11 +95,13 @@ impl Link {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        // The telemetry stream's ID, for the birth, each record and each ack.
+        let stream = telemetry.stream();
         let birth = FromSite::Birth {
             site: self.site.clone(),
             boot_nonce: self.boot_nonce.0,
             last_lease_sequence: *self.last_sequence.borrow(),
-            stream: self.stream,
+            stream,
         };
         send_within(&mut write, &birth).await?;
         info!(
@@ -136,7 +136,7 @@ impl Link {
                             return Ok(());
                         }
                     }
-                    Ok(Some(FromHost::Ack { stream, through })) if stream == self.stream => {
+                    Ok(Some(FromHost::Ack { stream: acked, through })) if acked == stream => {
                         telemetry.ack(through);
                         // Progress: wait afresh for whatever is still unacknowledged.
                         waiting = match waiting {
@@ -144,8 +144,8 @@ impl Link {
                             _ => None,
                         };
                     }
-                    Ok(Some(FromHost::Ack { stream, .. })) => {
-                        warn!(stream, "skipped an acknowledgment for another stream");
+                    Ok(Some(FromHost::Ack { stream: other, .. })) => {
+                        warn!(stream = other, "skipped an acknowledgment for another stream");
                     }
                     Ok(None) => return Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -157,7 +157,7 @@ impl Link {
                     for _ in 0..SEND_BURST {
                         let Some(out) = telemetry.next_to_send() else { break };
                         let record = FromSite::Telemetry {
-                            stream: self.stream,
+                            stream,
                             sequence: out.record.sequence,
                             replay: out.replay,
                             sample: out.record.payload,
@@ -200,6 +200,7 @@ fn jitter() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Store;
     use governor_uplink::send;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
 
@@ -225,12 +226,12 @@ mod tests {
             upstream: "test".into(),
             site: "bench-1".into(),
             boot_nonce: BootNonce(1),
-            stream: STREAM,
             last_sequence,
             leases,
             samples,
         };
-        (link, Telemetry::new(waiting), samples_tx)
+        let telemetry = Telemetry::new(Store::in_memory(16, STREAM), waiting);
+        (link, telemetry, samples_tx)
     }
 
     /// The site's ends of an in-memory connection, and the host's.

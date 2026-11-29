@@ -8,7 +8,8 @@
 #   2. lints, with warnings as errors (clippy): the host crates and their
 #      tests, the loader for UEFI with and without its qemu feature, and the
 #      kernel and the core for bare metal;
-#   3. the tests, on the host: unit tests and the core's property tests;
+#   3. the tests, on the host: unit tests, and the property tests for the
+#      core and the gateway's store;
 #   4. both images, debug and release;
 #   5. a static check that none of those builds contains an instruction the
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu

@@ -1,1 +1,3 @@
 /target
+# The gateway's telemetry store, when it runs from here.
+/telemetry.db*

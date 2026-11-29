@@ -29,13 +29,13 @@ This is a learning and portfolio project. The lease timeout, the local limits an
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, and the dependency policy | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
-| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases and telemetry over a link to a stand-in host, and a simulated battery |
+| Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink and checks both promises | In progress: leases over a link to a stand-in host, telemetry kept in SQLite until it's acknowledged, and a simulated battery |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: SQLite under the gateway's telemetry, so a restart keeps it too, then the outage drill, and the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
+Next: the outage drill, a script that cuts the link and kills the gateway and then checks both promises, and the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
 
 ## Target hardware
 
@@ -82,6 +82,7 @@ argus_governor/
 │   │       ├── battery.rs          a simulated battery, for the bench
 │   │       ├── link.rs             the link to the primary host: birth, leases, telemetry, acks
 │   │       ├── site.rs             the site's limits, and the core driving the battery
+│   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
 │   │       └── telemetry.rs        samples kept in the core's outbox until acknowledged
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
@@ -128,7 +129,8 @@ argus_governor/
 ## Setup (Ubuntu)
 
 ```bash
-sudo apt install qemu-system-x86 ovmf
+# gcc links the host binaries, and compiles the SQLite the gateway bundles
+sudo apt install gcc qemu-system-x86 ovmf
 # rustup itself, if it isn't installed yet: https://rustup.rs
 rustup toolchain install 1.100.0 --profile minimal \
     --target x86_64-unknown-uefi,x86_64-unknown-none --component rustfmt,clippy
@@ -146,7 +148,7 @@ tar -xzf "/tmp/$name.tar.gz" -C /tmp && \
 install -m 755 "/tmp/$name/cargo-deny" ~/.cargo/bin/
 ```
 
-Everything here is developed and tested on Ubuntu 22.04, the release the gateway will also target. Its standard support ends in May 2027, with security maintenance to 2032 through Ubuntu Pro; the gateway will build to one binary with SQLite bundled, so moving to 24.04 or 26.04 will be a rebuild and a test run.
+Everything here is developed and tested on Ubuntu 22.04, the release the gateway targets too. Its standard support ends in May 2027, with security maintenance to 2032 through Ubuntu Pro; the gateway builds to one binary with SQLite bundled, so moving to 24.04 or 26.04 will be a rebuild and a test run.
 
 ## Build and run
 
@@ -217,7 +219,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel and the core for bare metal;
-3. the tests: the unit tests, and the core's property tests;
+3. the tests: the unit tests, and the property tests for the core and the gateway's store;
 4. both images, debug and release;
 5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -248,7 +250,7 @@ The core does no I/O and reads no clock. The caller passes the time in, so the s
 
 Telemetry is kept until the primary host acknowledges it, in `governor_core::outbox`. Every record gets the next sequence number when it's recorded, and stays stored until the host acknowledges that sequence or a later one. Records go out oldest first. After a reconnect, everything unacknowledged goes out again, marked as a replay, and the host drops what it already has by sequence number. That's at-least-once delivery: a record can arrive twice, but no stored record is lost.
 
-Two guards keep a bad acknowledgment from losing data: an ack below one already taken changes nothing, and an ack above anything sent only reaches as far as what was sent. Sequence numbers never repeat, even after every record has been deleted, because the storage keeps the last one used. Where the records live is up to the storage: `governor_core::ring` keeps a fixed number in RAM without an allocator, and the gateway will keep them in SQLite. A full store refuses new records and counts them as dropped, rather than dropping any it already holds.
+Two guards keep a bad acknowledgment from losing data: an ack below one already taken changes nothing, and an ack above anything sent only reaches as far as what was sent. Sequence numbers never repeat, even after every record has been deleted, because the storage keeps the last one used. Where the records live is up to the storage: `governor_core::ring` keeps a fixed number in RAM without an allocator, and the gateway keeps them in SQLite. A full store refuses new records and counts them as dropped, rather than dropping any it already holds.
 
 ## Property tests
 
@@ -257,7 +259,9 @@ Unit tests check the cases someone thought of. `crates/core/tests/properties.rs`
 - **No output without a valid lease.** Leases arrive from the primary host and from another issuer, from this boot and an earlier one, late or twice, with no duration or more than the cap, at random times between control steps, and the state of charge is sometimes unknown. After every step, the output is within the battery's ratings and has moved no further than the ramp limit allows. Without a valid lease or a known state of charge, it has moved straight toward 0 W at the full ramp rate and never past it, so it stays at 0 W until the first lease is accepted. The lease status the node reports agrees with the rules after every event.
 - **Nothing is lost without an acknowledgment.** Records, sends, acks (stale ones, and ones that reach past what was sent), reconnects and restarts come in any order, into a store small enough to fill. After every event, every record not yet acknowledged is still stored, every refused record has been counted, no sequence number has been used twice, and nothing has been deleted that couldn't have reached the host. At the end, a reconnect sends exactly the unacknowledged records again, oldest first.
 
-When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed in `crates/core/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+The gateway's store has one more, in `crates/gateway/src/store.rs`: 500 random sequences of records, sends, acks, reconnects and restarts go into an outbox over the store and into one over the core's ring, and the two must give the same answers throughout. Each restart reads the store's state back from the database, so the counts it keeps in memory are checked against what's in the file.
+
+When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions` or `crates/gateway/src/store.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
 
 ## The gateway
 
@@ -265,7 +269,9 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 The link is a stand-in until Sparkplug B replaces it in milestone 4b: one JSON object per line over TCP, defined in `governor_uplink`. The site speaks first, with a birth message that carries the boot nonce its leases must quote, the last lease sequence it accepted, so a host that restarted carries on above it, and the ID of its telemetry stream. `governor_upstream`, in `sim/`, stands in for the primary host. It offers every site the same lease and renews it three times per duration, so one lost renewal doesn't cost the site its power.
 
-Once a second the gateway records a sample in the core's outbox: the output, the state of charge, the lease's setpoint and the time. The outbox is in RAM for now and holds ten minutes' worth. Samples go up oldest first, at most 500 a second, and stay until the host acknowledges them. The host keeps each one once, by (site, stream, sequence), and acknowledges what it has kept once a second. A host that hangs keeps the connection open, so the gateway gives up on one that acknowledges nothing for 5 s, connects again, and sends everything unacknowledged once more, marked as replays.
+Once a second the gateway records a sample in the core's outbox: the output, the state of charge, the lease's setpoint and the time. Samples go up oldest first, at most 500 a second, and stay until the host acknowledges them. The host keeps each one once, by (site, stream, sequence), and acknowledges what it has kept once a second. A host that hangs keeps the connection open, so the gateway gives up on one that acknowledges nothing for 5 s, connects again, and sends everything unacknowledged once more, marked as replays.
+
+The outbox keeps its records in SQLite, in `telemetry.db` unless `--store` names another file. Each sample is on disk before the gateway goes on, an acknowledgment deletes everything it covers in one statement, and the file holds a week of samples. It also holds the stream's ID and the last sequence number, so after a crash, `kill -9` or a power cut the gateway carries on where it stopped, under the same stream, and the host can tell what it already has. The link and the store run on a thread of their own, so a slow disk never delays a control step.
 
 In two terminals:
 
@@ -274,7 +280,7 @@ cargo run -p governor_upstream -- --setpoint 3000 --duration 6000
 cargo run -p governor_gateway
 ```
 
-The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s. Every second it logs its output, the battery's state of charge, the lease and how many samples wait for an acknowledgment, and the host logs what it stored. Stop the host with Ctrl-C: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again, and the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted, and ramps back up. Suspend the host with Ctrl-Z instead, and resume it with `fg` after a while, to see a host that hangs rather than goes away.
+The gateway connects, accepts the first lease and ramps to 3000 W at 1 kW/s. Every second it logs its output, the battery's state of charge, the lease and how many samples wait for an acknowledgment, and the host logs what it stored. Stop the host with Ctrl-C: the link drops, the gateway tries again every second or two, samples pile up, and 6 s after the last renewal the lease lapses and the output ramps back to 0 W. Start the host again, and the gateway reconnects, sends the backlog, takes leases numbered above the last one it accepted, and ramps back up. Suspend the host with Ctrl-Z instead, and resume it with `fg` after a while, to see a host that hangs rather than goes away. And while samples wait, kill the gateway from a third terminal with `pkill -KILL -f target/debug/governor_gateway`, then start it again: it finds them still in the store and sends them under the same stream, and the host keeps each one once.
 
 ## Hardware inventory
 

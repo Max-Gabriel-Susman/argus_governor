@@ -8,7 +8,7 @@ pub struct Full;
 
 /// Up to `N` records in a ring, oldest first. Its last sequence number lasts
 /// only as long as the value does, which suits the node and the tests. The
-/// gateway's storage will survive restarts.
+/// gateway's storage, in SQLite, survives restarts.
 #[derive(Debug)]
 pub struct RingStorage<P, const N: usize> {
     slots: [Option<Record<P>>; N],

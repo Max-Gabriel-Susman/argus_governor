@@ -12,7 +12,7 @@
 //! as far as what was sent.
 //!
 //! Where the records live is up to the [`Storage`]: [`RingStorage`] keeps them
-//! in RAM, and the gateway will keep them in SQLite. Either way the storage
+//! in RAM, and the gateway keeps them in SQLite. Either way the storage
 //! keeps the last sequence number used, so numbers never repeat, even after
 //! every record has been deleted.
 //!

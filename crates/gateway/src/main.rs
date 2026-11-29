@@ -3,18 +3,21 @@
 //! control onto the node, it is the site controller too: it runs the core's
 //! controller against a simulated battery.
 //!
-//!     cargo run -p governor_gateway -- [--upstream ADDRESS] [--site NAME]
+//!     cargo run -p governor_gateway -- [--upstream ADDRESS] [--site NAME] [--store PATH]
 
 mod battery;
 mod link;
 mod site;
+mod store;
 mod telemetry;
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_core::lease::{BootNonce, LeaseStatus};
+use governor_core::outbox::Storage;
 use governor_core::time::Instant;
 use governor_uplink::Sample;
 use tokio::sync::{mpsc, watch};
@@ -23,7 +26,8 @@ use tracing::{info, warn};
 
 use crate::link::Link;
 use crate::site::Site;
-use crate::telemetry::Telemetry;
+use crate::store::Store;
+use crate::telemetry::{CAPACITY, Telemetry};
 
 /// How often the control loop runs.
 const PERIOD: Duration = Duration::from_millis(100);
@@ -32,9 +36,17 @@ const PERIOD: Duration = Duration::from_millis(100);
 /// stands.
 const REPORT: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "usage: governor_gateway [--upstream ADDRESS] [--site NAME]
+const USAGE: &str = "usage: governor_gateway [--upstream ADDRESS] [--site NAME] [--store PATH]
   --upstream  the primary host, or its stand-in (default 127.0.0.1:7420)
-  --site      this site's name, sent in each birth (default bench-1)";
+  --site      this site's name, sent in each birth (default bench-1)
+  --store     the telemetry store, made if it isn't there (default telemetry.db)";
+
+/// What the command line asks for.
+struct Options {
+    upstream: String,
+    site: String,
+    store: PathBuf,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -42,8 +54,8 @@ async fn main() -> ExitCode {
         .with_target(false)
         .with_ansi(std::io::stdout().is_terminal())
         .init();
-    let (upstream, site_name) = match parse(std::env::args().skip(1)) {
-        Ok(Some(parsed)) => parsed,
+    let options = match parse(std::env::args().skip(1)) {
+        Ok(Some(options)) => options,
         Ok(None) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -53,17 +65,30 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Both drawn fresh at every start: the boot nonce, so no lease from
-    // before it can count, and the telemetry stream's ID, because the records
-    // from before it were in RAM and are gone. M4.3 keeps both the records
-    // and their stream.
-    let (boot_nonce, stream) = match (getrandom::u64(), getrandom::u64()) {
+    // The boot nonce is drawn fresh at every start, so no lease from before
+    // it can count. So is a stream ID, but only a new store takes it: one
+    // that kept records from before keeps their stream.
+    let (boot_nonce, new_stream) = match (getrandom::u64(), getrandom::u64()) {
         (Ok(nonce), Ok(stream)) => (BootNonce(nonce), stream),
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("governor_gateway: no random number from the OS: {e}");
             return ExitCode::FAILURE;
         }
     };
+    let store = match Store::open(&options.store, CAPACITY, new_stream) {
+        Ok(store) => store,
+        Err(e) => {
+            let path = options.store.display();
+            eprintln!("governor_gateway: can't open the telemetry store {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    info!(
+        path = %options.store.display(),
+        stream = store.stream(),
+        unacknowledged = store.len(),
+        "telemetry store open"
+    );
 
     // The core's clock: the OS's monotonic clock, from the gateway's start.
     let start = tokio::time::Instant::now();
@@ -75,15 +100,29 @@ async fn main() -> ExitCode {
     let (sample_tx, sample_rx) = mpsc::channel(64);
     let (waiting_tx, waiting_rx) = watch::channel(0);
     let link = Link {
-        upstream,
-        site: site_name,
+        upstream: options.upstream,
+        site: options.site,
         boot_nonce,
-        stream,
         last_sequence: sequence_rx,
         leases: lease_tx,
         samples: sample_rx,
     };
-    tokio::spawn(link.run(Telemetry::new(waiting_tx)));
+    let telemetry = Telemetry::new(store, waiting_tx);
+    // The link gets a thread and a runtime of its own, because SQLite blocks
+    // until each sample is on disk, and a slow disk mustn't hold up a control
+    // step.
+    let spawned = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .and_then(|runtime| {
+            std::thread::Builder::new()
+                .name("link".into())
+                .spawn(move || runtime.block_on(link.run(telemetry)))
+        });
+    if let Err(e) = spawned {
+        eprintln!("governor_gateway: can't start the link: {e}");
+        return ExitCode::FAILURE;
+    }
 
     let mut control = tokio::time::interval(PERIOD);
     control.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -158,18 +197,22 @@ fn report_status(site: &Site, now: Instant, samples: &mpsc::Sender<Sample>, wait
     );
 }
 
-/// The upstream address and the site's name, or `None` for --help.
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<(String, String)>, String> {
-    let mut upstream = String::from("127.0.0.1:7420");
-    let mut site = String::from("bench-1");
+/// The options, or `None` for --help.
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
+    let mut options = Options {
+        upstream: String::from("127.0.0.1:7420"),
+        site: String::from("bench-1"),
+        store: PathBuf::from("telemetry.db"),
+    };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--upstream" => upstream = value()?,
-            "--site" => site = value()?,
+            "--upstream" => options.upstream = value()?,
+            "--site" => options.site = value()?,
+            "--store" => options.store = value()?.into(),
             "--help" | "-h" => return Ok(None),
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
-    Ok(Some((upstream, site)))
+    Ok(Some(options))
 }
