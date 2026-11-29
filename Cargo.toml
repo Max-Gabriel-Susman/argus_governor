@@ -13,6 +13,8 @@
 #   crates/core       the site controller's logic, shared by the node and the gateway
 #   crates/gateway    governor_gateway, the Linux service at the site
 #   crates/uplink     the messages between the site and the primary host
+#   crates/intent     the decoder input's filter: when the decoder's output counts
+#                     as a step command, for the host's command port
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
@@ -20,6 +22,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/gateway",
+    "crates/intent",
     "crates/loader",
     "crates/kernel",
     "crates/platform",

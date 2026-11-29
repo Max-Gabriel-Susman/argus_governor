@@ -1,0 +1,13 @@
+[package]
+name = "governor_intent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# None: only core, so the adapter, an offline sweep and the tests all run the
+# same filter.
+
+[dev-dependencies]
+proptest = { workspace = true }

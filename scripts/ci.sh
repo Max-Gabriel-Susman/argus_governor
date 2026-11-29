@@ -7,9 +7,10 @@
 #   1. formatting (cargo fmt);
 #   2. lints, with warnings as errors (clippy): the host crates and their
 #      tests, the loader for UEFI with and without its qemu feature, and the
-#      kernel and the core for bare metal;
+#      kernel, the core and the decoder input's filter for bare metal;
 #   3. the tests, on the host: unit tests, and the property tests for the
-#      core, the gateway's store and the stand-in host's setpoint stepping;
+#      core, the gateway's store, the stand-in host's setpoint stepping and
+#      the decoder input's filter;
 #   4. both images, debug and release;
 #   5. a static check that none of those builds contains an instruction the
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
@@ -67,6 +68,7 @@ cargo clippy --package governor_loader --target x86_64-unknown-uefi -- -D warnin
 cargo clippy --package governor_loader --target x86_64-unknown-uefi --features qemu -- -D warnings
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 
 step "Tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel

@@ -30,6 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
+| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, with unit and property tests. The adapter that feeds it and sends the commands, and the decoder's front end, are planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -85,6 +86,10 @@ argus_governor/
 │   │       ├── site.rs             the site's limits, and the core driving the battery
 │   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
 │   │       └── telemetry.rs        samples kept in the core's outbox until acknowledged
+│   ├── intent/                 governor_intent: the decoder input's filter, without I/O
+│   │   ├── src/lib.rs              when the decoder's output counts as a step command
+│   │   └── tests/
+│   │       └── properties.rs       property tests for the filter's rules
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
 │   │   └── src/main.rs             the entry point, empty for now
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
@@ -221,8 +226,8 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 `scripts/ci.sh` runs what CI runs, in the same order, and stops at the first failure:
 
 1. formatting (`cargo fmt`);
-2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel and the core for bare metal;
-3. the tests: the unit tests, and the property tests for the core and the gateway's store;
+2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel, the core and the decoder input's filter for bare metal;
+3. the tests: the unit tests, and the property tests for the core, the gateway's store, the stand-in host's setpoint stepping and the decoder input's filter;
 4. both images, debug and release;
 5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -291,7 +296,9 @@ The stand-in host's setpoint stepping has one, in `sim/upstream/src/setpoints.rs
 
 The gateway's store has one more, in `crates/gateway/src/store.rs`: 500 random sequences of records, sends, acks, reconnects and restarts go into an outbox over the store and into one over the core's ring, and the two must give the same answers throughout. Each restart reads the store's state back from the database, so the counts it keeps in memory are checked against what's in the file.
 
-When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions` or `sim/upstream/src/setpoints.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+The [decoder input's filter](#the-decoder-input) has five, in `crates/intent/tests/properties.rs`: 1,000 random sets of parameters and priors, each with a stream of bins (runs of frames leaning toward one class, missed bins alone and in runs, frames that aren't valid, frames that tie two classes, and frames whose sum is a little off 1, either side of the tolerance). The filter must fire exactly what a model fires that looks back over the whole stream at each bin instead of keeping a window. Then, from the rules alone: never two commands within the waiting period; no command without one class the most probable in k of the last n bins, with its mean equal-prior probability at the threshold or above; no command within n bins of stale input, and none at all from a stream with no valid frames; and the same input always gives the same output, including from a copy of the filter taken part way through.
+
+When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions` or `crates/intent/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
 
 ## The gateway
 
@@ -396,6 +403,19 @@ outage-drill: PASS, in 59 s; the logs are in target/drill
 Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through. CI doesn't run that yet, since strace in CI's container is untested.
 
 The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway; that waits for a battery simulator of its own. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
+
+## The decoder input
+
+The Argus decoder's output is planned to reach the primary host as the four [step commands](#commands-to-the-host), through an adapter on the host's machine. The decoder classifies each 50 ms bin of neural data into one of four reach directions, in its class order 0 right, 1 up, 2 left and 3 down (where that order comes from is in the crate's docs). Up and down become `real-up` and `real-down`, and right and left become `reactive-up` and `reactive-down`. Nothing reaches the gateway but leases, so every protective limit stays in force.
+
+So far there's the filter, `governor_intent`, which decides when the decoder's output counts as a command. It's fed one bin at a time, the four probabilities or a missed frame, and fires a command only when all of these hold:
+
+- one class is the most probable in at least k of the last n bins (15 of 20 to start);
+- that class's mean probability over the window is at the threshold or above (0.5 to start). Each class's probability is first divided by the decoder's prior for it and the four renormalized, so a class the decoder saw more often in training gets no head start, and "most probable" above means the same. A missed bin adds nothing to the mean;
+- at least the waiting period has passed since the last command (60 bins, 3 s at 20 bins a second);
+- the input isn't stale: 3 missed bins in a row clear the window, and nothing fires until it's full again.
+
+A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The starting values are placeholders until a sweep over recorded data picks them. The adapter that feeds the filter and sends the commands, the decoder's front end and the sweep are planned.
 
 ## Hardware inventory
 

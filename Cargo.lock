@@ -272,6 +272,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_intent"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "governor_kernel"
 version = "0.1.0"
 
