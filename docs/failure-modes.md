@@ -28,7 +28,7 @@ The drill checks both from the host's side: the output from the samples in the h
 
 | Failure | Noticed by | What the site does | Shown by |
 | --- | --- | --- | --- |
-| Renewals stop, for any reason above | expiry, measured from receipt on the gateway's monotonic clock | Ramps to 0 W and 0 var at the ramp limit, 1 kW/s and 1 kvar/s on the bench, so from 3000 W and 1500 var it's at 0 W within the lease's duration plus 3 s of the last renewal, and at 0 var within the duration plus 1.5 s | drill, check 1, in every phase; property `no_output_without_a_valid_lease` (core) |
+| Renewals stop, for any reason above | expiry, measured from receipt on the gateway's boot clock (CLOCK_BOOTTIME) | Ramps to 0 W and 0 var at the ramp limit, 1 kW/s and 1 kvar/s on the bench, so from 3000 W and 1500 var it's at 0 W within the lease's duration plus 3 s of the last renewal, and at 0 var within the duration plus 1.5 s | drill, check 1, in every phase; property `no_output_without_a_valid_lease` (core) |
 | The gateway restarts | it draws a new boot nonce | Starts at 0 W and 0 var, and a lease from before the restart can't be accepted, since it quotes the old boot nonce | drill, phase 3 and check 1; `a_lease_from_before_a_restart_is_refused` (core) |
 | A lease that's late, repeated or out of order | its sequence number isn't above the last one accepted | Refuses it | `a_late_or_repeated_lease_changes_nothing` (core) |
 | A lease from anyone but the primary host | its issuer | Refuses it | `only_the_primary_host_grants_leases` (core) |
@@ -36,7 +36,7 @@ The drill checks both from the host's side: the output from the samples in the h
 | The control loop runs late | | The link thread stamps each lease as it comes off the wire, so a lease waiting for the loop doesn't get its full duration from when the loop gets to it | `a_lease_is_stamped_when_it_arrives_not_when_it_is_taken` (gateway) |
 | A host from before reactive power sends leases without `setpoint_var` | the field is missing | Takes the lease as 0 var | `a_lease_without_vars_from_an_older_host_means_0_var` (uplink) |
 | The host restarts and forgets its lease numbers | the birth carries the last sequence the site accepted | The host carries on above it | the host's `serve` |
-| The wall clock steps | leases use the monotonic clock only | Nothing; only the samples' timestamps move | `a_clock_that_steps_back_moves_nothing` (core) |
+| The wall clock steps | leases use the boot clock only, which the wall clock doesn't move | Nothing; only the samples' timestamps move | `a_clock_that_steps_back_moves_nothing` (core) |
 
 ## The gateway
 
@@ -55,7 +55,7 @@ The drill checks both from the host's side: the output from the samples in the h
 | The store can't be opened, or the file isn't a store | opening fails | Doesn't start, since someone has to look at it | `other_databases_are_left_alone` (gateway) |
 | A damaged store | opening or reading fails | Planned: move the file aside and start a new stream, so a site with no one nearby carries on, with the loss reported. Today it doesn't start | not handled yet |
 | A second gateway on the same store | the store's exclusive lock | The second one doesn't start | `a_second_gateway_cant_open_a_store_in_use` (gateway) |
-| The machine it runs on suspends | | Nothing yet. The lease clock is CLOCK_MONOTONIC, which stops during suspend, so a lease with time left carries on after the machine wakes. Planned: the gateway's machine never suspends (its sleep targets masked), or the lease clock reads CLOCK_BOOTTIME | not handled yet |
+| The machine it runs on suspends | the boot clock, which keeps counting through a suspend, where CLOCK_MONOTONIC (std's and tokio's `Instant`) stops | A lease received before the suspend has run out after it, so the first step after the wake takes the output toward 0 W and 0 var, by all the time that passed: from a lapsed lease that's straight to 0. The simulated battery counts the suspend as time run at the last output | `the_clock_keeps_counting_while_the_machine_is_suspended`, `a_lease_received_before_a_suspend_has_run_out_after_it` (gateway), on a stand-in for the kernel's two clocks; the real kernel's boot clock is read, but no real suspend has been tried |
 | The control loop stalls, then runs again | the time since the last step | The first step after it moves the output away from 0 W and 0 var by 200 ms of ramp at most (200 W and 200 var), two of the loop's periods, and toward 0 by all the time that passed; then the ramp carries on as usual | `after_a_stall_the_output_moves_away_from_0_by_two_periods_worth` and the other stall tests in `dispatch.rs` (core), `a_stalled_control_loop_doesnt_jump_the_output` (gateway); property `no_output_without_a_valid_lease` (core); not drilled |
 | The battery dies with the gateway | | The battery is simulated inside the gateway, so it stops with it, and no drill can see the output while the gateway is down. A battery controller of its own, planned, brings its own heartbeat timeout | not drilled |
 

@@ -263,6 +263,7 @@ dependencies = [
  "getrandom",
  "governor_core",
  "governor_uplink",
+ "libc",
  "proptest",
  "rusqlite",
  "tokio",

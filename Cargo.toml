@@ -73,6 +73,9 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 # slow stdout never holds up the control loop.
 tracing-appender = "=0.2.5"
 getrandom = "=0.4.3"
+# The gateway's lease clock, CLOCK_BOOTTIME, which std doesn't offer. Already
+# in the tree under tokio and getrandom; this is the version they use.
+libc = "=0.2.191"
 # The gateway's telemetry store. SQLite is compiled in, so the workstation, CI
 # and the site run the same version whatever the OS ships. Without the default
 # features: their statement cache adds three crates, one under the Zlib

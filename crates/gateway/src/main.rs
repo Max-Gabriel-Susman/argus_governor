@@ -113,7 +113,13 @@ async fn main() -> ExitCode {
         "telemetry store open"
     );
 
-    let clock = Clock::start();
+    let clock = match Clock::start() {
+        Ok(clock) => clock,
+        Err(e) => {
+            eprintln!("governor_gateway: can't read the kernel's boot clock: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut site = Site::new(boot_nonce, clock.now());
     let (lease_tx, mut lease_rx) = mpsc::channel(16);
     let (sequence_tx, sequence_rx) = watch::channel(None);

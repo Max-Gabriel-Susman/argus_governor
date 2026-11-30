@@ -9,6 +9,7 @@ publish.workspace = true
 governor_core = { workspace = true }
 governor_uplink = { workspace = true }
 getrandom = { workspace = true }
+libc = { workspace = true }
 rusqlite = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

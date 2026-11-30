@@ -81,7 +81,7 @@ argus_governor/
 │   │   └── src/
 │   │       ├── main.rs             the control loop ten times a second, a sample every second
 │   │       ├── battery.rs          a simulated battery, for the bench
-│   │       ├── clock.rs            the clock the control loop and the link share
+│   │       ├── clock.rs            the clock the control loop and the link share, which counts through a suspend
 │   │       ├── link.rs             the link to the primary host: birth, leases, telemetry, acks
 │   │       ├── site.rs             the site's limits, and the core driving the battery
 │   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
@@ -293,7 +293,7 @@ The core does no I/O and reads no clock. The caller passes the time in, so the s
 | any | | a lease rejected | no change |
 | any | | a restart | `NeverHeld`, under a new boot nonce |
 
-A lease is accepted when it names the primary host, quotes this start's boot nonce, carries a sequence number above the last accepted one, and has a duration above zero. Otherwise it's rejected with the reason (`Rejected`), and nothing changes. An accepted lease expires its duration after it was received, by the node's own clock, with the duration capped first: at 10 s in the gateway (`MAX_LEASE` in `crates/gateway/src/site.rs`). In the gateway, the link thread takes the receipt time as each lease comes off the wire, so a control loop that gets to it late doesn't stretch it. A restart draws a new boot nonce, so no lease from before it can be accepted.
+A lease is accepted when it names the primary host, quotes this start's boot nonce, carries a sequence number above the last accepted one, and has a duration above zero. Otherwise it's rejected with the reason (`Rejected`), and nothing changes. An accepted lease expires its duration after it was received, by the node's own clock, with the duration capped first: at 10 s in the gateway (`MAX_LEASE` in `crates/gateway/src/site.rs`). In the gateway, the link thread takes the receipt time as each lease comes off the wire, so a control loop that gets to it late doesn't stretch it. The gateway's clock is the kernel's boot clock (CLOCK_BOOTTIME), not std's or tokio's `Instant`, which on Linux stop while the machine is suspended: a lease received before a suspend has run out after it, and the first step after the wake takes the output toward 0. A restart draws a new boot nonce, so no lease from before it can be accepted.
 
 ## Store-and-forward
 

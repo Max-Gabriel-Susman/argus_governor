@@ -275,7 +275,8 @@ mod tests {
             upstream: "test".into(),
             site: "bench-1".into(),
             boot_nonce: BootNonce(1),
-            clock: Clock::start(),
+            // Tokio's clock, which these tests pause.
+            clock: Clock::tokio(),
             last_sequence,
             leases,
             samples,
@@ -487,7 +488,7 @@ mod tests {
             upstream: listener.local_addr().unwrap().to_string(),
             site: "bench-1".into(),
             boot_nonce: BootNonce(1),
-            clock: Clock::start(),
+            clock: Clock::start().unwrap(),
             last_sequence,
             leases,
             samples,

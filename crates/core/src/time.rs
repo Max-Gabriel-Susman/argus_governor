@@ -5,7 +5,7 @@ use core::time::Duration;
 /// A point on a monotonic clock, as the time since the clock started.
 ///
 /// The core never reads a clock. Everything that depends on the time takes an
-/// `Instant` from the caller: the TSC on the node, the OS's monotonic clock in
+/// `Instant` from the caller: the TSC on the node, the kernel's boot clock in
 /// the gateway, and made-up values in the tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(Duration);
