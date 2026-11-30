@@ -99,6 +99,9 @@ mod tests {
             max_absorb: 2_200,
             max_apparent: 5_000,
             max_ramp: 1_000,
+            // Long enough never to matter here: these tests step far apart.
+            // Dispatch's own tests cover the cap.
+            max_step_interval: Duration::from_secs(3_600),
         };
         Controller::new(leases, limits, NONCE, at(0))
     }

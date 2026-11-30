@@ -7,7 +7,9 @@
 //!    ramp rate, so it gets there within the largest rating over the ramp
 //!    rate. With one, it moves toward the setpoint as the limits allow.
 //!    Either way it stays within the battery's ratings and never changes
-//!    faster than the ramp limit. Reactive power does the same in vars,
+//!    faster than the ramp limit, and a step that comes late moves it away
+//!    from 0 by no more than the ramp for the capped step interval. Reactive
+//!    power does the same in vars,
 //!    except that it gives way to real power: the two together always stay
 //!    within the inverter's apparent-power rating.
 //! 2. Telemetry is kept until it's acknowledged. No record disappears without
@@ -52,7 +54,10 @@ const LIMITS: Limits = Limits {
     max_absorb: 1_250,
     max_apparent: 5_000,
     max_ramp: 1_000,
+    // Inside the range of the gaps between steps, so some are stalls.
+    max_step_interval: Duration::from_millis(250),
 };
+const MAX_STEP_MS: u64 = 250;
 
 /// Something that happens to the controller, after `wait_ms` of quiet.
 #[derive(Clone, Debug)]
@@ -95,7 +100,9 @@ fn control_event() -> impl Strategy<Value = ControlEvent> {
                 }
             },
         );
-    let step = (0..1_500u64, prop::option::weighted(0.9, 0..=1_000u16))
+    // Mostly a pass of the loop on time, sometimes one after a stall.
+    let wait_ms = prop_oneof![3 => 0..=300u64, 1 => 300..3_000u64];
+    let step = (wait_ms, prop::option::weighted(0.9, 0..=1_000u16))
         .prop_map(|(wait_ms, soc)| ControlEvent::Step { wait_ms, soc });
     prop_oneof![1 => offer, 3 => step]
 }
@@ -177,6 +184,32 @@ fn room_mvar(real_mw: i64) -> i64 {
     left.isqrt() as i64
 }
 
+/// Where the ramp takes an output from `before` toward `target`, in
+/// milliwatts or millivars: toward 0 by up to `allowed`, the ramp for all
+/// the time since the last step, and away from 0 by up to `away`, the ramp
+/// for that time capped at `max_step_interval`. Never past the target.
+fn ramp_model(before: i64, target: i64, allowed: i64, away: i64) -> i64 {
+    let side = before.signum();
+    if before == 0 || target.signum() == side {
+        if target.abs() <= before.abs() {
+            // Toward 0, on the same side.
+            side * (before.abs() - allowed).max(target.abs())
+        } else {
+            // Away from 0.
+            target.signum() * (before.abs() + away).min(target.abs())
+        }
+    } else {
+        // To 0 or across it: toward 0 first, then past it with whatever is
+        // left of `allowed`, up to `away`.
+        let left = allowed - before.abs();
+        if left <= 0 {
+            side * (before.abs() - allowed)
+        } else {
+            target.signum() * left.min(away).min(target.abs())
+        }
+    }
+}
+
 /// Runs the controller and the model through `events`, checking after each.
 fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
     let config = LeaseConfig {
@@ -241,7 +274,12 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                 // The ramp limit, in milliwatts: watts per second times
                 // milliseconds.
                 let allowed = i64::from(LIMITS.max_ramp) * elapsed_ms as i64;
+                let away = i64::from(LIMITS.max_ramp) * elapsed_ms.min(MAX_STEP_MS) as i64;
                 prop_assert!((after - before).abs() <= allowed);
+                // However late the step, the output ends no further from 0
+                // than the capped time's ramp allows.
+                prop_assert!(after.abs() <= before.abs() + away);
+                prop_assert!(after_mvar.abs() <= before_mvar.abs() + away);
                 prop_assert!(after <= i64::from(LIMITS.max_discharge) * 1000);
                 prop_assert!(after >= -i64::from(LIMITS.max_charge) * 1000);
                 prop_assert_eq!(output, Watts((after / 1000) as i32));
@@ -255,7 +293,7 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                     prop_assert!(after == 0 || after.signum() == before.signum());
                 } else {
                     let target = target_mw(setpoint, soc);
-                    prop_assert_eq!(after, before + (target - before).clamp(-allowed, allowed));
+                    prop_assert_eq!(after, ramp_model(before, target, allowed, away));
                 }
 
                 // Reactive power: within its limits, and with real power
@@ -272,7 +310,7 @@ fn run_controller(events: Vec<ControlEvent>) -> Result<(), TestCaseError> {
                 // back at once if that room has shrunk below it.
                 let room = room_mvar(after);
                 let target = reactive_target_mvar(model.reactive(now), soc).clamp(-room, room);
-                let moved = before_mvar + (target - before_mvar).clamp(-allowed, allowed);
+                let moved = ramp_model(before_mvar, target, allowed, away);
                 prop_assert_eq!(after_mvar, moved.clamp(-room, room));
                 if model.reactive(now).is_none() || soc.is_none() {
                     // Without a valid lease: only toward 0 var, never past it.

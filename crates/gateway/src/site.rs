@@ -28,6 +28,9 @@ pub const LIMITS: Limits = Limits {
     max_absorb: 2_200,
     max_apparent: 5_000,
     max_ramp: 1_000,
+    // Two of the control loop's periods, so a step after a stalled loop
+    // moves the output away from 0 by 200 ms of ramp at most.
+    max_step_interval: crate::PERIOD.saturating_mul(2),
 };
 
 /// The simulated battery: 10 kWh, starting half full.
@@ -157,6 +160,31 @@ mod tests {
         run(&mut site, 6000, 9000);
         assert_eq!(site.output_milliwatts(), 0);
         assert!(site.soc() < START, "the battery discharged");
+    }
+
+    #[test]
+    fn a_stalled_control_loop_doesnt_jump_the_output() {
+        let mut site = Site::new(NONCE, Instant::ZERO);
+        let lease = Lease {
+            reactive: Vars(1500),
+            ..lease(1, 3000)
+        };
+        site.offer(&lease, Instant::ZERO).unwrap();
+        run(&mut site, 100, 1000);
+        assert_eq!(site.output_milliwatts(), 1000 * W);
+        assert_eq!(site.output_millivars(), 1000 * W);
+        // The loop stalls for 2 s. The next step counts 200 ms of ramp away
+        // from 0, not 2 s.
+        site.step(Instant::from_millis(3000));
+        assert_eq!(site.output_milliwatts(), 1200 * W);
+        assert_eq!(site.output_millivars(), 1200 * W);
+        // The lease lapses at 6 s, and the loop stalls again from 6.5 s to
+        // 7.5 s. Toward 0, the step after it counts the whole second.
+        run(&mut site, 3100, 6500);
+        assert_eq!(site.output_milliwatts(), 2400 * W);
+        site.step(Instant::from_millis(7500));
+        assert_eq!(site.output_milliwatts(), 1400 * W);
+        assert_eq!(site.output_millivars(), 0);
     }
 
     #[test]

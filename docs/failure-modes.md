@@ -56,6 +56,7 @@ The drill checks both from the host's side: the output from the samples in the h
 | A damaged store | opening or reading fails | Planned: move the file aside and start a new stream, so a site with no one nearby carries on, with the loss reported. Today it doesn't start | not handled yet |
 | A second gateway on the same store | the store's exclusive lock | The second one doesn't start | `a_second_gateway_cant_open_a_store_in_use` (gateway) |
 | The machine it runs on suspends | | Nothing yet. The lease clock is CLOCK_MONOTONIC, which stops during suspend, so a lease with time left carries on after the machine wakes. Planned: the gateway's machine never suspends (its sleep targets masked), or the lease clock reads CLOCK_BOOTTIME | not handled yet |
+| The control loop stalls, then runs again | the time since the last step | The first step after it moves the output away from 0 W and 0 var by 200 ms of ramp at most (200 W and 200 var), two of the loop's periods, and toward 0 by all the time that passed; then the ramp carries on as usual | `after_a_stall_the_output_moves_away_from_0_by_two_periods_worth` and the other stall tests in `dispatch.rs` (core), `a_stalled_control_loop_doesnt_jump_the_output` (gateway); property `no_output_without_a_valid_lease` (core); not drilled |
 | The battery dies with the gateway | | The battery is simulated inside the gateway, so it stops with it, and no drill can see the output while the gateway is down. A battery controller of its own, planned, brings its own heartbeat timeout | not drilled |
 
 ## The stand-in host
@@ -96,7 +97,6 @@ Its command port, when it's on, changes only what the host offers. A stray or re
 ## Not handled yet
 
 - Downsampling before the store fills, the plan's policy for long outages; today, new samples are lost, and counted, once it's full.
-- A control loop that stalls: when it runs again, it applies all the elapsed time in one step, so the output can jump by several seconds' worth of ramp. Planned: cap the elapsed time for moves away from 0 W.
 - A real host's side: its database, TLS, and Sparkplug B's STATE topic (milestone 4b).
 - A link that's slow or lossy rather than down: the drill only cuts it (netem profiles are planned).
 - Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC (milestone 3b) and the node (milestone 5).

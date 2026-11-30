@@ -8,6 +8,12 @@
 //! so a lapsed lease ramps the battery down to 0 W at the fastest rate
 //! allowed, rather than dropping it at once.
 //!
+//! Each step moves the output by the ramp for the time since the last one.
+//! Away from 0, that time is capped at about two control loop periods, so a
+//! step that comes late, after a stalled loop, can't jump the output by
+//! several seconds' worth of ramp. Toward 0 it isn't capped: a late step
+//! takes the output as far toward 0 as the time that really passed allows.
+//!
 //! Reactive power follows the same pattern. The lease's reactive setpoint is
 //! held to the inverter's injection and absorption limits, and it's 0 var
 //! without a lease or a known state of charge; the state-of-charge window
@@ -19,6 +25,8 @@
 //!
 //! The limits come with the node's image. Nothing that arrives over a link
 //! changes them, so even a forged lease can't command more than they allow.
+
+use core::time::Duration;
 
 use crate::time::Instant;
 use crate::units::{Soc, Vars, Watts};
@@ -45,6 +53,11 @@ pub struct Limits {
     /// The fastest the output may change, in watts per second, either way.
     /// Reactive power moves at the same rate, in vars per second.
     pub max_ramp: u32,
+    /// The most time one step counts for when it moves an output away from
+    /// 0: about two control loop periods. A step after a stall moves an
+    /// output away from 0 by at most this much time's ramp. Toward 0, every
+    /// step counts all the time since the last one.
+    pub max_step_interval: Duration,
 }
 
 /// Moves the battery's output toward the target the lease and the limits
@@ -131,7 +144,8 @@ impl Dispatch {
 
     /// Moves the outputs toward their targets, at most as far as the ramp
     /// limit allows for the time since the last step, and returns the real
-    /// output. Reactive power gets what the rating leaves beside it.
+    /// output. Away from 0, that time is capped at `max_step_interval`.
+    /// Reactive power gets what the rating leaves beside the real output.
     pub fn step(
         &mut self,
         now: Instant,
@@ -141,11 +155,9 @@ impl Dispatch {
     ) -> Watts {
         let target_mw = i64::from(self.target(setpoint, soc).0) * 1000;
         let elapsed = now.saturating_duration_since(self.last);
-        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        // Watts per second times microseconds, divided by 1000, is milliwatts.
-        let allowed = u64::from(self.limits.max_ramp).saturating_mul(elapsed_us) / 1000;
-        let allowed_mw = i64::try_from(allowed).unwrap_or(i64::MAX);
-        self.output_mw += (target_mw - self.output_mw).clamp(-allowed_mw, allowed_mw);
+        let allowed = self.ramp_for(elapsed);
+        let away = self.ramp_for(elapsed.min(self.limits.max_step_interval));
+        self.output_mw = ramp(self.output_mw, target_mw, allowed, away);
         // Then reactive power, by the same number of millivars, within the
         // room the rating leaves beside the real output just set. If the real
         // output has grown into that room, the reactive output drops back at
@@ -153,7 +165,7 @@ impl Dispatch {
         let room = self.reactive_room();
         let target_mvar = i64::from(self.reactive_target(reactive, soc).0) * 1000;
         let target_mvar = target_mvar.clamp(-room, room);
-        self.output_mvar += (target_mvar - self.output_mvar).clamp(-allowed_mw, allowed_mw);
+        self.output_mvar = ramp(self.output_mvar, target_mvar, allowed, away);
         self.output_mvar = self.output_mvar.clamp(-room, room);
         // A clock that steps backwards moves nothing, and doesn't let the next
         // step make up the difference either.
@@ -170,6 +182,29 @@ impl Dispatch {
         // In range: at most the rating, a u32 times 1000.
         left.isqrt() as i64
     }
+
+    /// How far the ramp limit lets an output move in `elapsed`, in
+    /// milliwatts, or millivars.
+    fn ramp_for(&self, elapsed: Duration) -> i64 {
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        // Watts per second times microseconds, divided by 1000, is milliwatts.
+        let allowed = u64::from(self.limits.max_ramp).saturating_mul(elapsed_us) / 1000;
+        i64::try_from(allowed).unwrap_or(i64::MAX)
+    }
+}
+
+/// Moves `output` toward `target` by at most `allowed`, and ends it no more
+/// than `away` further from 0 than it started: `away` past it if it starts at
+/// 0 or crosses it. So a move toward 0 gets all of `allowed`, and a move
+/// through 0 gets what's left of `allowed` past it, up to `away`.
+fn ramp(output: i64, target: i64, allowed: i64, away: i64) -> i64 {
+    let moved = output + (target - output).clamp(-allowed, allowed);
+    let reach = if moved.signum() == output.signum() {
+        output.abs().saturating_add(away)
+    } else {
+        away
+    };
+    moved.clamp(-reach, reach)
 }
 
 #[cfg(test)]
@@ -185,6 +220,14 @@ mod tests {
         max_absorb: 1_250,
         max_apparent: 5_000,
         max_ramp: 1_000,
+        // An hour, so it never matters in the tests that step far apart to
+        // show the other limits. The stall tests use `CAPPED`.
+        max_step_interval: Duration::from_secs(3_600),
+    };
+    /// Two 100 ms loop periods, as in the gateway.
+    const CAPPED: Limits = Limits {
+        max_step_interval: Duration::from_millis(200),
+        ..LIMITS
     };
     const HALF: Option<Soc> = Some(Soc::from_permille(500));
 
@@ -326,5 +369,88 @@ mod tests {
         // At the full rating, there's none left.
         dispatch.step(at(12_000), Some(Watts(5_000)), inject, HALF);
         assert_eq!(dispatch.reactive_output(), Vars::ZERO);
+    }
+
+    #[test]
+    fn steps_up_to_two_periods_apart_move_at_the_full_ramp() {
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        let up = Some(Watts(3_000));
+        assert_eq!(dispatch.step(at(100), up, None, HALF), Watts(100));
+        assert_eq!(dispatch.step(at(300), up, None, HALF), Watts(300));
+        // 201 ms counts for 200 ms.
+        assert_eq!(dispatch.step(at(501), up, None, HALF), Watts(500));
+    }
+
+    #[test]
+    fn after_a_stall_the_output_moves_away_from_0_by_two_periods_worth() {
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        let up = Some(Watts(3_000));
+        for ms in (100..=1_000).step_by(100) {
+            dispatch.step(at(ms), up, None, HALF);
+        }
+        assert_eq!(dispatch.output(), Watts(1_000));
+        // A 4 s stall: without the cap this step would reach 3000 W.
+        assert_eq!(dispatch.step(at(5_000), up, None, HALF), Watts(1_200));
+        // Charging is away from 0 too.
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        let down = Some(Watts(-3_000));
+        assert_eq!(dispatch.step(at(5_000), down, None, HALF), Watts(-200));
+    }
+
+    #[test]
+    fn after_a_stall_the_output_moves_toward_0_by_all_the_time_that_passed() {
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        let up = Some(Watts(3_000));
+        for ms in (100..=3_000).step_by(100) {
+            dispatch.step(at(ms), up, None, HALF);
+        }
+        assert_eq!(dispatch.output(), Watts(3_000));
+        // A 2 s stall, and the lease gone: down by 2000 W at once.
+        assert_eq!(dispatch.step(at(5_000), None, None, HALF), Watts(1_000));
+        // Toward a lower setpoint on the same side, likewise.
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        for ms in (100..=3_000).step_by(100) {
+            dispatch.step(at(ms), up, None, HALF);
+        }
+        let lower = Some(Watts(500));
+        assert_eq!(dispatch.step(at(6_000), lower, None, HALF), Watts(500));
+    }
+
+    #[test]
+    fn through_0_after_a_stall_the_far_side_gets_two_periods_worth() {
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        for ms in (100..=1_000).step_by(100) {
+            dispatch.step(at(ms), Some(Watts(3_000)), None, HALF);
+        }
+        let down = Some(Watts(-3_000));
+        // 3 s: 1000 W of it down to 0 W, and then 200 W of charging, not 2000.
+        assert_eq!(dispatch.step(at(4_000), down, None, HALF), Watts(-200));
+        // With less time than it takes to reach 0 W, it stops short of it.
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        for ms in (100..=1_000).step_by(100) {
+            dispatch.step(at(ms), Some(Watts(3_000)), None, HALF);
+        }
+        assert_eq!(dispatch.step(at(1_900), down, None, HALF), Watts(100));
+        // And with a little time left past 0 W, it gets only that much.
+        assert_eq!(dispatch.step(at(2_050), down, None, HALF), Watts(-50));
+    }
+
+    #[test]
+    fn after_a_stall_reactive_power_is_held_the_same_way() {
+        let mut dispatch = Dispatch::new(CAPPED, at(0));
+        let inject = Some(Vars(2_000));
+        for ms in (100..=1_000).step_by(100) {
+            dispatch.step(at(ms), None, inject, HALF);
+        }
+        assert_eq!(dispatch.reactive_output(), Vars(1_000));
+        // Away from 0 var: 200 var for a 4 s stall.
+        dispatch.step(at(5_000), None, inject, HALF);
+        assert_eq!(dispatch.reactive_output(), Vars(1_200));
+        // Toward 0 var: all of a 1 s stall.
+        dispatch.step(at(6_000), None, None, HALF);
+        assert_eq!(dispatch.reactive_output(), Vars(200));
+        // Through 0 var to absorbing: what's left past it, up to 200 var.
+        dispatch.step(at(9_000), None, Some(Vars(-1_000)), HALF);
+        assert_eq!(dispatch.reactive_output(), Vars(-200));
     }
 }
