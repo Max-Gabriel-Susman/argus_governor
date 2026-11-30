@@ -279,15 +279,15 @@ mod tests {
 
     #[test]
     fn offline_runs_the_filter_with_its_parameters() {
-        let input = format!("{EQUAL}{}", frames(Intent::Right, 0.9, 200));
+        let input = format!("{EQUAL}{}", frames(Intent::Right, 0.9, 300));
         let (summary, out, _) = offline(&input, Params::default());
         let bins: Vec<&str> = out
             .lines()
             .map(|line| line.split(' ').nth(1).unwrap())
             .collect();
-        assert_eq!(bins, ["19", "79", "139", "199"], "the waiting period");
+        assert_eq!(bins, ["19", "119", "219"], "the waiting period");
         assert!(out.lines().all(|line| line.contains(" reactive-up ")));
-        assert_eq!(summary.unwrap().commands, 4);
+        assert_eq!(summary.unwrap().commands, 3);
     }
 
     #[test]

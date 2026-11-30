@@ -9,20 +9,27 @@
 //! all of these hold:
 //!
 //! - **Agreement:** one class is the most probable in at least `agree_bins`
-//!   of the last `window_bins` bins (15 of 20 to start).
+//!   of the last `window_bins` bins (15 of 20 by default).
 //! - **Confidence:** that class's mean probability over the window clears
-//!   `threshold`. The probabilities are equal-prior ones: each class's
-//!   probability is divided by its prior and the four are renormalized, so a
-//!   class the decoder saw more often in training gets no head start. For
+//!   `threshold` (0.5 by default). The probabilities are equal-prior ones:
+//!   each class's probability is divided by its prior and the four are
+//!   renormalized, so a class the decoder saw more often in training gets no
+//!   head start. For
 //!   LDA, the decoder's classifier, that's exactly the posterior it would
 //!   give with equal priors. The priors are inputs (the decoder's `priors_`),
 //!   and "most probable" in the agreement rule means the same equal-prior
 //!   probabilities. A missed bin adds nothing to the mean, which is still
 //!   taken over the whole window.
 //! - **Waiting:** at least `wait_bins` bins have passed since the last
-//!   command (60 to start, 3 s at 20 bins a second).
-//! - **Fresh input:** `stale_bins` missed bins in a row (3 to start) clear
+//!   command (100 by default, 5 s at 20 bins a second).
+//! - **Fresh input:** `stale_bins` missed bins in a row (3 by default) clear
 //!   the window, and nothing fires until it has filled again.
+//!
+//! The defaults for k, the threshold and the waiting period are the ones
+//! `decoder/sweep.py` picked on the decoder's cross-validated output: with
+//! the decoder's priors and at least two commands a minute, the lowest share
+//! of commands against the window's true direction, then the highest share
+//! with it. The window and the stale count weren't swept.
 //!
 //! The filter counts bins, never seconds, and reads no clock, so an offline
 //! replay and a live run of the same bins give the same commands.
@@ -100,7 +107,8 @@ pub enum Bin {
     Missed,
 }
 
-/// The filter's parameters. `Params::default()` gives the starting values.
+/// The filter's parameters. `Params::default()` gives the values the sweep
+/// picked, and the starting values for the rest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
     /// k: the bins of the window one class must be the most probable in.
@@ -124,7 +132,7 @@ impl Default for Params {
             agree_bins: 15,
             window_bins: 20,
             threshold: 0.5,
-            wait_bins: 60,
+            wait_bins: 100,
             stale_bins: 3,
             sum_tolerance: 0.01,
         }
@@ -462,11 +470,12 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_15_of_20_bins_a_3_s_wait_and_3_missed_bins() {
+    fn the_defaults_are_15_of_20_bins_at_0_5_a_5_s_wait_and_3_missed_bins() {
         let params = Params::default();
         assert_eq!(params.agree_bins, 15);
         assert_eq!(params.window_bins, 20);
-        assert_eq!(params.wait_bins, 60);
+        assert_eq!(params.threshold, 0.5);
+        assert_eq!(params.wait_bins, 100);
         assert_eq!(params.stale_bins, 3);
         assert!(Filter::new(params, Priors::EQUAL).is_ok());
     }
@@ -550,15 +559,15 @@ mod tests {
     fn a_command_waits_out_the_waiting_period() {
         let mut filter = new_filter(Params::default());
         assert_eq!(
-            fired_on(&mut filter, repeat(frame(Intent::Right, 0.9), 200)),
-            [19, 79, 139, 199]
+            fired_on(&mut filter, repeat(frame(Intent::Right, 0.9), 300)),
+            [19, 119, 219]
         );
     }
 
     #[test]
     fn missed_bins_count_toward_the_waiting_period() {
         let mut filter = new_filter(Params::default());
-        let bins = repeat(frame(Intent::Up, 0.9), 70)
+        let bins = repeat(frame(Intent::Up, 0.9), 110)
             .chain(repeat(Bin::Missed, 2))
             .chain(repeat(frame(Intent::Up, 0.9), 20));
         // Counted by position in the stream, not by the numbers the filter
@@ -571,7 +580,7 @@ mod tests {
                 Some(position)
             })
             .collect();
-        assert_eq!(positions, [19, 79]);
+        assert_eq!(positions, [19, 119]);
     }
 
     #[test]

@@ -30,7 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
-| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; and the decoder's cross-validated probabilities on recorded data, offline. The sweep and the decoder's front end are planned |
+| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; and the sweep, which ran them through the adapter and picked the filter's defaults. The decoder's front end is planned |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -124,7 +124,9 @@ argus_governor/
 │       └── src/lib.rs
 ├── decoder/                    Python for the decoder input, run by hand and not by CI
 │   ├── cv_probabilities.py     the decoder's held-out class probabilities, offline
-│   └── test_cv_probabilities.py    its tests, on synthetic data
+│   ├── test_cv_probabilities.py    its tests, on synthetic data
+│   ├── sweep.py                the filter's parameters over a grid, through governor_input
+│   └── test_sweep.py           its tests, on synthetic data
 ├── docs/
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── inventory/
@@ -423,12 +425,12 @@ The Argus decoder's output is planned to reach the primary host as the four [ste
 
 So far there's the filter, `governor_intent`, which decides when the decoder's output counts as a command. It's fed one bin at a time, the four probabilities or a missed frame, and fires a command only when all of these hold:
 
-- one class is the most probable in at least k of the last n bins (15 of 20 to start);
-- that class's mean probability over the window is at the threshold or above (0.5 to start). Each class's probability is first divided by the decoder's prior for it and the four renormalized, so a class the decoder saw more often in training gets no head start, and "most probable" above means the same. A missed bin adds nothing to the mean;
-- at least the waiting period has passed since the last command (60 bins, 3 s at 20 bins a second);
+- one class is the most probable in at least k of the last n bins (15 of 20 by default);
+- that class's mean probability over the window is at the threshold or above (0.5 by default). Each class's probability is first divided by the decoder's prior for it and the four renormalized, so a class the decoder saw more often in training gets no head start, and "most probable" above means the same. A missed bin adds nothing to the mean;
+- at least the waiting period has passed since the last command (100 bins by default, 5 s at 20 bins a second);
 - the input isn't stale: 3 missed bins in a row clear the window, and nothing fires until it's full again.
 
-A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The starting values are placeholders until a sweep over recorded data picks them. The decoder's front end and the sweep are planned.
+A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The defaults for k, the threshold and the waiting period are the ones the [sweep](#the-sweep) picked on recorded data; the window and the stale count are starting values it didn't vary. The decoder's front end is planned.
 
 ### The adapter
 
@@ -468,6 +470,22 @@ python3 -m unittest discover -s decoder -v   # the tests, on synthetic data
 ```
 
 It refuses an output path inside the repository: the data and what's made from it are never committed. On the full session it gives 7,451 bins and 51.0% accuracy over the five folds (47.0% to 54.2% per fold), against 36.9% for always picking the most common class. That's a little under decode_test's own 53.5%, whose folds are shuffled, so a held-out bin there has neighbors 50 ms away in the training set.
+
+### The sweep
+
+`decoder/sweep.py` picks the filter's defaults. It feeds those probabilities through `governor_input --offline`, so every command it counts is one the adapter printed, with no second copy of the filter. Each fold goes through its own run, since each comes from a different model: the filter starts empty, and divides out that fold's priors, or equal priors (0.25 each, which leaves the decoder's probabilities as they are). By default the grid is k from 11 to 20 of a 20-bin window, thresholds from 0.3 to 0.7 by 0.05, and waiting periods from 20 to 100 bins by 20, each with both sets of priors: 900 settings, 4,500 runs. For each setting it reports the commands a minute, in all and by kind, and judges each command against the true labels of the 20 bins up to the one it fired on: the share in the window's majority direction, the share in the opposite direction (wrong way), the share at right angles, and the share fired where two labels tie. Beside that it gives each class's share of the commands, against its share of the labels:
+
+```bash
+cargo build --release -p governor_input
+python3 decoder/sweep.py --probabilities ~/cv_probabilities.csv            # the best for each k
+python3 decoder/sweep.py --probabilities ~/cv_probabilities.csv --all --out ~/sweep.csv
+```
+
+A run that fails, reads a different count of bins, finds a bad line or prints a line the sweep can't read stops it, rather than counting it as no commands. Its tests use a stand-in for the adapter, and two run the real one from the release build, skipped if it isn't built.
+
+The rule that picks the defaults: with the decoder's priors divided out, as the front end will give them, and at least two commands a minute, the lowest wrong-way share; on a tie, the highest share in the majority direction, then the most commands a minute, then the larger k, threshold and waiting period. On the five folds (7,451 bins, 6.2 minutes) it picks k 15, threshold 0.5 and a wait of 100 bins (5 s): 28 commands, 4.5 a minute (2.6 `real-up`, 0.5 `real-down`, 0.3 `reactive-up` and 1.1 `reactive-down`), 27 of them in the majority direction, none the wrong way, and one at right angles. The same grid with waits up to 200 bins picks the same setting. Even with the priors divided out, the commands lean to up (57% of them, against 37% of the labels) and away from right (7% against 17.5%). With equal priors the lean is far stronger: the settings the rule picks among them give 85 to 89% `real-up`, which is why the priors are divided out.
+
+These numbers come from 28 commands in six minutes of one session, so they're coarse: one command more or less moves a share by 3 to 4 points, and several settings tie on no wrong-way commands at all. The session has no rest state, so the sweep can't say how often the filter fires when nobody is reaching, and it says nothing about anyone but the monkey in the recording.
 
 ## Hardware inventory
 

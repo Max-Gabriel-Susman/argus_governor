@@ -29,7 +29,7 @@ const USAGE: &str = "usage: governor_input (--to ADDRESS | --offline) [--agree K
   --window     n: the window, in bins (default 20)
   --threshold  the winner's mean equal-prior probability must reach this
                (default 0.5)
-  --wait       the bins after a command before the next one (default 60)
+  --wait       the bins after a command before the next one (default 100)
   --stale      this many missed bins in a row clear the window (default 3)
   --tolerance  how far from 1 a frame's probabilities may sum (default 0.01)";
 
