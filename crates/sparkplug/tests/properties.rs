@@ -11,12 +11,18 @@
 //!    a born node that leaves on its own publishes its NDEATH first; every
 //!    NBIRTH carries the boot nonce and the last lease the controller took;
 //!    and a lease is applied only from an NCMD that holds all of it.
+//! 3. The decoder adapter's node, as the primary host sees it: the host
+//!    takes exactly the steps a plain model takes from everything heard so
+//!    far, only from a born node and the latest birth's run, each run's in
+//!    order, and the same NDATA again changes nothing. Its NBIRTH and its
+//!    steps read back through the wire.
 //!
 //! When a property fails, proptest shrinks the case, prints it, and saves its
 //! seed in `properties.proptest-regressions` next to this file. Commit that
 //! file: proptest runs the saved cases first, every time.
 
 use governor_sparkplug::codec::{Metric, Payload, Value};
+use governor_sparkplug::input;
 use governor_sparkplug::metrics::{self, Lease, Telemetry};
 use governor_sparkplug::session::{Action, Config, Event, Session};
 use governor_sparkplug::state::State;
@@ -539,5 +545,175 @@ proptest! {
                 prop_assert_eq!(actions.last(), Some(&Action::Disconnect));
             }
         }
+    }
+}
+
+// ---- The adapter's node, as the primary host sees it ----
+
+/// What the host hears from the adapter's node.
+#[derive(Clone, Debug)]
+enum Heard {
+    Birth { bd_seq: u8, birth: input::Birth },
+    Death { bd_seq: u8 },
+    Step(input::Step),
+}
+
+const COMMANDS: [&str; 4] = ["real-up", "real-down", "reactive-up", "reactive-down"];
+
+fn heard() -> impl Strategy<Value = Heard> {
+    // Few runs, bdSeqs and sequences, so repeats, late deaths, a run coming
+    // back and steps from another run all come up often.
+    prop_oneof![
+        1 => (0u8..4, 0u64..3, proptest::option::of(0u64..20)).prop_map(
+            |(bd_seq, run_nonce, last_sequence)| Heard::Birth {
+                bd_seq,
+                birth: input::Birth { run_nonce, last_sequence },
+            }
+        ),
+        1 => (0u8..4).prop_map(|bd_seq| Heard::Death { bd_seq }),
+        8 => (0u64..3, 0u64..25, proptest::sample::select(&COMMANDS[..])).prop_map(
+            |(run_nonce, sequence, command)| Heard::Step(input::Step {
+                run_nonce,
+                sequence,
+                command: command.into(),
+            })
+        ),
+    ]
+}
+
+/// Whether the host should take the step at `at`, worked out from
+/// everything heard before it rather than from a running state: the latest
+/// NBIRTH must not have been ended by an NDEATH with its bdSeq, the step must
+/// be from that birth's run, and its sequence must be above every sequence
+/// the births of that run declared and every step taken from it, since the
+/// run's births began (the latest birth of a different run ends them).
+fn model_takes(heard: &[Heard], taken: &[bool], at: usize) -> bool {
+    let Heard::Step(step) = &heard[at] else {
+        return false;
+    };
+    let Some(last_birth) = heard[..at]
+        .iter()
+        .rposition(|h| matches!(h, Heard::Birth { .. }))
+    else {
+        return false;
+    };
+    let Heard::Birth { bd_seq, birth } = &heard[last_birth] else {
+        unreachable!()
+    };
+    let ended = heard[last_birth..at]
+        .iter()
+        .any(|h| matches!(h, Heard::Death { bd_seq: b } if b == bd_seq));
+    if ended || step.run_nonce != birth.run_nonce {
+        return false;
+    }
+    // Where this run's births began.
+    let since = heard[..last_birth]
+        .iter()
+        .rposition(|h| matches!(h, Heard::Birth { birth: b, .. } if b.run_nonce != birth.run_nonce))
+        .map_or(0, |i| i + 1);
+    let declared = heard[since..at].iter().filter_map(|h| match h {
+        Heard::Birth { birth: b, .. } => b.last_sequence,
+        _ => None,
+    });
+    let first_birth = heard[since..at]
+        .iter()
+        .position(|h| matches!(h, Heard::Birth { .. }))
+        .map_or(at, |i| since + i);
+    let taken_before = (first_birth..at)
+        .filter(|&i| taken[i])
+        .map(|i| match &heard[i] {
+            Heard::Step(s) => s.sequence,
+            _ => unreachable!(),
+        });
+    declared
+        .chain(taken_before)
+        .max()
+        .is_none_or(|floor| step.sequence > floor)
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn the_host_takes_each_adapter_step_once_in_order(
+        heard in proptest::collection::vec(heard(), 0..MAX_EVENTS),
+    ) {
+        let mut steps = input::Steps::new();
+        let mut taken = vec![false; heard.len()];
+        // The latest birth's run, and whether it's still born.
+        let mut run: Option<u64> = None;
+        let mut born = false;
+        let mut bd = 0;
+        let mut taken_in_run: Vec<u64> = Vec::new();
+        for (at, h) in heard.iter().enumerate() {
+            match h {
+                Heard::Birth { bd_seq, birth } => {
+                    steps.birth(*bd_seq, birth);
+                    if run != Some(birth.run_nonce) {
+                        taken_in_run.clear();
+                    }
+                    run = Some(birth.run_nonce);
+                    born = true;
+                    bd = *bd_seq;
+                }
+                Heard::Death { bd_seq } => {
+                    let ended = steps.death(*bd_seq);
+                    prop_assert_eq!(ended, born && *bd_seq == bd);
+                    born &= !ended;
+                }
+                Heard::Step(step) => {
+                    let result = steps.take(step);
+                    taken[at] = result.is_ok();
+                    prop_assert_eq!(taken[at], model_takes(&heard, &taken, at), "at {}", at);
+                    match result {
+                        Ok(()) => {
+                            // Never while not born, never from another run,
+                            // and each run's steps strictly in order.
+                            prop_assert!(born);
+                            prop_assert_eq!(run, Some(step.run_nonce));
+                            prop_assert!(taken_in_run.last().is_none_or(|&l| step.sequence > l));
+                            taken_in_run.push(step.sequence);
+                            // The same NDATA again changes nothing.
+                            let mut again = steps;
+                            prop_assert!(
+                                matches!(again.take(step), Err(input::Ignored::NotNew { .. })),
+                                "a repeat of {:?} was taken",
+                                step
+                            );
+                            prop_assert_eq!(again, steps);
+                        }
+                        Err(input::Ignored::NotBorn) => prop_assert!(!born),
+                        Err(input::Ignored::OtherRun { born: b, step: s }) => {
+                            prop_assert_eq!(Some(b), run);
+                            prop_assert_eq!(s, step.run_nonce);
+                        }
+                        Err(input::Ignored::NotNew { step: s, .. }) => {
+                            prop_assert_eq!(s, step.sequence);
+                        }
+                    }
+                }
+            }
+            prop_assert_eq!(steps.is_born(), born);
+        }
+    }
+
+    #[test]
+    fn the_adapters_births_and_steps_read_back_through_the_wire(
+        run_nonce in any::<u64>(),
+        last_sequence in proptest::option::of(any::<u64>()),
+        sequence in any::<u64>(),
+        command in "[a-z-]{1,32}",
+        bd_seq in any::<u8>(),
+        seq in any::<u8>(),
+        timestamp_ms in any::<u64>(),
+    ) {
+        let birth = input::Birth { run_nonce, last_sequence };
+        let payload = Payload::decode(&input::birth(timestamp_ms, bd_seq, seq, &birth).encode()).unwrap();
+        prop_assert_eq!(input::read_birth(&payload), Some(birth));
+        prop_assert_eq!(metrics::read_bd_seq(&payload), Some(bd_seq));
+        let step = input::Step { run_nonce, sequence, command };
+        let payload = Payload::decode(&input::data(timestamp_ms, seq, &step).encode()).unwrap();
+        prop_assert_eq!(payload.seq, Some(u64::from(seq)));
+        prop_assert_eq!(input::read_step(&payload), Some(step));
     }
 }

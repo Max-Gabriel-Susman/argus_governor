@@ -51,6 +51,7 @@ pub enum DataType {
     UInt32 = 7,
     UInt64 = 8,
     Boolean = 11,
+    String = 12,
 }
 
 /// One of the site's metrics.
@@ -252,8 +253,21 @@ fn declared(name: Name, value: Option<Value>) -> Metric {
     }
 }
 
-fn bd_seq_metric(bd_seq: u8) -> Metric {
+pub(crate) fn bd_seq_metric(bd_seq: u8) -> Metric {
     declared(Name::BdSeq, Some(Value::Long(u64::from(bd_seq))))
+}
+
+/// Reads the `bdSeq` of an NBIRTH or an NDEATH, by name. For the hosts and
+/// the tests. None if it's missing, null, in the wrong field or above 255.
+pub fn read_bd_seq(payload: &Payload) -> Option<u8> {
+    let metric = payload
+        .metrics
+        .iter()
+        .find(|m| m.name.as_deref() == Some(Name::BdSeq.as_str()))?;
+    match (metric.is_null, &metric.value) {
+        (false, Some(Value::Long(v))) => u8::try_from(*v).ok(),
+        _ => None,
+    }
 }
 
 /// What an NBIRTH says about the site, beyond declaring its metrics.
@@ -685,6 +699,7 @@ mod tests {
             (DataType::UInt32, 7),
             (DataType::UInt64, 8),
             (DataType::Boolean, 11),
+            (DataType::String, 12),
         ];
         for (datatype, number) in numbers {
             assert_eq!(datatype as u32, number);
@@ -815,6 +830,49 @@ mod tests {
         assert_eq!(death.metrics[0].name.as_deref(), Some("bdSeq"));
         assert_eq!(death.metrics[0].alias, None);
         assert_eq!(death.metrics[0].datatype, Some(4));
+    }
+
+    #[test]
+    fn a_host_reads_the_bdseq_of_a_birth_or_a_death() {
+        let site = Birth {
+            boot_nonce: 1,
+            last_lease_sequence: None,
+            acked: None,
+        };
+        for bd_seq in [0, 1, 254, 255] {
+            assert_eq!(read_bd_seq(&death(bd_seq)), Some(bd_seq));
+            assert_eq!(read_bd_seq(&birth(5, bd_seq, 0, &site)), Some(bd_seq));
+        }
+        let spoiled = [
+            Payload::default(),
+            Payload {
+                metrics: vec![by_name("bdSeq", Value::Long(256))],
+                ..Payload::default()
+            },
+            Payload {
+                metrics: vec![by_name("bdSeq", Value::Int(3))],
+                ..Payload::default()
+            },
+            Payload {
+                metrics: vec![Metric {
+                    name: Some("bdSeq".into()),
+                    is_null: true,
+                    ..Metric::default()
+                }],
+                ..Payload::default()
+            },
+            Payload {
+                metrics: vec![Metric {
+                    alias: Some(0),
+                    value: Some(Value::Long(3)),
+                    ..Metric::default()
+                }],
+                ..Payload::default()
+            },
+        ];
+        for payload in spoiled {
+            assert_eq!(read_bd_seq(&payload), None, "{payload:?}");
+        }
     }
 
     #[test]
