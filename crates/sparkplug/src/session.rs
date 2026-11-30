@@ -38,7 +38,7 @@
 //!   broker publishes the will only when a connection ends uncleanly.
 
 use crate::codec::{DecodeError, Payload};
-use crate::metrics::{self, Command, Lease, Refusal, Telemetry};
+use crate::metrics::{self, Birth, Command, Lease, Refusal, Telemetry};
 use crate::state::State;
 use crate::topic::{Id, Kind, Topic};
 
@@ -49,6 +49,8 @@ pub struct Config {
     pub edge_node: Id,
     /// The host whose STATE gates the NBIRTH, if there is one.
     pub primary_host: Option<Id>,
+    /// The nonce this run drew at its start, for every NBIRTH.
+    pub boot_nonce: u64,
 }
 
 /// MQTT's delivery levels, as far as Sparkplug uses them.
@@ -145,6 +147,8 @@ pub struct Session {
     newest_state: Option<u64>,
     /// The highest sequence the host has acknowledged, for the NBIRTH.
     acked: Option<u64>,
+    /// The last lease sequence the controller accepted, for the NBIRTH.
+    last_lease_sequence: Option<u32>,
 }
 
 impl Session {
@@ -158,7 +162,15 @@ impl Session {
             phase: Phase::Down,
             newest_state: None,
             acked: None,
+            last_lease_sequence: None,
         }
+    }
+
+    /// The last lease sequence the controller accepted, which the next
+    /// NBIRTH carries. Only the controller knows whether it took a lease the
+    /// session handed on, so the gateway says, before each event.
+    pub fn set_last_lease_sequence(&mut self, sequence: Option<u32>) {
+        self.last_lease_sequence = sequence;
     }
 
     /// Whether the NBIRTH is out on the current connection, so records may
@@ -194,7 +206,17 @@ impl Session {
     fn birth(&mut self, now_ms: u64, bd_seq: u8, actions: &mut Vec<Action>) {
         actions.push(Action::Publish(Message {
             topic: self.topic(Kind::NBirth),
-            payload: metrics::birth(now_ms, bd_seq, 0, self.acked).encode(),
+            payload: metrics::birth(
+                now_ms,
+                bd_seq,
+                0,
+                &Birth {
+                    boot_nonce: self.config.boot_nonce,
+                    last_lease_sequence: self.last_lease_sequence,
+                    acked: self.acked,
+                },
+            )
+            .encode(),
             qos: QoS::AtMostOnce,
             retain: false,
         }));
@@ -356,6 +378,7 @@ mod tests {
             group: Id::new("bench").unwrap(),
             edge_node: Id::new("site-1").unwrap(),
             primary_host: primary.then(|| Id::new("host-a").unwrap()),
+            boot_nonce: 99,
         }
     }
 
@@ -618,6 +641,30 @@ mod tests {
             .find(|m| m.name.as_deref() == Some("Telemetry/Ack"))
             .unwrap();
         assert_eq!(ack_metric.value, Some(Value::Long(40)));
+    }
+
+    #[test]
+    fn each_nbirth_carries_the_boot_nonce_and_the_last_lease_accepted() {
+        let mut session = Session::new(config(true), 0);
+        session.handle(NOW, Event::Connect);
+        session.handle(NOW, Event::Connected);
+        // The first birth: no lease yet.
+        let actions = receive(&mut session, STATE, &state(true, 1));
+        let birth = metrics::read_birth(&published(&actions)[0].1).unwrap();
+        assert_eq!((birth.boot_nonce, birth.last_lease_sequence), (99, None));
+        // A rebirth after the controller took lease 5.
+        session.set_last_lease_sequence(Some(5));
+        let actions = receive(&mut session, NCMD, &rebirth());
+        let birth = metrics::read_birth(&published(&actions)[0].1).unwrap();
+        assert_eq!((birth.boot_nonce, birth.last_lease_sequence), (99, Some(5)));
+        // And on the next connection, after lease 6.
+        session.set_last_lease_sequence(Some(6));
+        session.handle(NOW, Event::ConnectionLost);
+        session.handle(NOW, Event::Connect);
+        session.handle(NOW, Event::Connected);
+        let actions = receive(&mut session, STATE, &state(true, 1));
+        let birth = metrics::read_birth(&published(&actions)[0].1).unwrap();
+        assert_eq!((birth.boot_nonce, birth.last_lease_sequence), (99, Some(6)));
     }
 
     #[test]

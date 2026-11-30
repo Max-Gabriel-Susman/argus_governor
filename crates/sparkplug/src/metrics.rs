@@ -11,6 +11,8 @@
 //! | `bdSeq` | none | Int64 | no |
 //! | `Node Control/Rebirth` | 1 | Boolean | yes: true asks for a new NBIRTH |
 //! | `Telemetry/Ack` | 2 | UInt64 | yes: the highest sequence the host has stored |
+//! | `Site/boot_nonce` | 3 | UInt64 | no: the nonce this run's leases must quote |
+//! | `Site/last_lease_sequence` | 4 | UInt32, null before the first lease | no |
 //! | `Lease/issuer` | 10 | UInt16 | yes, as part of a whole lease |
 //! | `Lease/boot_nonce` | 11 | UInt64 | yes, as part of a whole lease |
 //! | `Lease/sequence` | 12 | UInt32 | yes, as part of a whole lease |
@@ -28,6 +30,11 @@
 //!
 //! `bdSeq` goes by name alone, in the NBIRTH and the NDEATH, since a host
 //! reads the NDEATH without the NBIRTH's aliases in mind.
+//!
+//! The two `Site/` metrics are what the JSON-lines birth tells the host: the
+//! boot nonce, drawn fresh at each start, which a lease must quote to count,
+//! and the last lease sequence the site accepted, so a host that restarted
+//! numbers its leases above it. Only the NBIRTH carries them.
 
 use governor_uplink::Sample;
 
@@ -52,6 +59,8 @@ pub enum Name {
     BdSeq,
     Rebirth,
     Ack,
+    BootNonce,
+    LastLeaseSequence,
     LeaseIssuer,
     LeaseBootNonce,
     LeaseSequence,
@@ -70,10 +79,12 @@ pub enum Name {
 
 impl Name {
     /// Every metric, in the order the NBIRTH declares them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::BdSeq,
         Self::Rebirth,
         Self::Ack,
+        Self::BootNonce,
+        Self::LastLeaseSequence,
         Self::LeaseIssuer,
         Self::LeaseBootNonce,
         Self::LeaseSequence,
@@ -117,6 +128,8 @@ impl Name {
             Self::BdSeq => "bdSeq",
             Self::Rebirth => "Node Control/Rebirth",
             Self::Ack => "Telemetry/Ack",
+            Self::BootNonce => "Site/boot_nonce",
+            Self::LastLeaseSequence => "Site/last_lease_sequence",
             Self::LeaseIssuer => "Lease/issuer",
             Self::LeaseBootNonce => "Lease/boot_nonce",
             Self::LeaseSequence => "Lease/sequence",
@@ -140,6 +153,8 @@ impl Name {
             Self::BdSeq => return None,
             Self::Rebirth => 1,
             Self::Ack => 2,
+            Self::BootNonce => 3,
+            Self::LastLeaseSequence => 4,
             Self::LeaseIssuer => 10,
             Self::LeaseBootNonce => 11,
             Self::LeaseSequence => 12,
@@ -162,16 +177,21 @@ impl Name {
             Self::BdSeq => DataType::Int64,
             Self::Rebirth => DataType::Boolean,
             Self::LeaseIssuer | Self::SocPermille => DataType::UInt16,
-            Self::LeaseSequence | Self::LeaseDurationMs => DataType::UInt32,
+            Self::LastLeaseSequence | Self::LeaseSequence | Self::LeaseDurationMs => {
+                DataType::UInt32
+            }
             Self::LeaseSetpointW
             | Self::LeaseSetpointVar
             | Self::OutputW
             | Self::OutputVar
             | Self::LeaseW
             | Self::LeaseVar => DataType::Int32,
-            Self::Ack | Self::LeaseBootNonce | Self::Lost | Self::Stream | Self::Sequence => {
-                DataType::UInt64
-            }
+            Self::Ack
+            | Self::BootNonce
+            | Self::LeaseBootNonce
+            | Self::Lost
+            | Self::Stream
+            | Self::Sequence => DataType::UInt64,
         }
     }
 
@@ -236,18 +256,32 @@ fn bd_seq_metric(bd_seq: u8) -> Metric {
     declared(Name::BdSeq, Some(Value::Long(u64::from(bd_seq))))
 }
 
+/// What an NBIRTH says about the site, beyond declaring its metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Birth {
+    /// The nonce this run of the site drew at its start.
+    pub boot_nonce: u64,
+    /// The last lease sequence the site accepted, if it has accepted one.
+    pub last_lease_sequence: Option<u32>,
+    /// The highest sequence the host has acknowledged, if it has.
+    pub acked: Option<u64>,
+}
+
 /// The NBIRTH: `bdSeq`, then every other metric with its alias and
-/// datatype. The rebirth flag is false, the lease and telemetry metrics are
-/// null (the NDATA that follows carries telemetry, and a lease is the host's
-/// to send), and `Telemetry/Ack` holds the last sequence the host
-/// acknowledged, if there is one.
-pub fn birth(timestamp_ms: u64, bd_seq: u8, seq: u8, acked: Option<u64>) -> Payload {
+/// datatype. The rebirth flag is false, `Telemetry/Ack` holds the last
+/// sequence the host acknowledged, the `Site/` metrics hold the boot nonce
+/// and the last lease sequence accepted (each null if there isn't one), and
+/// the lease and telemetry metrics are null: the NDATA that follows carries
+/// telemetry, and a lease is the host's to send.
+pub fn birth(timestamp_ms: u64, bd_seq: u8, seq: u8, site: &Birth) -> Payload {
     let metrics = Name::ALL
         .into_iter()
         .map(|name| match name {
             Name::BdSeq => bd_seq_metric(bd_seq),
             Name::Rebirth => declared(name, Some(Value::Boolean(false))),
-            Name::Ack => declared(name, acked.map(Value::Long)),
+            Name::Ack => declared(name, site.acked.map(Value::Long)),
+            Name::BootNonce => declared(name, Some(Value::Long(site.boot_nonce))),
+            Name::LastLeaseSequence => declared(name, site.last_lease_sequence.map(Value::Int)),
             _ => declared(name, None),
         })
         .map(|mut metric| {
@@ -489,6 +523,62 @@ pub fn lease_command(lease: &Lease) -> Payload {
     }
 }
 
+/// The NCMD a host sends to acknowledge every record through `through`:
+/// `Telemetry/Ack` by name, with its datatype. For the stand-in host and
+/// the tests.
+pub fn ack_command(through: u64) -> Payload {
+    Payload {
+        timestamp: None,
+        metrics: vec![Metric {
+            name: Some(Name::Ack.as_str().to_owned()),
+            datatype: Some(Name::Ack.datatype() as u32),
+            value: Some(Value::Long(through)),
+            ..Metric::default()
+        }],
+        seq: None,
+    }
+}
+
+/// Reads what an NBIRTH says about the site, by name. For the stand-in host
+/// and the tests. None if the boot nonce is missing or null, or any of the
+/// three is malformed.
+pub fn read_birth(payload: &Payload) -> Option<Birth> {
+    let find = |name: Name| {
+        payload
+            .metrics
+            .iter()
+            .find(|m| m.name.as_deref() == Some(name.as_str()))
+    };
+    // A metric that may be null: Some(None) when it is.
+    let nullable = |name: Name| -> Option<Option<&Value>> {
+        let metric = find(name)?;
+        match (metric.is_null, &metric.value) {
+            (true, None) => Some(None),
+            (false, Some(value)) => Some(Some(value)),
+            _ => None,
+        }
+    };
+    let boot_nonce = match nullable(Name::BootNonce)? {
+        Some(Value::Long(v)) => *v,
+        _ => return None,
+    };
+    let last_lease_sequence = match nullable(Name::LastLeaseSequence)? {
+        None => None,
+        Some(Value::Int(v)) => Some(*v),
+        Some(_) => return None,
+    };
+    let acked = match nullable(Name::Ack)? {
+        None => None,
+        Some(Value::Long(v)) => Some(*v),
+        Some(_) => return None,
+    };
+    Some(Birth {
+        boot_nonce,
+        last_lease_sequence,
+        acked,
+    })
+}
+
 /// Reads a telemetry record back from its NDATA, by alias. For the stand-in
 /// host and the tests. None if any of the eight is missing or malformed.
 pub fn read_data(payload: &Payload) -> Option<Telemetry> {
@@ -609,9 +699,15 @@ mod tests {
         assert_eq!(writable, expected);
     }
 
+    const SITE: Birth = Birth {
+        boot_nonce: u64::MAX - 5,
+        last_lease_sequence: Some(4_000_000_000),
+        acked: Some(77),
+    };
+
     #[test]
     fn the_birth_declares_every_metric_with_its_alias_and_datatype() {
-        let birth = birth(1000, 4, 0, Some(77));
+        let birth = birth(1000, 4, 0, &SITE);
         assert_eq!((birth.timestamp, birth.seq), (Some(1000), Some(0)));
         assert_eq!(birth.metrics.len(), Name::ALL.len());
         for (metric, name) in birth.metrics.iter().zip(Name::ALL) {
@@ -625,14 +721,90 @@ mod tests {
         assert_eq!(value(0), (&Some(Value::Long(4)), false));
         assert_eq!(value(1), (&Some(Value::Boolean(false)), false));
         assert_eq!(value(2), (&Some(Value::Long(77)), false));
-        for n in 3..Name::ALL.len() {
+        assert_eq!(value(3), (&Some(Value::Long(u64::MAX - 5)), false));
+        assert_eq!(value(4), (&Some(Value::Int(4_000_000_000)), false));
+        for n in 5..Name::ALL.len() {
             assert_eq!(value(n), (&None, true), "{:?}", Name::ALL[n]);
         }
-        let unacked = super::birth(1000, 4, 0, None);
+    }
+
+    #[test]
+    fn a_birth_before_any_ack_or_lease_has_those_two_null() {
+        let first = Birth {
+            boot_nonce: 1,
+            last_lease_sequence: None,
+            acked: None,
+        };
+        let birth = birth(1000, 0, 0, &first);
+        let value = |n: usize| (&birth.metrics[n].value, birth.metrics[n].is_null);
+        assert_eq!(value(2), (&None, true), "Telemetry/Ack");
+        assert_eq!(value(3), (&Some(Value::Long(1)), false), "Site/boot_nonce");
+        assert_eq!(value(4), (&None, true), "Site/last_lease_sequence");
+    }
+
+    #[test]
+    fn a_host_reads_the_birth_back() {
+        assert_eq!(read_birth(&birth(1000, 4, 0, &SITE)), Some(SITE));
+        let first = Birth {
+            boot_nonce: 0,
+            last_lease_sequence: None,
+            acked: None,
+        };
+        assert_eq!(read_birth(&birth(1000, 4, 0, &first)), Some(first));
+        // Through the wire format too.
+        let bytes = birth(1000, 4, 0, &SITE).encode();
+        assert_eq!(read_birth(&Payload::decode(&bytes).unwrap()), Some(SITE));
+    }
+
+    #[test]
+    fn a_birth_without_a_usable_boot_nonce_cant_be_read() {
+        let spoil = |n: usize, f: &dyn Fn(&mut Metric)| {
+            let mut payload = birth(1000, 4, 0, &SITE);
+            f(&mut payload.metrics[n]);
+            read_birth(&payload)
+        };
+        // The boot nonce null, missing, in the wrong field, or null with a value.
         assert_eq!(
-            (&unacked.metrics[2].value, unacked.metrics[2].is_null),
-            (&None, true)
+            spoil(3, &|m| {
+                m.value = None;
+                m.is_null = true;
+            }),
+            None
         );
+        assert_eq!(spoil(3, &|m| m.name = Some("Site/nonce".into())), None);
+        assert_eq!(spoil(3, &|m| m.value = Some(Value::Int(5))), None);
+        assert_eq!(spoil(3, &|m| m.is_null = true), None);
+        // The other two in the wrong field, or with neither a value nor null.
+        assert_eq!(spoil(4, &|m| m.value = Some(Value::Long(5))), None);
+        assert_eq!(spoil(2, &|m| m.value = Some(Value::Int(5))), None);
+        assert_eq!(spoil(4, &|m| m.value = None), None);
+    }
+
+    #[test]
+    fn an_ack_command_reads_as_an_ack() {
+        let bytes = ack_command(12_345_678_901).encode();
+        let payload = Payload::decode(&bytes).unwrap();
+        assert_eq!(commands(&payload), [Command::Ack(12_345_678_901)]);
+        assert_eq!(payload.metrics[0].name.as_deref(), Some("Telemetry/Ack"));
+        assert_eq!(payload.metrics[0].datatype, Some(8));
+    }
+
+    #[test]
+    fn the_site_metrics_cant_be_written() {
+        for name in [Name::BootNonce, Name::LastLeaseSequence] {
+            let payload = Payload {
+                metrics: vec![Metric {
+                    name: Some(name.as_str().into()),
+                    value: Some(Value::Long(1)),
+                    ..Metric::default()
+                }],
+                ..Payload::default()
+            };
+            assert_eq!(
+                commands(&payload),
+                [Command::Refused(Refusal::NotWritable(name))]
+            );
+        }
     }
 
     #[test]
@@ -812,7 +984,7 @@ mod tests {
                 by_name("bdSeq", Value::Long(5)),
                 by_name("Node Control/Reboot", Value::Boolean(true)),
                 Metric {
-                    alias: Some(3),
+                    alias: Some(9),
                     ..Metric::default()
                 },
                 Metric::default(),
@@ -839,7 +1011,7 @@ mod tests {
                 }),
                 Command::Refused(Unknown {
                     name: None,
-                    alias: Some(3)
+                    alias: Some(9)
                 }),
                 Command::Refused(Unknown {
                     name: None,

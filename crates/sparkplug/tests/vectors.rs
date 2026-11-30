@@ -5,7 +5,7 @@
 //! what this crate encodes for it must be the same bytes.
 
 use governor_sparkplug::codec::{Metric, Payload, Value};
-use governor_sparkplug::metrics::{self, Command, Lease, Telemetry};
+use governor_sparkplug::metrics::{self, Birth, Command, Lease, Telemetry};
 use governor_uplink::Sample;
 
 const VECTORS: &str = include_str!("../vectors/payloads.txt");
@@ -51,7 +51,7 @@ fn every_vector_in_the_file_is_checked_here() {
         [
             "empty",
             "death_bdseq_200",
-            "birth_bdseq_4_acked_77",
+            "birth_bdseq_4_acked_77_lease_41",
             "data_seq_17_leased",
             "data_seq_255_replay_unleased",
             "lease_command",
@@ -74,10 +74,14 @@ fn the_death_matches() {
 
 #[test]
 fn the_birth_matches() {
-    both_ways(
-        "birth_bdseq_4_acked_77",
-        &metrics::birth(NOW, 4, 0, Some(77)),
-    );
+    let site = Birth {
+        boot_nonce: 0xFEED_FACE_CAFE_0042,
+        last_lease_sequence: Some(41),
+        acked: Some(77),
+    };
+    let payload = metrics::birth(NOW, 4, 0, &site);
+    both_ways("birth_bdseq_4_acked_77_lease_41", &payload);
+    assert_eq!(metrics::read_birth(&payload), Some(site));
 }
 
 #[test]

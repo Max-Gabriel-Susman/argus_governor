@@ -8,8 +8,9 @@
 //!    each NDEATH, published or registered as the will, is the one in the
 //!    NBIRTH before it on that connection; nothing but an NBIRTH comes first
 //!    on a connection; no NBIRTH while a configured primary host is offline;
-//!    a born node that leaves on its own publishes its NDEATH first; and a
-//!    lease is applied only from an NCMD that holds all of it.
+//!    a born node that leaves on its own publishes its NDEATH first; every
+//!    NBIRTH carries the boot nonce and the last lease the controller took;
+//!    and a lease is applied only from an NCMD that holds all of it.
 //!
 //! When a property fails, proptest shrinks the case, prints it, and saves its
 //! seed in `properties.proptest-regressions` next to this file. Commit that
@@ -425,6 +426,7 @@ fn session_config(primary: bool) -> Config {
         group: Id::new("bench").unwrap(),
         edge_node: Id::new("site-1").unwrap(),
         primary_host: primary.then(|| Id::new("host-a").unwrap()),
+        boot_nonce: 99,
     }
 }
 
@@ -442,6 +444,7 @@ proptest! {
         let mut connection = Connection::default();
         let mut last_will: Option<u64> = None;
         let mut sent = 0;
+        let mut accepted: Option<u32> = None;
         for step in &steps {
             let born_before = model.phase == Phase::Born;
             let lease_expected = model.step(step);
@@ -480,6 +483,11 @@ proptest! {
                                 prop_assert_eq!(Some(bd_seq(&payload)), connection.will);
                                 prop_assert_eq!(payload.seq, Some(0));
                                 prop_assert_eq!(actions.get(n + 1), Some(&Action::ResendUnacknowledged));
+                                // It tells the host this run's boot nonce and
+                                // the last lease the controller took.
+                                let birth = metrics::read_birth(&payload).expect("an NBIRTH the host can read");
+                                prop_assert_eq!(birth.boot_nonce, 99);
+                                prop_assert_eq!(birth.last_lease_sequence, accepted);
                                 connection.born = Some(bd_seq(&payload));
                                 connection.seq = Some(0);
                             }
@@ -513,6 +521,12 @@ proptest! {
             }
             let leases = actions.iter().filter(|a| matches!(a, Action::Lease(_))).count();
             prop_assert_eq!(leases, usize::from(lease_expected), "leases from {:?}", step);
+            // The controller takes every lease handed on, as the gateway
+            // then tells the session.
+            if let Some(Action::Lease(lease)) = actions.iter().find(|a| matches!(a, Action::Lease(_))) {
+                accepted = Some(lease.sequence);
+                session.set_last_lease_sequence(accepted);
+            }
             // A born node that leaves on its own (a shutdown, or its host
             // going offline) publishes its NDEATH first, since the broker
             // publishes the will only when a connection drops.

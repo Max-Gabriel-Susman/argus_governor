@@ -131,6 +131,8 @@ METRICS = [
     ("bdSeq", None, INT64),
     ("Node Control/Rebirth", 1, BOOLEAN),
     ("Telemetry/Ack", 2, UINT64),
+    ("Site/boot_nonce", 3, UINT64),
+    ("Site/last_lease_sequence", 4, UINT32),
     ("Lease/issuer", 10, UINT16),
     ("Lease/boot_nonce", 11, UINT64),
     ("Lease/sequence", 12, UINT32),
@@ -158,7 +160,8 @@ def vectors(Payload):
     m = p.metrics.add(name="bdSeq", datatype=INT64, long_value=200)
     out.append(("death_bdseq_200", p))
 
-    # metrics::birth(NOW, 4, 0, Some(77))
+    # metrics::birth(NOW, 4, 0, &Birth { boot_nonce: 0xFEED_FACE_CAFE_0042,
+    #     last_lease_sequence: Some(41), acked: Some(77) })
     p = Payload(timestamp=NOW, seq=0)
     for name, alias, datatype in METRICS:
         m = p.metrics.add(name=name, timestamp=NOW, datatype=datatype)
@@ -170,9 +173,13 @@ def vectors(Payload):
             m.boolean_value = False
         elif name == "Telemetry/Ack":
             m.long_value = 77
+        elif name == "Site/boot_nonce":
+            m.long_value = 0xFEEDFACECAFE0042
+        elif name == "Site/last_lease_sequence":
+            m.int_value = 41
         else:
             m.is_null = True
-    out.append(("birth_bdseq_4_acked_77", p))
+    out.append(("birth_bdseq_4_acked_77_lease_41", p))
 
     # metrics::data(NOW, 17, record), a live record with a lease.
     p = Payload(timestamp=NOW, seq=17)
@@ -200,7 +207,8 @@ def vectors(Payload):
     p = Payload()
     lease = [UINT16, 65535], [UINT64, 2**64 - 2], [UINT32, 42], \
         [INT32, bits32(-5000)], [INT32, bits32(-2200)], [UINT32, 6000]
-    for (name, _, _), (datatype, value) in zip(METRICS[3:9], lease):
+    lease_names = [name for name, _, _ in METRICS if name.startswith("Lease/")]
+    for name, (datatype, value) in zip(lease_names, lease):
         m = p.metrics.add(name=name, datatype=datatype)
         if datatype == UINT64:
             m.long_value = value
