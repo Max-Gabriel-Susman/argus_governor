@@ -26,6 +26,16 @@ The public specifications and documents this repository is written from. Nothing
 - IEEE 1547-2018, interconnection and interoperability of distributed energy resources.
 - Eclipse Sparkplug 3.0.0 specification (ISO/IEC 20237:2023).
 - IEC 61131-3, for the PLC's Structured Text.
+- OpenPLC v4's editor and runtime (Autonomy Logic), for the PLC's program and its debugger function codes.
+- Arduino Opta datasheet (AFX00001 to AFX00003) and the Opta user manual, and Mean Well's GST60A specification, for the panel in `docs/register-map.md`.
 - ISA/IEC 62443 zones and conduits, and the Purdue Enterprise Reference Architecture.
-- The Update Framework (TUF) specification.
-- OpenSSH manual pages: `sshd_config(5)`, `sshd(8)` and `ssh-keygen(1)`.
+- The Update Framework (TUF) specification: its four roles, delegations, metadata expiry and versions, for `docs/ota.md`.
+- The Uptane Standard for Design and Implementation: TUF adapted for vehicle fleets, and its split between an image repository and a director.
+- RFC 8032 (Ed25519), FIPS 180-4 (SHA-256), RFC 9110 (HTTP range requests), RFC 1952 (gzip) and the POSIX tar format, for the update bundles.
+- RAUC's and Mender's documentation, the off-the-shelf A/B updaters weighed in `docs/ota.md`.
+- The UEFI Specification's variable services and their attributes, the PXE Base Code protocol, and `BootNext`, for the node's image path; RFC 1350 (TFTP) and `dnsmasq(8)`.
+- systemd manual pages: `systemd.service(5)` (`WatchdogSec=`, `Restart=`), `sd_notify(3)`, `systemd.exec(5)` (`StateDirectory=`), `systemd.resource-control(5)` (`IPAddressAllow=`, `IPAddressDeny=`) and `systemd-timesyncd.service(8)`.
+- `apt-secure(8)` and `sources.list(5)`, and Ubuntu's archive snapshot service, for host OS updates.
+- TCG TPM 2.0 Library Specification: sealing to PCR values and quotes, for the per-site key later.
+- OpenSSH manual pages: `sshd_config(5)` (`TrustedUserCAKeys`, `AuthorizedPrincipalsFile`, `RevokedKeys`, `LogLevel`, `AuthenticationMethods`), `sshd(8)` (the authorized_keys options `restrict`, `pty`, `port-forwarding` and `permitopen`, and `@cert-authority` in known_hosts), `ssh(1)` and `ssh_config(5)` (`-R`, `ProxyJump`, `ExitOnForwardFailure`, `ServerAliveInterval`) and `ssh-keygen(1)` (certificates, and key revocation lists); the OpenSSH 9.2 release notes (`ChannelTimeout`).
+- autossh's documentation, and WireGuard's, the alternative weighed in `docs/remote-access.md`.

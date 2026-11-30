@@ -31,12 +31,13 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
+| Specs | Over-the-air updates, remote access with its threat model, and the PLC's trip, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md), [docs/remote-access.md](docs/remote-access.md) and [docs/register-map.md](docs/register-map.md). Nothing in them is built, and the decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are proposals with their alternatives |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
 
-Next: the first boot on the box when it arrives, and specs for over-the-air updates and remote access. After that, site control moves from the gateway to the node, over a serial cable.
+Next: the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
 
 ## Target hardware
 
@@ -134,7 +135,10 @@ argus_governor/
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── inventory/
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
-│   └── references.md           public specifications and documents the code follows
+│   ├── ota.md                  over-the-air updates: the specification, planned
+│   ├── references.md           public specifications and documents the code follows
+│   ├── register-map.md         the register map, starting with the PLC's trip, planned
+│   └── remote-access.md        remote access and the threat model: the specification, planned
 ├── scripts/
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
@@ -258,10 +262,12 @@ CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container 
 
 ## State machines
 
-Each is written out as a table beside the code it describes, and checked against that code:
+Each is written out as a table: the built ones beside the code they describe, and checked against it, and the planned ones in their specifications, for the code to follow:
 
 - [The lease](#the-leases-states): `NeverHeld`, `Valid` and `Lapsed`, in `governor_core::lease`.
 - [The link to the primary host](#the-links-states): connecting, sending the birth, streaming and backing off, in `crates/gateway/src/link.rs`.
+- [An update](docs/ota.md#the-updates-states), planned: from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state.
+- [The PLC's trip](docs/register-map.md#its-states), planned: tripped, starting, running and stopping, to be written in Structured Text as a CASE over an explicit state.
 
 ## Leases and limits
 

@@ -1,0 +1,121 @@
+# Over-the-air updates
+
+**Planned. Nothing in this document is built.** It's the specification the updater (milestone 4c) and the node's update path (milestone 6) will be built to, written first so it can be reviewed first. Three decisions are open, each written below as a proposal with the alternatives beside it: the bundle format and signature scheme, the node's image path, and how the host OS is updated. Numbers marked "to start" are starting points, to be set by the update drill.
+
+## What it promises
+
+- **The site asks; nothing is pushed.** The updater polls the update server over HTTPS, on a connection the site opens, like every other connection the site has. A Sparkplug command may say an update is waiting, but the artifact always comes over HTTPS.
+- **Nothing unsigned runs.** Every artifact is checked against signed metadata before it's installed, and metadata that has expired is refused, so a server that's been frozen or rolled back can't keep a site on an old release.
+- **A bad release undoes itself.** Each part has two slots. A new release goes into the inactive one and runs on trial, and unless it passes its health check before a deadline, the updater switches back to the slot that worked.
+- **No going back to a known hole.** Each bundle carries a security version, and a device refuses a bundle below the lowest it has confirmed. The one exception is the automatic fallback to the previous slot during a trial.
+- **A canary goes first.** Sites are in rollout rings, and a release reaches the next ring only after the one before it has run it.
+- **A bad link costs time, not a restart.** Downloads resume where they stopped.
+- **The protective limits never wait on an update.** The lease timeout and the local limits work the same during an update as at any other time. An update can cost the site its output for a while, never its limits.
+
+## The parts
+
+| Part | Where | Its two slots |
+| --- | --- | --- |
+| The gateway, `governor_gateway` | the Level 3 host | two application directories, switched by renaming a symlink |
+| The node's kernel | served by the Level 3 host, run on the box | two kernel images on the Level 3 host, one served at a time (proposal 2) |
+| The updater, `governor_updater` | the Level 3 host | the host OS channel, keeping the previous version |
+| The host OS (Ubuntu 22.04) | the Level 3 host | none: a tested snapshot of the archive (proposal 3) |
+
+The updater is a separate process from the gateway, under its own systemd unit, so a broken gateway can't stop its own rollback. It keeps its state in its own state directory, written the way the gateway's store promises are written: to a temporary file, synced, renamed over the old one, and the directory synced.
+
+## Proposal 1: the bundle format and the signature scheme
+
+**Proposed: TUF metadata signed with Ed25519, over plain bundles.**
+
+A bundle is a gzip-compressed tar archive with a `bundle.json` at its head: the part it's for, its version, its security version, the store layouts it reads and the one it writes (for the gateway), and each file with its length and SHA-256. The bundle carries no signature of its own. Its authenticity comes from The Update Framework's metadata, which lists every bundle by length and SHA-256 hash, with the security version again as a custom field.
+
+TUF's four roles, each with its own keys:
+
+- **root** signs the keys of the other three. Its key is offline and used only to rotate keys. Devices ship with the root metadata and follow its versions forward, one at a time.
+- **targets** signs the list of bundles: the release key. It's kept off the update server and used once per release, on the build machine (`cargo xtask` gains the command that builds and signs a bundle).
+- **snapshot** signs the versions of every targets file, so a server can't mix an old list with a new one.
+- **timestamp** signs the current snapshot and expires within a day, so a frozen server is noticed within a day.
+
+The rollout rings go in a role delegated by targets, `rollout`, with an online key on the update server. It says which version each ring should run, and it can name only bundles the targets role has signed. That's Uptane's split between the image repository and the director, reduced to one repository: losing the online keys lets an attacker hold sites back for as long as the metadata they hold stays fresh, or pick among real releases at or above each site's security version, but never install anything the release key didn't sign.
+
+Signatures are Ed25519 (RFC 8032), hashes SHA-256 (FIPS 180-4). The node's kernel also carries a detached Ed25519 signature of its own, made with a separate node release key, because the node's loader runs before any network or clock and can't check TUF metadata (proposal 2).
+
+Checking metadata needs the wall clock, which the leases never do. The Level 3 host keeps it with systemd-timesyncd. A clock far enough off makes the updater refuse fresh metadata, or accept metadata that should have expired; the first fails closed (no updates until the clock is right), and the second is bounded by the snapshot and targets versions, which never go backwards.
+
+Alternatives:
+
+- **A detached signature per bundle, and nothing else** (signify or minisign style, Ed25519). The least code. But nothing expires, so a server or a mirror can replay an old, validly signed manifest forever, and a stolen signing key can't be rotated without reinstalling every device.
+- **RAUC bundles**: a squashfs image with a CMS signature over X.509 certificates, with slot handling and boot loader integration built in. Mature, but built around whole-filesystem slots. The gateway's slots are two directories, and CMS and X.509 bring an OpenSSL dependency and a certificate hierarchy that TUF's key list doesn't need. RAUC has no server or freshness of its own: it would still need something like TUF in front of it.
+- **Mender**: a client, a server and signed artifacts, with A/B root filesystems. It brings its own server and device management, which overlap with the Sparkplug host this project already plans, and the same whole-filesystem slots.
+- **Uptane in full**: TUF adapted for vehicle fleets, with a director repository that tells each vehicle what to install. The rollout role above borrows its split. A second repository with its own root is more than one fleet of gateways needs.
+
+## Proposal 2: the node's image path and its A/B
+
+**Proposed: netboot from the Level 3 host, with the two slots kept there.**
+
+The box has no disk in the main configuration. Its firmware boots over PXE from the Level 3 host, on a direct cable to its first I210 with DHCP and TFTP served on that one adapter only. What it fetches is a small loader, which changes rarely. From milestone 6, when the kernel is split from the loader again, the loader fetches the kernel and its detached signature over the same TFTP server, through the firmware's network stack while boot services are still up, checks the signature against the node release key built into the loader, checks the kernel's security version against the lowest it has confirmed, and only then exits boot services and jumps.
+
+The two slots are two kernels on the Level 3 host, and the TFTP root serves one of them, through a symlink switched by rename. The updater runs the trial: it switches the symlink, asks the node to restart over the serial link (a register the node serves, planned with milestone 5's register map), and waits for the node to report the new kernel's version and good health over the same link. If that doesn't come within the deadline, it switches the symlink back and asks again. A kernel that hangs before it can serve the link is reset by the Super I/O's watchdog, which the loader arms before it jumps, and boots whatever the symlink serves by then.
+
+The lowest confirmed security version lives in a UEFI variable the loader keeps, with boot-services access only, so nothing running after the handoff can lower it. The updater marks a kernel confirmed by writing a file beside it in the slot. On its next boot the loader raises the variable to that kernel's security version. Faking that file can only raise the floor to a real release's version, which blocks a fallback but runs nothing unsigned.
+
+What it costs: the node can't boot while the Level 3 host is down. The node only runs on leases, which come through the gateway on that host, so a node without the host would hold its output at 0 W either way. Until Secure Boot runs on our own keys, anyone who can plug into the direct cable can serve a loader of their own, and the loader's checks, the floor included, are only as strong as that cable's isolation.
+
+Alternatives:
+
+- **A loader on local media choosing between two kernels by a boot counter.** The loader keeps the counter in a UEFI variable while boot services are up, tries the new kernel a set number of times, and falls back. It works without the Level 3 host, but the box needs storage (a USB stick, or the M.2 slot), which the main configuration does without, and the kernels still have to get there: over TFTP, which is proposal 2 with extra steps, or written by something on the box.
+- **UEFI `BootNext`** with two boot entries. The firmware does the fallback, but the kernel has to confirm a boot by calling `SetVariable` as a runtime service, which needs runtime services mapped after the handoff and trusts two firmware implementations (OVMF and the box's AMI) to agree.
+- **The KVM option**: the node as a guest, with two disk images on the host. The simplest A/B, but it puts Ubuntu under the node, which the main configuration avoids.
+
+## Proposal 3: how the host OS is updated
+
+**Proposed: apt, pinned to a tested snapshot of the Ubuntu archive, as its own channel.**
+
+The Level 3 host's sources point at a dated snapshot of the Ubuntu archive. A new snapshot date is tested on the bench (the CI checks and the outage drill on a host running it), then published as a TUF target, so the fleet moves to it ring by ring, through the same rollout as the gateway. apt checks the archive's own signatures as it always does. Host OS updates never ride in a gateway bundle and never happen during a gateway trial. The updater itself is a package in this channel, and its unit falls back to the previous version's binary, kept beside it, if the new one fails to start.
+
+What it costs: apt has no rollback. A package update that breaks the host is undone by publishing the previous snapshot, which apt may not be able to downgrade to cleanly. That's acceptable while the fleet is the bench and a handful of sites, and the reason to move to an image-based OS later.
+
+Alternatives:
+
+- **An image-based OS**: two root filesystems, switched by RAUC or Mender, or Ubuntu Core's transactional snap updates. Real rollback for the whole host, at the price of a different way to build and run the host, and of partitioning every site's disk for two roots.
+- **unattended-upgrades from the live archive.** Security fixes arrive within a day, untested, on every site at once: no canary.
+
+## The update's states
+
+The same lifecycle for the gateway and the node's kernel; where they differ, the row says. The "Power is lost" column is about the Level 3 host, where the updater runs, and says where the update is when the host comes back. The node losing power only restarts the node: it boots whatever the TFTP symlink serves at that moment, and a trial goes on counting toward its deadline.
+
+| State | Event | Next state | Power is lost |
+| --- | --- | --- | --- |
+| Idle: the active slot confirmed, polling every 15 minutes to start | fresh metadata assigns this site's ring a version above the active one | Downloading | comes back Idle on the active slot |
+| | metadata expired, or signed by the wrong keys | Idle, logged and reported | |
+| Downloading: HTTP range requests into a partial file in the updater's state directory | the length in the metadata reached | Verifying | comes back Downloading, and resumes from the partial file's length |
+| | the server or the link fails | Downloading, after a backoff with jitter | |
+| Verifying: the length and SHA-256 against the targets metadata, the security version against the floor; for the node, the kernel's own Ed25519 signature too | all match | Installing | comes back Verifying, from the start |
+| | anything doesn't match | Idle; the file is deleted, and the version is marked bad | |
+| Installing: unpacking into the inactive slot, syncing, then recording the slot as installed | the slot recorded | Switching, when the ring's maintenance window opens | comes back Installing, and starts over: the inactive slot is never in use |
+| Switching. Gateway: stop the gateway, rename the symlink to the new slot, start it. Node: rename the TFTP symlink, ask the node to restart | the switch done | Trial, the deadline starting | the symlink names the old slot or the new one, never neither: comes back RollingBack, which is safe from either |
+| Trial. Gateway: within 10 minutes (to start), it must tell systemd it's ready, keep its watchdog fed, reach the link's streaming state and have records acknowledged, and then hold all of that for 2 minutes. Node: within 3 minutes, it must report the new kernel's version and good health over the serial link, then hold it for 2 minutes | the health check passes | Confirmed | comes back RollingBack: a trial that was cut short can't be judged |
+| | the deadline passes, or the gateway is restarted by systemd more than twice | RollingBack | |
+| Confirmed: the floor raised to the new security version (for the node, on its next boot), the new slot recorded as active | recorded | Idle | comes back Idle on the new slot |
+| RollingBack: the symlink back to the old slot; the gateway restarted, or the node asked to restart | the old slot runs and is healthy | Idle on the old slot, and the failure is reported upward. The new version is marked bad and never tried again, unless a power cut caused the rollback: then it's tried again in the next window | comes back RollingBack, which is safe to repeat |
+
+## What an update costs the site
+
+Until milestone 5 the gateway is also the site's controller, so switching the gateway is a restart: a new boot nonce, no lease, and the output from 0 W again until the host sends a lease quoting it. That's why the switch waits for a maintenance window. From milestone 5 the node holds the lease, and a gateway restart costs nothing as long as the host's renewals reach the node within the lease's duration (10 s at most). Switching the node's kernel is a restart of the node, which starts at 0 W under a new boot nonce.
+
+## The gateway's store across a rollback
+
+The gateway's telemetry store has a layout version, and a gateway refuses a store from a later layout rather than misread it. A trial that upgraded the store would leave the old slot unable to open it. Restoring a copy of the store from before the trial is no answer: it would bring back sequence numbers the trial had already used for other samples, which the host would drop as duplicates, and lose the trial's unacknowledged samples.
+
+So a release that changes the layout goes out in two steps: first a release that can read the new layout but still writes the old one, then, once that one is confirmed everywhere, the release that writes the new layout. Rollback only ever goes to the previous slot, and the previous slot can read what the trial wrote. `bundle.json` lists the layouts each release reads and writes, and the updater refuses a bundle whose written layout the active slot can't read.
+
+## Keys
+
+- An offline root key, kept off every networked machine.
+- Under it, separately: the release keys (TUF's targets role, and the node release key) on the build machine, the online keys (snapshot, timestamp and rollout) on the update server, and the certificate authority for the sites' TLS identities (milestone 4b), so losing one never costs the others.
+- Devices pin the root metadata, and through it the release keys. The node's loader pins the node release key.
+- Each site's own key is a file in the updater's state directory until it moves into the TPM, sealed to expected PCR values. A measurement counts only when something checks it: a sealed key, or a remote attestation quote.
+
+## The drill
+
+`scripts/update-drill.sh`, planned with milestone 4c, PASS or FAIL: a bundle with a bad signature is refused; a bundle below the security floor is refused; expired metadata is refused; a download killed part way resumes; a release that fails its health check rolls back; and with two gateway instances standing in for two sites, the canary updates first. The node's half follows with milestone 6.
