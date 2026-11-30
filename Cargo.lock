@@ -314,6 +314,16 @@ name = "governor_proto"
 version = "0.1.0"
 
 [[package]]
+name = "governor_sparkplug"
+version = "0.1.0"
+dependencies = [
+ "governor_uplink",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "governor_uplink"
 version = "0.1.0"
 dependencies = [

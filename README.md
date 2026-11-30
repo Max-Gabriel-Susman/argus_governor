@@ -30,6 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
+| Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Started: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime, the site's metrics, and the session as a state machine, all with unit and property tests. Nothing uses it yet: the gateway still talks JSON lines |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
 | Specs | Over-the-air updates, remote access with its threat model, and the PLC's trip, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md), [docs/remote-access.md](docs/remote-access.md) and [docs/register-map.md](docs/register-map.md). Nothing in them is built, and the decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are proposals with their alternatives |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
@@ -121,6 +122,20 @@ argus_governor/
 │   │           └── uart16550.rs    SerialPort over a 16550, and the COM port probe
 │   ├── proto/                  governor_proto: BootInfo, what the loader hands on
 │   │   └── src/lib.rs
+│   ├── sparkplug/              governor_sparkplug: the Sparkplug B rules, without I/O
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── codec.rs            the parts of Sparkplug's protobuf payload the site uses
+│   │   │   ├── metrics.rs          the site's metrics, its NBIRTH, NDATA and NDEATH, and NCMD's commands
+│   │   │   ├── session.rs          the session rules: events in, actions out
+│   │   │   ├── state.rs            the primary host's STATE payload
+│   │   │   └── topic.rs            the Sparkplug B namespace and the STATE topic
+│   │   ├── tests/
+│   │   │   ├── properties.rs       property tests for the codec and the session
+│   │   │   └── vectors.rs          the codec against payloads from Google's protobuf runtime
+│   │   └── vectors/
+│   │       ├── make_vectors.py     makes those payloads, in Python
+│   │       └── payloads.txt        the payloads, in hex
 │   └── uplink/                 governor_uplink: the messages between the site and the host
 │       └── src/lib.rs
 ├── decoder/                    Python for the decoder input, run by hand and not by CI
@@ -247,7 +262,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel, the core and the decoder input's filter for bare metal;
-3. the tests: the unit tests, and the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, and the decoder input's filter and adapter;
+3. the tests: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, and the Sparkplug rules, and the Sparkplug codec against its payload vectors;
 4. both images, debug and release;
 5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -266,6 +281,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 
 - [The lease](#the-leases-states): `NeverHeld`, `Valid` and `Lapsed`, in `governor_core::lease`.
 - [The link to the primary host](#the-links-states): connecting, sending the birth, streaming and backing off, in `crates/gateway/src/link.rs`.
+- [The Sparkplug session](#the-sparkplug-sessions-states): down, connecting, waiting for the host and born, in `crates/sparkplug/src/session.rs`. Nothing runs it yet.
 - [An update](docs/ota.md#the-updates-states), planned: from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state.
 - [The PLC's trip](docs/register-map.md#its-states), planned: tripped, starting, running and stopping, to be written in Structured Text as a CASE over an explicit state.
 
@@ -322,7 +338,9 @@ The [decoder input's filter](docs/argus-input.md#the-filter) has five, in `crate
 
 Its [adapter](docs/argus-input.md#the-adapter) has two, in `crates/input/tests/properties.rs`, run offline: 1,000 random sets of parameters and priors, each with an input of frame lines leaning toward one class (some with numbers the filter refuses, such as NaN or a negative), `missed` lines, and bad lines, most of them frame lines spoiled so they'd vote if they were taken. Every line after the priors must be one bin, a bad line counting as a missed one, and the adapter must print exactly what the filter fires on those bins, to the bit, and report each bad line once by its number. An input with no frame lines must never fire, however its bad lines lean.
 
-When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions` or `crates/input/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+The [Sparkplug rules](#sparkplug-b) have five, in `crates/sparkplug/tests/properties.rs`, 1,000 cases each. For the codec: any payload reads back as itself; fields it doesn't use, mixed in anywhere at random, change nothing; and no input, random bytes or a good payload cut short and with bytes flipped, makes it panic. For the session: random sequences of up to 120 events (connections opening, coming up and dropping, the primary host's STATE going online and offline with timestamps that sometimes go backwards, rebirths, whole leases and parts of leases, acks, runs of up to 600 records, shutdowns, and payloads that aren't one), with and without a primary host, run beside a plain model of its phases. After every event the session must agree with the model on whether it's born, and: seq goes up by one, mod 256, across the NBIRTH and the NDATA after it; each connection's bdSeq is one up from the last, and the bdSeq in its will, in its NBIRTH and in any NDEATH it publishes is the same; nothing but an NBIRTH comes first on a connection, and a replay follows every NBIRTH; no NBIRTH while a configured primary host is offline; a born node that leaves on its own publishes its NDEATH first; and a lease is applied when, and only when, a born node gets an NCMD that holds all of it.
+
+When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions`, `crates/input/tests/properties.proptest-regressions` or `crates/sparkplug/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
 
 ## The gateway
 
@@ -427,6 +445,34 @@ outage-drill: PASS, in 59 s; the logs are in target/drill
 Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, the output never drops below 3000 W, and the reactive output stays at exactly 1500 var. CI doesn't run that yet, since strace in CI's container is untested.
 
 The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway; that waits for a battery simulator of its own. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
+
+## Sparkplug B
+
+Milestone 4b makes the gateway a Sparkplug B edge node: it publishes its birth, its telemetry and its death to an MQTT broker, and the primary host sends it leases and acknowledgments as commands. `governor_sparkplug` holds the rules that need no socket, the way the core holds the lease rules, so they can be tested on their own; the gateway will drive it. Nothing uses it yet, and the gateway still talks JSON lines. The rules come from the Eclipse Sparkplug 3.0.0 specification.
+
+- Topics: the site's messages go under `spBv1.0/<group>/<type>/<edge node>`, for NBIRTH, NDATA, NDEATH and NCMD, and the primary host announces itself on `spBv1.0/STATE/<host id>` with a JSON payload, `{"online": true, "timestamp": 1764500000000}`.
+- The payload: a protobuf encoder and decoder, written by hand, for the parts of Sparkplug's `Payload` message the site uses: the payload's timestamp, metrics and seq, and each metric's name, alias, timestamp, datatype, `is_historical` and `is_null` flags, and an integer, boolean or string value. Fields it doesn't use are skipped, and input that isn't protobuf is an error, never a panic. `crates/sparkplug/vectors/payloads.txt` holds nine payloads serialized by Google's protobuf runtime for Python from the Sparkplug schema, made by `make_vectors.py` beside it; a test decodes each one and checks that the crate encodes the same bytes.
+- The metrics: the NBIRTH declares each one with its name, alias and datatype, and NDATA sends telemetry by alias. `bdSeq` (Int64); `Node Control/Rebirth` (Boolean), which the host writes true to ask for a new NBIRTH; `Telemetry/Ack` (UInt64), which the host writes with the highest sequence it has stored; the lease, as six writable metrics with the JSON-lines lease's fields (`Lease/issuer`, `Lease/boot_nonce`, `Lease/sequence`, `Lease/setpoint_w`, `Lease/setpoint_var` and `Lease/duration_ms`); and each telemetry record as eight (`Telemetry/output_w`, `output_var`, `soc_permille`, `lease_w` and `lease_var`, null without a lease, `lost`, `stream` and `sequence`), stamped with the time the sample was taken. The aliases are in `crates/sparkplug/src/metrics.rs`.
+- A lease is applied only when all six of its metrics come in one NCMD, each once and each with a good value. Part of a lease is refused whole, never applied in part.
+
+### The Sparkplug session's states
+
+`Session`, in `crates/sparkplug/src/session.rs`, takes events in and hands actions out:
+
+| Phase | Event | Actions | Next phase |
+| --- | --- | --- | --- |
+| any | about to connect | connect with the will: an NDEATH with the next bdSeq, which then goes up by one | Connecting |
+| Connecting | connected, no primary host | subscribe to NCMD, publish the NBIRTH, send everything unacknowledged again | Born |
+| Connecting | connected, with a primary host | subscribe to NCMD and the host's STATE | Waiting for the host |
+| Waiting for the host | the host's STATE says online | publish the NBIRTH, send everything unacknowledged again | Born |
+| Born | a record to send | publish it as NDATA, seq one up | Born |
+| Born | an NCMD | apply a whole lease, take an ack, or rebirth: a new NBIRTH with seq 0 | Born |
+| Born | the host's STATE says offline | publish the NDEATH, disconnect | Down |
+| Born | a shutdown | publish the NDEATH, disconnect | Down |
+| Connecting, or waiting | a shutdown | disconnect | Down |
+| any | the connection drops | none: the broker publishes the will | Down |
+
+bdSeq and seq both run 0 to 255. The will and the NBIRTH on one connection carry the same bdSeq, so the host can tell which birth a death ends, and a rebirth keeps it. The NBIRTH has seq 0, each NDATA one more, and the NDEATH none. A STATE with an older timestamp than one already seen is ignored. Commands count only while the node is born. Records go up only while it's born, so while the host is offline they stay in the store, and after every NBIRTH everything unacknowledged goes out again, oldest first, flagged `is_historical`, with the timestamps it was taken at.
 
 ## The decoder input
 

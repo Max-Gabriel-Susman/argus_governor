@@ -1,0 +1,867 @@
+//! The site's metrics: their names, aliases and datatypes, the payloads that
+//! carry them, and what an NCMD asks for.
+//!
+//! The NBIRTH declares every metric with its name, alias and datatype. NDATA
+//! then sends telemetry by alias alone, without the datatype, as Sparkplug
+//! 3.0 recommends. An NCMD may name a metric or give its alias, and may leave
+//! its datatype out; if it gives one, it must be the metric's.
+//!
+//! | Metric | Alias | Datatype | Written by the host |
+//! | --- | --- | --- | --- |
+//! | `bdSeq` | none | Int64 | no |
+//! | `Node Control/Rebirth` | 1 | Boolean | yes: true asks for a new NBIRTH |
+//! | `Telemetry/Ack` | 2 | UInt64 | yes: the highest sequence the host has stored |
+//! | `Lease/issuer` | 10 | UInt16 | yes, as part of a whole lease |
+//! | `Lease/boot_nonce` | 11 | UInt64 | yes, as part of a whole lease |
+//! | `Lease/sequence` | 12 | UInt32 | yes, as part of a whole lease |
+//! | `Lease/setpoint_w` | 13 | Int32 | yes, as part of a whole lease |
+//! | `Lease/setpoint_var` | 14 | Int32 | yes, as part of a whole lease |
+//! | `Lease/duration_ms` | 15 | UInt32 | yes, as part of a whole lease |
+//! | `Telemetry/output_w` | 20 | Int32 | no |
+//! | `Telemetry/output_var` | 21 | Int32 | no |
+//! | `Telemetry/soc_permille` | 22 | UInt16 | no |
+//! | `Telemetry/lease_w` | 23 | Int32, null without a lease | no |
+//! | `Telemetry/lease_var` | 24 | Int32, null without a lease | no |
+//! | `Telemetry/lost` | 25 | UInt64 | no |
+//! | `Telemetry/stream` | 26 | UInt64 | no |
+//! | `Telemetry/sequence` | 27 | UInt64 | no |
+//!
+//! `bdSeq` goes by name alone, in the NBIRTH and the NDEATH, since a host
+//! reads the NDEATH without the NBIRTH's aliases in mind.
+
+use governor_uplink::Sample;
+
+use crate::codec::{Metric, Payload, Value};
+
+/// The Sparkplug datatypes this crate uses, by their numbers in the
+/// specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DataType {
+    Int32 = 3,
+    Int64 = 4,
+    UInt16 = 6,
+    UInt32 = 7,
+    UInt64 = 8,
+    Boolean = 11,
+}
+
+/// One of the site's metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Name {
+    BdSeq,
+    Rebirth,
+    Ack,
+    LeaseIssuer,
+    LeaseBootNonce,
+    LeaseSequence,
+    LeaseSetpointW,
+    LeaseSetpointVar,
+    LeaseDurationMs,
+    OutputW,
+    OutputVar,
+    SocPermille,
+    LeaseW,
+    LeaseVar,
+    Lost,
+    Stream,
+    Sequence,
+}
+
+impl Name {
+    /// Every metric, in the order the NBIRTH declares them.
+    pub const ALL: [Self; 17] = [
+        Self::BdSeq,
+        Self::Rebirth,
+        Self::Ack,
+        Self::LeaseIssuer,
+        Self::LeaseBootNonce,
+        Self::LeaseSequence,
+        Self::LeaseSetpointW,
+        Self::LeaseSetpointVar,
+        Self::LeaseDurationMs,
+        Self::OutputW,
+        Self::OutputVar,
+        Self::SocPermille,
+        Self::LeaseW,
+        Self::LeaseVar,
+        Self::Lost,
+        Self::Stream,
+        Self::Sequence,
+    ];
+
+    /// The six that make up a lease, in the JSON-lines lease's order.
+    pub const LEASE: [Self; 6] = [
+        Self::LeaseIssuer,
+        Self::LeaseBootNonce,
+        Self::LeaseSequence,
+        Self::LeaseSetpointW,
+        Self::LeaseSetpointVar,
+        Self::LeaseDurationMs,
+    ];
+
+    /// The eight in each telemetry record's NDATA.
+    pub const TELEMETRY: [Self; 8] = [
+        Self::OutputW,
+        Self::OutputVar,
+        Self::SocPermille,
+        Self::LeaseW,
+        Self::LeaseVar,
+        Self::Lost,
+        Self::Stream,
+        Self::Sequence,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BdSeq => "bdSeq",
+            Self::Rebirth => "Node Control/Rebirth",
+            Self::Ack => "Telemetry/Ack",
+            Self::LeaseIssuer => "Lease/issuer",
+            Self::LeaseBootNonce => "Lease/boot_nonce",
+            Self::LeaseSequence => "Lease/sequence",
+            Self::LeaseSetpointW => "Lease/setpoint_w",
+            Self::LeaseSetpointVar => "Lease/setpoint_var",
+            Self::LeaseDurationMs => "Lease/duration_ms",
+            Self::OutputW => "Telemetry/output_w",
+            Self::OutputVar => "Telemetry/output_var",
+            Self::SocPermille => "Telemetry/soc_permille",
+            Self::LeaseW => "Telemetry/lease_w",
+            Self::LeaseVar => "Telemetry/lease_var",
+            Self::Lost => "Telemetry/lost",
+            Self::Stream => "Telemetry/stream",
+            Self::Sequence => "Telemetry/sequence",
+        }
+    }
+
+    /// The alias the NBIRTH gives it. `bdSeq` has none.
+    pub fn alias(self) -> Option<u64> {
+        Some(match self {
+            Self::BdSeq => return None,
+            Self::Rebirth => 1,
+            Self::Ack => 2,
+            Self::LeaseIssuer => 10,
+            Self::LeaseBootNonce => 11,
+            Self::LeaseSequence => 12,
+            Self::LeaseSetpointW => 13,
+            Self::LeaseSetpointVar => 14,
+            Self::LeaseDurationMs => 15,
+            Self::OutputW => 20,
+            Self::OutputVar => 21,
+            Self::SocPermille => 22,
+            Self::LeaseW => 23,
+            Self::LeaseVar => 24,
+            Self::Lost => 25,
+            Self::Stream => 26,
+            Self::Sequence => 27,
+        })
+    }
+
+    pub fn datatype(self) -> DataType {
+        match self {
+            Self::BdSeq => DataType::Int64,
+            Self::Rebirth => DataType::Boolean,
+            Self::LeaseIssuer | Self::SocPermille => DataType::UInt16,
+            Self::LeaseSequence | Self::LeaseDurationMs => DataType::UInt32,
+            Self::LeaseSetpointW
+            | Self::LeaseSetpointVar
+            | Self::OutputW
+            | Self::OutputVar
+            | Self::LeaseW
+            | Self::LeaseVar => DataType::Int32,
+            Self::Ack | Self::LeaseBootNonce | Self::Lost | Self::Stream | Self::Sequence => {
+                DataType::UInt64
+            }
+        }
+    }
+
+    /// Whether the host may write it in an NCMD.
+    pub fn writable(self) -> bool {
+        matches!(self, Self::Rebirth | Self::Ack) || Self::LEASE.contains(&self)
+    }
+
+    fn by_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|n| n.as_str() == name)
+    }
+
+    fn by_alias(alias: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|n| n.alias() == Some(alias))
+    }
+}
+
+/// A lease from the primary host: the same fields as the JSON-lines lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub issuer: u16,
+    pub boot_nonce: u64,
+    pub sequence: u32,
+    pub setpoint_w: i32,
+    pub setpoint_var: i32,
+    pub duration_ms: u32,
+}
+
+/// One telemetry record on its way up: the JSON-lines link's `Telemetry`
+/// message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Telemetry {
+    pub stream: u64,
+    pub sequence: u64,
+    /// May have gone out before: sent with `is_historical`.
+    pub replay: bool,
+    pub lost: u64,
+    pub sample: Sample,
+}
+
+fn int32(value: i32) -> Value {
+    Value::Int(value as u32)
+}
+
+fn uint16(value: u16) -> Value {
+    Value::Int(u32::from(value))
+}
+
+/// A metric declared in full: name, alias and datatype.
+fn declared(name: Name, value: Option<Value>) -> Metric {
+    Metric {
+        name: Some(name.as_str().to_owned()),
+        alias: name.alias(),
+        datatype: Some(name.datatype() as u32),
+        is_null: value.is_none(),
+        value,
+        ..Metric::default()
+    }
+}
+
+fn bd_seq_metric(bd_seq: u8) -> Metric {
+    declared(Name::BdSeq, Some(Value::Long(u64::from(bd_seq))))
+}
+
+/// The NBIRTH: `bdSeq`, then every other metric with its alias and
+/// datatype. The rebirth flag is false, the lease and telemetry metrics are
+/// null (the NDATA that follows carries telemetry, and a lease is the host's
+/// to send), and `Telemetry/Ack` holds the last sequence the host
+/// acknowledged, if there is one.
+pub fn birth(timestamp_ms: u64, bd_seq: u8, seq: u8, acked: Option<u64>) -> Payload {
+    let metrics = Name::ALL
+        .into_iter()
+        .map(|name| match name {
+            Name::BdSeq => bd_seq_metric(bd_seq),
+            Name::Rebirth => declared(name, Some(Value::Boolean(false))),
+            Name::Ack => declared(name, acked.map(Value::Long)),
+            _ => declared(name, None),
+        })
+        .map(|mut metric| {
+            metric.timestamp = Some(timestamp_ms);
+            metric
+        })
+        .collect();
+    Payload {
+        timestamp: Some(timestamp_ms),
+        metrics,
+        seq: Some(u64::from(seq)),
+    }
+}
+
+/// The NDEATH: the `bdSeq` of the NBIRTH it ends, and no sequence number. It
+/// has no timestamp, since the same payload is registered as the will when
+/// the connection opens and published by the broker whenever it ends.
+pub fn death(bd_seq: u8) -> Payload {
+    Payload {
+        timestamp: None,
+        metrics: vec![bd_seq_metric(bd_seq)],
+        seq: None,
+    }
+}
+
+/// One telemetry record's NDATA: its eight metrics by alias, each stamped
+/// with the time the sample was taken and marked historical if it's a
+/// replay. The payload's own timestamp is when it was sent.
+pub fn data(timestamp_ms: u64, seq: u8, record: &Telemetry) -> Payload {
+    let sample = &record.sample;
+    let values = [
+        Some(int32(sample.output_w)),
+        Some(int32(sample.output_var)),
+        Some(uint16(sample.soc_permille)),
+        sample.lease_w.map(int32),
+        sample.lease_var.map(int32),
+        Some(Value::Long(record.lost)),
+        Some(Value::Long(record.stream)),
+        Some(Value::Long(record.sequence)),
+    ];
+    let metrics = Name::TELEMETRY
+        .into_iter()
+        .zip(values)
+        .map(|(name, value)| Metric {
+            alias: name.alias(),
+            timestamp: Some(sample.time_ms),
+            is_historical: record.replay,
+            is_null: value.is_none(),
+            value,
+            ..Metric::default()
+        })
+        .collect();
+    Payload {
+        timestamp: Some(timestamp_ms),
+        metrics,
+        seq: Some(u64::from(seq)),
+    }
+}
+
+/// What an NCMD asks for, in the order its metrics came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// A new NBIRTH.
+    Rebirth,
+    /// The host has stored every record through this sequence.
+    Ack(u64),
+    /// A whole lease.
+    Lease(Lease),
+    /// Something the node won't act on.
+    Refused(Refusal),
+}
+
+/// Why part of an NCMD was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A metric this node doesn't have, by name or alias.
+    Unknown {
+        name: Option<String>,
+        alias: Option<u64>,
+    },
+    /// One of the node's metrics that the host can't write.
+    NotWritable(Name),
+    /// A writable metric with a datatype other than its own, a value in the
+    /// wrong field, a null, or a value out of its datatype's range.
+    BadValue(Name),
+    /// Some of a lease's metrics without the rest.
+    IncompleteLease { missing: Vec<Name> },
+    /// A lease metric given twice in one NCMD.
+    RepeatedLeaseMetric(Name),
+    /// `Node Control/Rebirth` written false: nothing to do.
+    RebirthFalse,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown { name, alias } => {
+                write!(f, "no metric named {name:?} with alias {alias:?}")
+            }
+            Self::NotWritable(name) => write!(f, "{} can't be written", name.as_str()),
+            Self::BadValue(name) => write!(f, "{} written with a bad value", name.as_str()),
+            Self::IncompleteLease { missing } => {
+                let missing: Vec<_> = missing.iter().map(|n| n.as_str()).collect();
+                write!(f, "a lease without {}", missing.join(", "))
+            }
+            Self::RepeatedLeaseMetric(name) => {
+                write!(f, "{} given twice in one command", name.as_str())
+            }
+            Self::RebirthFalse => f.write_str("Node Control/Rebirth written false"),
+        }
+    }
+}
+
+/// The value of a writable metric, checked against its datatype.
+fn checked(name: Name, metric: &Metric) -> Option<u64> {
+    if metric.is_null {
+        return None;
+    }
+    if metric.datatype.is_some_and(|d| d != name.datatype() as u32) {
+        return None;
+    }
+    match (name.datatype(), metric.value.as_ref()?) {
+        (DataType::Boolean, Value::Boolean(b)) => Some(u64::from(*b)),
+        (DataType::UInt16, Value::Int(v)) if *v <= u32::from(u16::MAX) => Some(u64::from(*v)),
+        (DataType::UInt32 | DataType::Int32, Value::Int(v)) => Some(u64::from(*v)),
+        (DataType::UInt64 | DataType::Int64, Value::Long(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Reads an NCMD's metrics. A lease counts only when all six of its metrics
+/// come in this one NCMD, each once and each with a good value; otherwise
+/// the whole lease is refused, never applied in part. The rest is acted on
+/// metric by metric. The lease, if any, goes where its first metric was.
+pub fn commands(payload: &Payload) -> Vec<Command> {
+    let mut out = Vec::new();
+    let mut lease: [Option<u64>; 6] = [None; 6];
+    let mut lease_at = None;
+    let mut lease_bad = None;
+    for metric in &payload.metrics {
+        let name = match (&metric.name, metric.alias) {
+            (Some(text), _) => Name::by_name(text),
+            (None, Some(alias)) => Name::by_alias(alias),
+            (None, None) => None,
+        };
+        // A metric that gives both must give a matching pair.
+        let name = name.filter(|n| metric.alias.is_none_or(|a| n.alias() == Some(a)));
+        let Some(name) = name else {
+            out.push(Command::Refused(Refusal::Unknown {
+                name: metric.name.clone(),
+                alias: metric.alias,
+            }));
+            continue;
+        };
+        if !name.writable() {
+            out.push(Command::Refused(Refusal::NotWritable(name)));
+            continue;
+        }
+        let value = checked(name, metric);
+        if let Some(slot) = Name::LEASE.iter().position(|&n| n == name) {
+            lease_at.get_or_insert(out.len());
+            if lease[slot].is_some() {
+                lease_bad.get_or_insert(Refusal::RepeatedLeaseMetric(name));
+            }
+            match value {
+                Some(value) => lease[slot] = Some(value),
+                None => {
+                    lease_bad.get_or_insert(Refusal::BadValue(name));
+                }
+            }
+            continue;
+        }
+        out.push(match (name, value) {
+            (Name::Rebirth, Some(1)) => Command::Rebirth,
+            (Name::Rebirth, Some(_)) => Command::Refused(Refusal::RebirthFalse),
+            (Name::Ack, Some(through)) => Command::Ack(through),
+            _ => Command::Refused(Refusal::BadValue(name)),
+        });
+    }
+    if let Some(at) = lease_at {
+        let command = match (lease_bad, lease) {
+            (Some(refusal), _) => Command::Refused(refusal),
+            (
+                None,
+                [
+                    Some(issuer),
+                    Some(boot_nonce),
+                    Some(sequence),
+                    Some(setpoint_w),
+                    Some(setpoint_var),
+                    Some(duration_ms),
+                ],
+            ) => Command::Lease(Lease {
+                issuer: issuer as u16,
+                boot_nonce,
+                sequence: sequence as u32,
+                setpoint_w: setpoint_w as u32 as i32,
+                setpoint_var: setpoint_var as u32 as i32,
+                duration_ms: duration_ms as u32,
+            }),
+            (None, _) => Command::Refused(Refusal::IncompleteLease {
+                missing: Name::LEASE
+                    .into_iter()
+                    .zip(lease)
+                    .filter(|(_, v)| v.is_none())
+                    .map(|(n, _)| n)
+                    .collect(),
+            }),
+        };
+        out.insert(at, command);
+    }
+    out
+}
+
+/// The NCMD a host sends for a lease: its six metrics by name, with their
+/// datatypes. For the stand-in host and the tests.
+pub fn lease_command(lease: &Lease) -> Payload {
+    let values = [
+        uint16(lease.issuer),
+        Value::Long(lease.boot_nonce),
+        Value::Int(lease.sequence),
+        int32(lease.setpoint_w),
+        int32(lease.setpoint_var),
+        Value::Int(lease.duration_ms),
+    ];
+    Payload {
+        timestamp: None,
+        metrics: Name::LEASE
+            .into_iter()
+            .zip(values)
+            .map(|(name, value)| Metric {
+                name: Some(name.as_str().to_owned()),
+                datatype: Some(name.datatype() as u32),
+                value: Some(value),
+                ..Metric::default()
+            })
+            .collect(),
+        seq: None,
+    }
+}
+
+/// Reads a telemetry record back from its NDATA, by alias. For the stand-in
+/// host and the tests. None if any of the eight is missing or malformed.
+pub fn read_data(payload: &Payload) -> Option<Telemetry> {
+    let find = |name: Name| {
+        payload
+            .metrics
+            .iter()
+            .find(|m| m.alias == name.alias() || m.name.as_deref() == Some(name.as_str()))
+    };
+    let int = |name: Name| match find(name)?.value {
+        Some(Value::Int(v)) => Some(v),
+        _ => None,
+    };
+    let long = |name: Name| match find(name)?.value {
+        Some(Value::Long(v)) => Some(v),
+        _ => None,
+    };
+    let nullable = |name: Name| -> Option<Option<i32>> {
+        let metric = find(name)?;
+        match (metric.is_null, &metric.value) {
+            (true, None) => Some(None),
+            (false, Some(Value::Int(v))) => Some(Some(*v as i32)),
+            _ => None,
+        }
+    };
+    let output = find(Name::OutputW)?;
+    Some(Telemetry {
+        stream: long(Name::Stream)?,
+        sequence: long(Name::Sequence)?,
+        replay: output.is_historical,
+        lost: long(Name::Lost)?,
+        sample: Sample {
+            time_ms: output.timestamp?,
+            output_w: int(Name::OutputW)? as i32,
+            output_var: int(Name::OutputVar)? as i32,
+            soc_permille: u16::try_from(int(Name::SocPermille)?).ok()?,
+            lease_w: nullable(Name::LeaseW)?,
+            lease_var: nullable(Name::LeaseVar)?,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEASE: Lease = Lease {
+        issuer: 7,
+        boot_nonce: 0xDEAD_BEEF_0000_0001,
+        sequence: 42,
+        setpoint_w: -3000,
+        setpoint_var: 1500,
+        duration_ms: 6000,
+    };
+
+    fn record(replay: bool, lease: bool) -> Telemetry {
+        Telemetry {
+            stream: 9,
+            sequence: 1234,
+            replay,
+            lost: 3,
+            sample: Sample {
+                time_ms: 1_764_500_000_000,
+                output_w: -2500,
+                output_var: 700,
+                soc_permille: 512,
+                lease_w: lease.then_some(-3000),
+                lease_var: lease.then_some(1500),
+            },
+        }
+    }
+
+    fn by_name(name: &str, value: Value) -> Metric {
+        Metric {
+            name: Some(name.into()),
+            value: Some(value),
+            ..Metric::default()
+        }
+    }
+
+    #[test]
+    fn every_metric_has_its_own_name_and_alias() {
+        for a in Name::ALL {
+            assert_eq!(Name::by_name(a.as_str()), Some(a));
+            if let Some(alias) = a.alias() {
+                assert_eq!(Name::by_alias(alias), Some(a));
+            }
+            for b in Name::ALL {
+                if a != b {
+                    assert_ne!(a.as_str(), b.as_str());
+                    assert!(a.alias().is_none() || a.alias() != b.alias());
+                }
+            }
+        }
+        assert_eq!(Name::BdSeq.alias(), None);
+    }
+
+    #[test]
+    fn the_datatypes_are_sparkplugs_numbers() {
+        let numbers = [
+            (DataType::Int32, 3),
+            (DataType::Int64, 4),
+            (DataType::UInt16, 6),
+            (DataType::UInt32, 7),
+            (DataType::UInt64, 8),
+            (DataType::Boolean, 11),
+        ];
+        for (datatype, number) in numbers {
+            assert_eq!(datatype as u32, number);
+        }
+    }
+
+    #[test]
+    fn only_the_rebirth_the_ack_and_the_lease_are_writable() {
+        let writable: Vec<_> = Name::ALL.into_iter().filter(|n| n.writable()).collect();
+        let mut expected = vec![Name::Rebirth, Name::Ack];
+        expected.extend(Name::LEASE);
+        assert_eq!(writable, expected);
+    }
+
+    #[test]
+    fn the_birth_declares_every_metric_with_its_alias_and_datatype() {
+        let birth = birth(1000, 4, 0, Some(77));
+        assert_eq!((birth.timestamp, birth.seq), (Some(1000), Some(0)));
+        assert_eq!(birth.metrics.len(), Name::ALL.len());
+        for (metric, name) in birth.metrics.iter().zip(Name::ALL) {
+            assert_eq!(metric.name.as_deref(), Some(name.as_str()));
+            assert_eq!(metric.alias, name.alias());
+            assert_eq!(metric.datatype, Some(name.datatype() as u32));
+            assert_eq!(metric.timestamp, Some(1000));
+            assert!(!metric.is_historical);
+        }
+        let value = |n: usize| (&birth.metrics[n].value, birth.metrics[n].is_null);
+        assert_eq!(value(0), (&Some(Value::Long(4)), false));
+        assert_eq!(value(1), (&Some(Value::Boolean(false)), false));
+        assert_eq!(value(2), (&Some(Value::Long(77)), false));
+        for n in 3..Name::ALL.len() {
+            assert_eq!(value(n), (&None, true), "{:?}", Name::ALL[n]);
+        }
+        let unacked = super::birth(1000, 4, 0, None);
+        assert_eq!(
+            (&unacked.metrics[2].value, unacked.metrics[2].is_null),
+            (&None, true)
+        );
+    }
+
+    #[test]
+    fn the_death_is_the_bdseq_alone_without_seq_or_timestamp() {
+        let death = death(200);
+        assert_eq!((death.timestamp, death.seq), (None, None));
+        assert_eq!(death.metrics, [bd_seq_metric(200)]);
+        assert_eq!(death.metrics[0].name.as_deref(), Some("bdSeq"));
+        assert_eq!(death.metrics[0].alias, None);
+        assert_eq!(death.metrics[0].datatype, Some(4));
+    }
+
+    #[test]
+    fn a_records_data_goes_by_alias_with_the_samples_time() {
+        let data = data(2000, 17, &record(false, true));
+        assert_eq!((data.timestamp, data.seq), (Some(2000), Some(17)));
+        let expected = [
+            (20, Some(Value::Int(-2500i32 as u32))),
+            (21, Some(Value::Int(700))),
+            (22, Some(Value::Int(512))),
+            (23, Some(Value::Int(-3000i32 as u32))),
+            (24, Some(Value::Int(1500))),
+            (25, Some(Value::Long(3))),
+            (26, Some(Value::Long(9))),
+            (27, Some(Value::Long(1234))),
+        ];
+        assert_eq!(data.metrics.len(), expected.len());
+        for (metric, (alias, value)) in data.metrics.iter().zip(expected) {
+            assert_eq!(metric.alias, Some(alias));
+            assert_eq!(metric.name, None);
+            assert_eq!(metric.datatype, None);
+            assert_eq!(metric.timestamp, Some(1_764_500_000_000));
+            assert!(!metric.is_historical && !metric.is_null);
+            assert_eq!(metric.value, value);
+        }
+    }
+
+    #[test]
+    fn a_replayed_record_is_historical_and_a_missing_lease_is_null() {
+        let data = data(2000, 0, &record(true, false));
+        assert!(data.metrics.iter().all(|m| m.is_historical));
+        for metric in &data.metrics[3..5] {
+            assert!(metric.is_null);
+            assert_eq!(metric.value, None);
+        }
+        assert_eq!(data.metrics.iter().filter(|m| m.is_null).count(), 2);
+    }
+
+    #[test]
+    fn a_record_reads_back_from_its_data() {
+        for replay in [false, true] {
+            for lease in [false, true] {
+                let record = record(replay, lease);
+                let bytes = data(5, 1, &record).encode();
+                let payload = Payload::decode(&bytes).unwrap();
+                assert_eq!(read_data(&payload), Some(record));
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_lease_in_one_command_is_a_lease() {
+        assert_eq!(commands(&lease_command(&LEASE)), [Command::Lease(LEASE)]);
+        let extremes = Lease {
+            issuer: u16::MAX,
+            boot_nonce: u64::MAX,
+            sequence: u32::MAX,
+            setpoint_w: i32::MIN,
+            setpoint_var: i32::MAX,
+            duration_ms: u32::MAX,
+        };
+        assert_eq!(
+            commands(&lease_command(&extremes)),
+            [Command::Lease(extremes)]
+        );
+    }
+
+    #[test]
+    fn a_lease_may_come_by_alias_in_any_order_without_datatypes() {
+        let mut payload = lease_command(&LEASE);
+        payload.metrics.reverse();
+        for metric in &mut payload.metrics {
+            let name = Name::by_name(metric.name.as_deref().unwrap()).unwrap();
+            metric.name = None;
+            metric.alias = name.alias();
+            metric.datatype = None;
+        }
+        assert_eq!(commands(&payload), [Command::Lease(LEASE)]);
+    }
+
+    #[test]
+    fn part_of_a_lease_is_never_applied() {
+        for drop in 0..6 {
+            let mut payload = lease_command(&LEASE);
+            payload.metrics.remove(drop);
+            assert_eq!(
+                commands(&payload),
+                [Command::Refused(Refusal::IncompleteLease {
+                    missing: vec![Name::LEASE[drop]]
+                })]
+            );
+        }
+        let only = Payload {
+            metrics: vec![lease_command(&LEASE).metrics[3].clone()],
+            ..Payload::default()
+        };
+        let [Command::Refused(Refusal::IncompleteLease { missing })] = &commands(&only)[..] else {
+            panic!("expected an incomplete lease");
+        };
+        assert_eq!(missing.len(), 5);
+    }
+
+    #[test]
+    fn a_lease_with_one_bad_metric_is_refused_whole() {
+        type Spoil = fn(&mut Metric);
+        let spoil: [(usize, Spoil); 7] = [
+            (0, |m| m.value = Some(Value::Int(70_000))), // past u16
+            (1, |m| m.value = Some(Value::Int(1))),      // the wrong field
+            (2, |m| m.datatype = Some(DataType::Int32 as u32)),
+            (3, |m| {
+                m.value = None;
+                m.is_null = true;
+            }),
+            (4, |m| m.value = Some(Value::String("1500".into()))),
+            (5, |m| m.value = None),
+            (5, |m| m.alias = Some(99)), // name and alias disagree
+        ];
+        for (n, spoil) in spoil {
+            let mut payload = lease_command(&LEASE);
+            spoil(&mut payload.metrics[n]);
+            let result = commands(&payload);
+            assert!(!result.is_empty());
+            assert!(
+                result.iter().all(|c| matches!(c, Command::Refused(_))),
+                "metric {n}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lease_metric_given_twice_is_refused() {
+        let mut payload = lease_command(&LEASE);
+        let again = payload.metrics[2].clone();
+        payload.metrics.push(again);
+        assert_eq!(
+            commands(&payload),
+            [Command::Refused(Refusal::RepeatedLeaseMetric(
+                Name::LeaseSequence
+            ))]
+        );
+    }
+
+    #[test]
+    fn rebirth_and_ack_are_read_beside_a_lease_in_order() {
+        let mut payload = Payload {
+            metrics: vec![by_name("Telemetry/Ack", Value::Long(55))],
+            ..Payload::default()
+        };
+        payload.metrics.extend(lease_command(&LEASE).metrics);
+        payload
+            .metrics
+            .push(by_name("Node Control/Rebirth", Value::Boolean(true)));
+        assert_eq!(
+            commands(&payload),
+            [Command::Ack(55), Command::Lease(LEASE), Command::Rebirth]
+        );
+    }
+
+    #[test]
+    fn writes_the_node_wont_act_on_are_refused_one_by_one() {
+        let payload = Payload {
+            metrics: vec![
+                by_name("Node Control/Rebirth", Value::Boolean(false)),
+                by_name("Node Control/Rebirth", Value::Long(1)),
+                by_name("Telemetry/Ack", Value::Int(5)),
+                by_name("Telemetry/output_w", Value::Int(5)),
+                by_name("bdSeq", Value::Long(5)),
+                by_name("Node Control/Reboot", Value::Boolean(true)),
+                Metric {
+                    alias: Some(3),
+                    ..Metric::default()
+                },
+                Metric::default(),
+                Metric {
+                    alias: Some(2),
+                    value: Some(Value::Long(8)),
+                    ..Metric::default()
+                },
+            ],
+            ..Payload::default()
+        };
+        use Refusal::*;
+        assert_eq!(
+            commands(&payload),
+            [
+                Command::Refused(RebirthFalse),
+                Command::Refused(BadValue(Name::Rebirth)),
+                Command::Refused(BadValue(Name::Ack)),
+                Command::Refused(NotWritable(Name::OutputW)),
+                Command::Refused(NotWritable(Name::BdSeq)),
+                Command::Refused(Unknown {
+                    name: Some("Node Control/Reboot".into()),
+                    alias: None
+                }),
+                Command::Refused(Unknown {
+                    name: None,
+                    alias: Some(3)
+                }),
+                Command::Refused(Unknown {
+                    name: None,
+                    alias: None
+                }),
+                Command::Ack(8),
+            ]
+        );
+    }
+
+    #[test]
+    fn refusals_say_why() {
+        let missing = Refusal::IncompleteLease {
+            missing: vec![Name::LeaseSequence, Name::LeaseDurationMs],
+        };
+        assert_eq!(
+            missing.to_string(),
+            "a lease without Lease/sequence, Lease/duration_ms"
+        );
+        assert_eq!(
+            Refusal::NotWritable(Name::OutputW).to_string(),
+            "Telemetry/output_w can't be written"
+        );
+    }
+}

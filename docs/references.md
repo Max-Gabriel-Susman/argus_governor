@@ -17,6 +17,9 @@ The public specifications and documents this repository is written from. Nothing
 - Linux man pages: `fsync(2)` and `fdatasync(2)`, for the stand-in host's record file.
 - J. E. O'Doherty, M. M. B. Cardoso, J. G. Makin and P. N. Sabes, "Nonhuman Primate Reaching with Multichannel Sensorimotor Cortex Electrophysiology", Zenodo, doi:10.5281/zenodo.583331 (CC-BY-4.0): session indy_20161005_06, whose cursor and target positions give the decoder input's labels. Its broadband recording, from which the features are computed, is in the companion record doi:10.5281/zenodo.1419774. The data isn't in this repository.
 - scikit-learn's documentation: `LinearDiscriminantAnalysis` (its `priors_` and `predict_proba`), `StandardScaler` and pipelines, for the decoder's cross-validated probabilities.
+- Eclipse Sparkplug 3.0.0 specification (also ISO/IEC 20237:2023), for `governor_sparkplug`: the topic namespace and the STATE topic with its JSON payload, the `Payload` protobuf schema and the datatype numbers, how signed integers travel in `int_value` and `long_value`, aliases, bdSeq and seq, the NBIRTH, NDATA, NDEATH (as the MQTT will) and NCMD messages, `Node Control/Rebirth`, `is_historical`, and the edge node's behavior around the primary host's STATE.
+- Protocol Buffers documentation (Google): the wire format (varints, the four wire types, field keys, length-delimited fields, unknown fields, groups, last-one-wins for repeated scalars and oneofs) and proto2's optional fields, for the hand-written codec; and its runtime for Python (the `protobuf` package), which serialized the codec's test vectors.
+- MQTT Version 3.1.1 (OASIS Standard): the will message, clean sessions and QoS levels, which the session's actions assume.
 - The documentation of the `uefi`, `embassy-executor`, `tokio`, `rusqlite`, `serde_json`, `tracing`, `tracing-appender` and `proptest` crates.
 
 ## For the planned work
@@ -24,7 +27,6 @@ The public specifications and documents this repository is written from. Nothing
 - Modbus Application Protocol Specification V1.1b3, and Modbus over Serial Line Specification and Implementation Guide V1.02 (Modbus Organization).
 - SunSpec information models, and SunSpec's IEEE 1547-2018 Modbus profile.
 - IEEE 1547-2018, interconnection and interoperability of distributed energy resources.
-- Eclipse Sparkplug 3.0.0 specification (ISO/IEC 20237:2023).
 - IEC 61131-3, for the PLC's Structured Text.
 - OpenPLC v4's editor and runtime (Autonomy Logic), for the PLC's program and its debugger function codes.
 - Arduino Opta datasheet (AFX00001 to AFX00003) and the Opta user manual, and Mean Well's GST60A specification, for the panel in `docs/register-map.md`.

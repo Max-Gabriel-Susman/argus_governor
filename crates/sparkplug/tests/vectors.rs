@@ -1,0 +1,197 @@
+//! The codec against payloads made by another implementation: Google's
+//! protobuf runtime for Python, from the Sparkplug B schema, by
+//! `vectors/make_vectors.py`. Each vector is decoded and compared with what
+//! this crate expects, and, unless it holds fields this crate doesn't use,
+//! what this crate encodes for it must be the same bytes.
+
+use governor_sparkplug::codec::{Metric, Payload, Value};
+use governor_sparkplug::metrics::{self, Command, Lease, Telemetry};
+use governor_uplink::Sample;
+
+const VECTORS: &str = include_str!("../vectors/payloads.txt");
+const NOW: u64 = 1_764_500_000_000;
+const SAMPLE_MS: u64 = NOW - 1000;
+
+fn unhex(text: &str) -> Vec<u8> {
+    assert!(text.len().is_multiple_of(2), "odd hex: {text}");
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn vector(name: &str) -> Vec<u8> {
+    let line = VECTORS
+        .lines()
+        .find(|line| line.split(' ').next() == Some(name))
+        .unwrap_or_else(|| panic!("no vector named {name}"));
+    unhex(line.split(' ').nth(1).unwrap_or(""))
+}
+
+/// Decodes to `expected`, and `expected` encodes to the same bytes.
+fn both_ways(name: &str, expected: &Payload) {
+    let bytes = vector(name);
+    assert_eq!(
+        Payload::decode(&bytes).as_ref(),
+        Ok(expected),
+        "decoding {name}"
+    );
+    assert_eq!(expected.encode(), bytes, "encoding {name}");
+}
+
+#[test]
+fn every_vector_in_the_file_is_checked_here() {
+    let names: Vec<_> = VECTORS
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "empty",
+            "death_bdseq_200",
+            "birth_bdseq_4_acked_77",
+            "data_seq_17_leased",
+            "data_seq_255_replay_unleased",
+            "lease_command",
+            "rebirth_and_ack_command",
+            "unused_fields_skipped",
+            "widest_values",
+        ]
+    );
+}
+
+#[test]
+fn an_empty_payload_matches() {
+    both_ways("empty", &Payload::default());
+}
+
+#[test]
+fn the_death_matches() {
+    both_ways("death_bdseq_200", &metrics::death(200));
+}
+
+#[test]
+fn the_birth_matches() {
+    both_ways(
+        "birth_bdseq_4_acked_77",
+        &metrics::birth(NOW, 4, 0, Some(77)),
+    );
+}
+
+#[test]
+fn a_live_records_data_matches() {
+    let record = Telemetry {
+        stream: 9,
+        sequence: 1234,
+        replay: false,
+        lost: 3,
+        sample: Sample {
+            time_ms: SAMPLE_MS,
+            output_w: -2500,
+            output_var: 700,
+            soc_permille: 512,
+            lease_w: Some(-3000),
+            lease_var: Some(1500),
+        },
+    };
+    let payload = metrics::data(NOW, 17, &record);
+    both_ways("data_seq_17_leased", &payload);
+    assert_eq!(metrics::read_data(&payload), Some(record));
+}
+
+#[test]
+fn a_replayed_records_data_matches() {
+    let record = Telemetry {
+        stream: u64::MAX,
+        sequence: 1,
+        replay: true,
+        lost: 0,
+        sample: Sample {
+            time_ms: SAMPLE_MS,
+            output_w: 0,
+            output_var: -1,
+            soc_permille: 1000,
+            lease_w: None,
+            lease_var: None,
+        },
+    };
+    let payload = metrics::data(NOW, 255, &record);
+    both_ways("data_seq_255_replay_unleased", &payload);
+    assert_eq!(metrics::read_data(&payload), Some(record));
+}
+
+#[test]
+fn a_lease_command_matches_and_reads_as_the_lease() {
+    let lease = Lease {
+        issuer: u16::MAX,
+        boot_nonce: u64::MAX - 1,
+        sequence: 42,
+        setpoint_w: -5000,
+        setpoint_var: -2200,
+        duration_ms: 6000,
+    };
+    let payload = metrics::lease_command(&lease);
+    both_ways("lease_command", &payload);
+    assert_eq!(metrics::commands(&payload), [Command::Lease(lease)]);
+}
+
+#[test]
+fn a_hosts_rebirth_and_ack_read_as_commands() {
+    let payload = Payload::decode(&vector("rebirth_and_ack_command")).unwrap();
+    assert_eq!((payload.timestamp, payload.seq), (Some(NOW), Some(3)));
+    assert_eq!(
+        metrics::commands(&payload),
+        [Command::Rebirth, Command::Ack(12345)]
+    );
+    assert_eq!(payload.encode(), vector("rebirth_and_ack_command"));
+}
+
+#[test]
+fn fields_this_crate_doesnt_use_are_skipped() {
+    let payload = Payload::decode(&vector("unused_fields_skipped")).unwrap();
+    let named = |name: &str, datatype: Option<u32>, value: Option<Value>| Metric {
+        name: Some(name.into()),
+        datatype,
+        value,
+        ..Metric::default()
+    };
+    let expected = Payload {
+        timestamp: Some(1),
+        metrics: vec![
+            Metric {
+                alias: Some(5),
+                ..named("kept", Some(3), Some(Value::Int(-7i32 as u32)))
+            },
+            named("a float", Some(9), None),
+            named("a double", Some(10), None),
+            named("some bytes", Some(17), None),
+            named("Größe µ", None, Some(Value::String("ünïcode ✓".into()))),
+        ],
+        seq: Some(2),
+    };
+    assert_eq!(payload, expected);
+}
+
+#[test]
+fn the_widest_values_match() {
+    let expected = Payload {
+        timestamp: Some(u64::MAX),
+        metrics: vec![
+            Metric {
+                alias: Some(u64::MAX),
+                timestamp: Some(u64::MAX),
+                datatype: Some(u32::MAX),
+                value: Some(Value::Int(u32::MAX)),
+                ..Metric::default()
+            },
+            Metric {
+                value: Some(Value::Long(u64::MAX)),
+                ..Metric::default()
+            },
+        ],
+        seq: Some(u64::MAX),
+    };
+    both_ways("widest_values", &expected);
+}

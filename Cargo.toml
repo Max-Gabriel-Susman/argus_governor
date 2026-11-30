@@ -13,6 +13,8 @@
 #   crates/core       the site controller's logic, shared by the node and the gateway
 #   crates/gateway    governor_gateway, the Linux service at the site
 #   crates/uplink     the messages between the site and the primary host
+#   crates/sparkplug  the Sparkplug B rules, with no I/O: topics, the payload
+#                     codec, the site's metrics and the session
 #   crates/intent     the decoder input's filter: when the decoder's output counts
 #                     as a step command, for the host's command port
 #   crates/input      governor_input, the decoder input's adapter: the decoder's
@@ -30,6 +32,7 @@ members = [
     "crates/kernel",
     "crates/platform",
     "crates/proto",
+    "crates/sparkplug",
     "crates/uplink",
     "sim/upstream",
     "xtask",
