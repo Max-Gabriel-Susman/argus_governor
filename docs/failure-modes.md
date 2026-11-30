@@ -72,12 +72,26 @@ Its command port, when it's on, changes only what the host offers. A stray or re
 | --- | --- | --- | --- |
 | The front end sends a line that isn't a frame or `missed`, or one over 1024 bytes | the parser | Reports it with its line number and counts it as a missed bin, so it never votes and three in a row clear the window | `bad_input_never_fires_a_command`, `three_bad_lines_in_a_row_make_the_input_stale` (input); both properties |
 | The front end sends probabilities that are NaN, negative or don't sum to 1 | the filter | Counts the frame as missed | `bad_input_never_fires_a_command` (input); the filter's tests |
-| The front end goes quiet | nothing: the filter counts bins, not seconds | Fires nothing, since nothing arrives. The front end writes `missed` for bins without a frame, which make the input stale after three | by design |
+| The front end goes quiet | nothing: the filter counts bins, not seconds | Fires nothing, since nothing arrives. When frames come again, the front end first writes `missed` for the bins lost in between, which make the input stale after three | by design; the front end's side is below |
 | The front end exits | the end of stdin | Prints its counts and exits 0 | `every_line_after_the_priors_is_one_bin` (input) |
 | The priors line is missing or unusable | line 1 | Doesn't start: exit 2 | `without_the_priors_first_nothing_runs` (input) |
 | The host's command port is closed, or the host is gone | connecting fails | Reports the command as not sent and drops it, then carries on with the next bin | `a_command_the_host_cant_take_is_dropped_and_the_run_carries_on` (input) |
 | The host hangs, or hangs up without a reply | no reply line within 2 s, or the end of the connection | The same: reported, dropped | `a_host_that_hangs_up_without_a_reply_is_an_error` (input); the 2 s timeout is untested |
 | The host refuses a command at a limit | its `refused:` reply | Reports the reply; nothing is retried | `live_each_command_reaches_the_host_once_in_order` (input) shows replies reported |
+
+## The decoder input's front end
+
+`decoder/front_end.py` only writes the adapter's input, so the most it can do wrong is make the filter fire, and that costs a step. Its tests are in `decoder/test_front_end.py`, run by hand like the rest of `decoder/`, not by CI. None of this has been seen against the live stack yet.
+
+| Failure | Noticed by | What the front end does | Shown by |
+| --- | --- | --- | --- |
+| The model isn't the one the front end was built for: classes other than exactly 0 to 3, an input other than 192 wide, a layout that isn't the frame's fields over 96 channels, or no priors | the model checks, at start | Exits with the reason before it writes anything, so the adapter never starts | the `Model` tests, `a_bad_model_is_refused_before_anything_is_written` |
+| Frames are lost on the way (the topic is best effort) | a step of more than one bin in the frames' sample index | Writes `missed` for each lost bin, up to 1200, before the next frame | `lost_frames_become_missed_bins_before_the_next_one`, `a_gap_is_written_whole_up_to_the_longest_and_no_further` |
+| A frame arrives twice | the same sample index | Drops it | `a_repeated_frame_is_dropped` |
+| The board or the replay restarts, or the index wraps off the grid | a step off the 1500-sample grid, or backwards | Writes 1200 `missed` lines, which clear the window and outlast any waiting period, and counts a jump; the first five jumps are also reported on stderr | `a_jump_off_the_grid_or_back_writes_the_longest_gap`, `the_sample_index_wraps_at_32_bits` |
+| A frame has no channels, or a channel count other than the model's | the frame's `channel_count` | Writes `missed` for that bin | `an_empty_or_partial_frame_is_a_missed_bin_on_the_grid` |
+| Frames stop altogether | nothing: the front end has no clock | Writes nothing, so nothing fires, and the host holds its setpoints | by design |
+| The adapter exits | a broken pipe | Reports it, prints its counts and exits 1 | `when_the_adapter_stops_reading_the_front_end_says_so_and_exits_1` |
 
 ## Not handled yet
 

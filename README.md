@@ -30,7 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
-| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; and the sweep, which ran them through the adapter and picked the filter's defaults. The decoder's front end is planned |
+| Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Started: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; and the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS. The front end hasn't run against the live stack yet |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -126,7 +126,9 @@ argus_governor/
 │   ├── cv_probabilities.py     the decoder's held-out class probabilities, offline
 │   ├── test_cv_probabilities.py    its tests, on synthetic data
 │   ├── sweep.py                the filter's parameters over a grid, through governor_input
-│   └── test_sweep.py           its tests, on synthetic data
+│   ├── test_sweep.py           its tests, on synthetic data
+│   ├── front_end.py            the live front end: Argus frames in, governor_input's lines out
+│   └── test_front_end.py       its tests, with small models made in the test and no ROS
 ├── docs/
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── inventory/
@@ -430,7 +432,7 @@ So far there's the filter, `governor_intent`, which decides when the decoder's o
 - at least the waiting period has passed since the last command (100 bins by default, 5 s at 20 bins a second);
 - the input isn't stale: 3 missed bins in a row clear the window, and nothing fires until it's full again.
 
-A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The defaults for k, the threshold and the waiting period are the ones the [sweep](#the-sweep) picked on recorded data; the window and the stale count are starting values it didn't vary. The decoder's front end is planned.
+A frame with a probability that's NaN, infinite or negative, or whose probabilities sum to more than 0.01 away from 1, counts as a missed frame, so bad input never fires a command. The filter counts bins, never seconds, so an offline replay and a live run of the same bins give the same commands. Like the core, it does no I/O and needs no allocator. The defaults for k, the threshold and the waiting period are the ones the [sweep](#the-sweep) picked on recorded data; the window and the stale count are starting values it didn't vary. Live, the [front end](#the-front-end) feeds it through the adapter.
 
 ### The adapter
 
@@ -455,10 +457,25 @@ With `--to`, a loopback address, each command then goes to the host, one connect
 ```bash
 cargo run -p governor_input -- --help
 cargo run -p governor_input -- --offline < probabilities.txt
-front_end | cargo run -p governor_input -- --to 127.0.0.1:7422
+python3 decoder/front_end.py --model ~/argus_model.pkl | cargo run -p governor_input -- --to 127.0.0.1:7422
 ```
 
-`front_end` stands for the decoder's front end, which is planned. The tests send to a stand-in for the command port over loopback sockets.
+The last line is the live path, with the [front end](#the-front-end) writing the lines. The tests send to a stand-in for the command port over loopback sockets.
+
+### The front end
+
+`decoder/front_end.py` is the live end of the decoder input. It subscribes to the Argus receiver's topic, `/argus/sensors/neural_telemetry`, runs the decoder's saved model on each frame, and writes the adapter's lines on stdout: the model's priors first, then one line per bin. The model is the pickle argus_sim's `tools/decode_test.py --save-model` writes, the one Argus's own decoder node loads. Unpickling runs code, so it should only ever be a pickle you made. The front end refuses, before it writes anything, a model whose classes aren't exactly 0 to 3, whose input isn't 192 wide, whose layout isn't a frame's two fields (threshold crossings and spike-band power) over its 96 channels, or that has no priors to send.
+
+Each frame's features go in the order the model's layout gives, which is the order decode_test stacked them in when it fitted the model: for the saved model, the 96 channels' crossings, then their 96 mean-square powers, as 32-bit floats. The frame carries power as mean-square already, which is what decode_test fits on. The probabilities are written in full, so the adapter reads back the same numbers the model gave.
+
+The front end keeps the bins as the board made them. A frame's `sample` is the board's sample index when the bin closed, and the board closes a bin every 1500 samples (argus_sim's locked parameters), so each frame should be 1500 after the last. The topic is best effort, so frames can be lost: a step of several bins on that grid writes a `missed` line for each lost bin before the frame, and three of them make the filter's input stale. A repeated frame is dropped. A step off the grid or backwards, as from a restarted board, writes 1200 `missed` lines (one minute of bins), which clears the window and outlasts any waiting period, and so does any gap longer than that. A frame with no channels, or with a channel count other than the model's, is a `missed` line too, never a guess. The front end has no clock of its own, so if frames stop altogether it writes nothing, nothing fires, and the host holds its setpoints. At the end it prints its counts on stderr: bins, frames, missed bins, repeated frames dropped, and jumps off the grid.
+
+```bash
+python3 decoder/front_end.py --help
+python3 decoder/front_end.py --model ~/argus_model.pkl | cargo run -p governor_input -- --to 127.0.0.1:7422
+```
+
+It needs a shell with ROS 2 and the Argus workspace sourced, for rclpy and Argus's message type. Its tests don't: the ROS part is a few lines around plain functions (the model checks, the feature layout, the bin grid and the lines), and the tests run those with small models made in the test, never the real pickle. One fits its model with decode_test's own `save_model` and checks that each frame gets the vector that model was fitted on, and one pipes the front end's lines through the real adapter. The front end hasn't been run against the live stack yet.
 
 ### Probabilities for the sweep
 
@@ -483,7 +500,7 @@ python3 decoder/sweep.py --probabilities ~/cv_probabilities.csv --all --out ~/sw
 
 A run that fails, reads a different count of bins, finds a bad line or prints a line the sweep can't read stops it, rather than counting it as no commands. Its tests use a stand-in for the adapter, and two run the real one from the release build, skipped if it isn't built.
 
-The rule that picks the defaults: with the decoder's priors divided out, as the front end will give them, and at least two commands a minute, the lowest wrong-way share; on a tie, the highest share in the majority direction, then the most commands a minute, then the larger k, threshold and waiting period. On the five folds (7,451 bins, 6.2 minutes) it picks k 15, threshold 0.5 and a wait of 100 bins (5 s): 28 commands, 4.5 a minute (2.6 `real-up`, 0.5 `real-down`, 0.3 `reactive-up` and 1.1 `reactive-down`), 27 of them in the majority direction, none the wrong way, and one at right angles. The same grid with waits up to 200 bins picks the same setting. Even with the priors divided out, the commands lean to up (57% of them, against 37% of the labels) and away from right (7% against 17.5%). With equal priors the lean is far stronger: the settings the rule picks among them give 85 to 89% `real-up`, which is why the priors are divided out.
+The rule that picks the defaults: with the decoder's priors divided out, as the front end gives them, and at least two commands a minute, the lowest wrong-way share; on a tie, the highest share in the majority direction, then the most commands a minute, then the larger k, threshold and waiting period. On the five folds (7,451 bins, 6.2 minutes) it picks k 15, threshold 0.5 and a wait of 100 bins (5 s): 28 commands, 4.5 a minute (2.6 `real-up`, 0.5 `real-down`, 0.3 `reactive-up` and 1.1 `reactive-down`), 27 of them in the majority direction, none the wrong way, and one at right angles. The same grid with waits up to 200 bins picks the same setting. Even with the priors divided out, the commands lean to up (57% of them, against 37% of the labels) and away from right (7% against 17.5%). With equal priors the lean is far stronger: the settings the rule picks among them give 85 to 89% `real-up`, which is why the priors are divided out.
 
 These numbers come from 28 commands in six minutes of one session, so they're coarse: one command more or less moves a share by 3 to 4 points, and several settings tie on no wrong-way commands at all. The session has no rest state, so the sweep can't say how often the filter fires when nobody is reaching, and it says nothing about anyone but the monkey in the recording.
 
