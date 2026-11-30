@@ -424,7 +424,7 @@ outage-drill: check 2, every sample stored exactly once: the host kept 1 to 60, 
 outage-drill: PASS, in 59 s; the logs are in target/drill
 ```
 
-Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through. CI doesn't run that yet, since strace in CI's container is untested.
+Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, the output never drops below 3000 W, and the reactive output stays at exactly 1500 var. CI doesn't run that yet, since strace in CI's container is untested.
 
 The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway; that waits for a battery simulator of its own. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
 

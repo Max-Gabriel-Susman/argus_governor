@@ -44,8 +44,8 @@
 # runs the gateway under strace instead, with every fsync and fdatasync held
 # up 2 s, for 30 s at full output, and checks that the control loop kept its
 # 10 Hz (no gap over 150 ms between two steps) and that leases kept getting
-# through (the output held at 3000 W). It needs strace, and CI doesn't run it
-# yet.
+# through (the output held at 3000 W and 1500 var). It needs strace, and CI
+# doesn't run it yet.
 #
 # Everything goes in target/drill, emptied first: the logs, the host's record
 # file and the gateway's store, left there to read afterwards. Needs sqlite3,
@@ -199,7 +199,8 @@ prepare() {
 
 # The gateway under strace, with every fsync and fdatasync held up 2 s, at
 # full output for 30 s. The control loop must keep its 10 Hz, and leases must
-# keep getting through.
+# keep getting through: no status line below the real setpoint, and every one
+# at the reactive setpoint, neither below it nor above it.
 slow_disk() {
     command -v strace >/dev/null || {
         echo "outage-drill: --slow-disk needs strace: sudo apt install strace" >&2
@@ -218,28 +219,34 @@ slow_disk() {
     # The gateway is strace's child. Stopping strace would leave it running.
     gateway_pid=$(cat "/proc/$strace_pid/task/$strace_pid/children")
     gateway_pid=${gateway_pid%% *}
-    await "$gateway_log" "output 3000 W" 30 0
+    await "$gateway_log" "output $setpoint_w W, $setpoint_var var, " 30 0
     local m
     m=$(mark "$gateway_log")
-    say "slow disk: the gateway is at 3000 W, with every fsync held up 2 s; watching it for 30 s"
+    say "slow disk: the gateway is at $setpoint_w W and $setpoint_var var, with every fsync held up 2 s; watching it for 30 s"
     sleep 30
     stop "$gateway_pid"
     wait "$strace_pid" 2>/dev/null || true
     stop "$host_pid"
 
-    local gaps lines widest delayed lowest
+    local gaps lines widest delayed outputs lowest vars lowest_var highest_var
     gaps=$(tail -n "+$((m + 1))" "$gateway_log" | sed -nE 's/.*steps at most ([0-9]+) ms apart.*/\1/p')
     lines=$(grep -c . <<<"$gaps" || true)
     widest=$(sort -n <<<"$gaps" | tail -n 1)
     delayed=$(grep -c 'DELAY' "$dir/strace.log" || true)
-    lowest=$(tail -n "+$((m + 1))" "$gateway_log" |
-        sed -nE 's/.* INFO output (-?[0-9]+) W, .*/\1/p' | sort -n | head -n 1)
-    local summary="$delayed syncs held up 2 s each; over $lines status lines the widest gap between two control steps was ${widest:-?} ms, and the output never went below ${lowest:-?} W"
-    if ((lines >= 20 && delayed >= 3)) && [[ -n "$widest" && -n "$lowest" ]] && ((widest <= 150 && lowest == setpoint_w)); then
+    # Each status line's real and reactive output, as "watts vars".
+    outputs=$(tail -n "+$((m + 1))" "$gateway_log" |
+        sed -nE 's/.* INFO output (-?[0-9]+) W, (-?[0-9]+) var, .*/\1 \2/p')
+    lowest=$(cut -d ' ' -f 1 <<<"$outputs" | sort -n | head -n 1)
+    vars=$(cut -d ' ' -f 2 <<<"$outputs" | sort -n)
+    lowest_var=$(head -n 1 <<<"$vars")
+    highest_var=$(tail -n 1 <<<"$vars")
+    local summary="$delayed syncs held up 2 s each; over $lines status lines the widest gap between two control steps was ${widest:-?} ms, the output never went below ${lowest:-?} W, and the reactive output stayed between ${lowest_var:-?} and ${highest_var:-?} var"
+    if ((lines >= 20 && delayed >= 3)) && [[ -n "$widest" && -n "$lowest" && -n "$lowest_var" ]] &&
+        ((widest <= 150 && lowest == setpoint_w && lowest_var == setpoint_var && highest_var == setpoint_var)); then
         say "slow disk: $summary: PASS"
     else
         say "slow disk: $summary: FAIL"
-        fail "the control loop didn't keep its 10 Hz (a gap over 150 ms), leases stopped getting through (the output fell), or the drill saw too little"
+        fail "the control loop didn't keep its 10 Hz (a gap over 150 ms), leases stopped getting through (the output fell or the reactive output moved), or the drill saw too little"
     fi
 }
 
