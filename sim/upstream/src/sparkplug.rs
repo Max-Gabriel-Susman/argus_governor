@@ -255,7 +255,7 @@ impl Host {
                 _ = ack.tick() => {
                     for (id, site) in &mut sites {
                         if let Err(e) = self.ack(id, site, &handle).await {
-                            warn!(site = %id, "can't sync the record file: {e}");
+                            warn!(site = id.as_str(), "can't sync the record file: {e}");
                         }
                     }
                 }
@@ -278,7 +278,7 @@ impl Host {
                 birth,
             } => {
                 info!(
-                    site = %node,
+                    site = node.as_str(),
                     bd_seq,
                     boot_nonce = birth.boot_nonce,
                     last_lease_sequence = ?birth.last_lease_sequence,
@@ -296,7 +296,7 @@ impl Host {
                 }
             }
             Heard::Death { node, bd_seq } => {
-                info!(site = %node, bd_seq, "death");
+                info!(site = node.as_str(), bd_seq, "death");
                 if let Some(mut site) = sites.remove(&node) {
                     site.leases.abort();
                     let through = self.through(&node, &site);
@@ -305,7 +305,11 @@ impl Host {
                 }
             }
             Heard::Rebirth { node, why } => {
-                warn!(site = %node, ?why, "lost track of the site: asking for a new birth");
+                warn!(
+                    site = node.as_str(),
+                    ?why,
+                    "lost track of the site: asking for a new birth"
+                );
                 sites.remove(&node);
                 let _ = handle
                     .publish(
@@ -353,7 +357,11 @@ impl Host {
         let stream = *site.stream.get_or_insert(record.stream);
         if record.stream != stream {
             counts.other_bytes += bytes;
-            warn!(site = %node, stream = record.stream, "skipped a record from another stream");
+            warn!(
+                site = node.as_str(),
+                stream = record.stream,
+                "skipped a record from another stream"
+            );
             return;
         }
         if record.replay {
@@ -363,7 +371,11 @@ impl Host {
             counts.live_bytes += bytes;
         }
         if record.lost > site.lost_seen {
-            warn!(site = %node, lost = record.lost, "the site has lost samples");
+            warn!(
+                site = node.as_str(),
+                lost = record.lost,
+                "the site has lost samples"
+            );
             site.lost_seen = record.lost;
         }
         let kept = Record {
@@ -388,9 +400,13 @@ impl Host {
             }
             Ok(Stored::Duplicate) => counts.duplicates += 1,
             Ok(Stored::Gap) => {
-                warn!(site = %node, sequence = record.sequence, "dropped a record past a gap")
+                warn!(
+                    site = node.as_str(),
+                    sequence = record.sequence,
+                    "dropped a record past a gap"
+                )
             }
-            Err(e) => warn!(site = %node, "can't keep a record: {e}"),
+            Err(e) => warn!(site = node.as_str(), "can't keep a record: {e}"),
         }
     }
 

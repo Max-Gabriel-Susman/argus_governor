@@ -29,16 +29,20 @@
 #      made-up definitions, since SunSpec's own aren't in the repository,
 #      and the tests of Ignition's scripts (scada/scripts), the stepping
 #      rules against step-cases.txt among them, with the same Python;
-#   5. both images, debug and release;
-#   6. a static check that none of those builds contains an instruction the
+#   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in
+#      host and the gateway, each in its Sparkplug mode, through the bench's
+#      broker: the site born, a lease arriving, telemetry acknowledged, a
+#      command followed, and both leaving cleanly on Ctrl-C;
+#   6. both images, debug and release;
+#   7. a static check that none of those builds contains an instruction the
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
 #      guard can't see Cargo config files; this check doesn't need to;
-#   7. both images booted under TCG, which checks every instruction executed
+#   8. both images booted under TCG, which checks every instruction executed
 #      against the Goldmont model: the QEMU image must report success, and
 #      the hardware image must reach its Embassy task and halt;
-#   8. the dependency policy in deny.toml: licenses, banned crates, RustSec
+#   9. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
-#   9. the outage drill (scripts/outage-drill.sh): the stand-in host and the
+#  10. the outage drill (scripts/outage-drill.sh): the stand-in host and the
 #      gateway through a stopped host, a frozen host, a gateway restarted
 #      while the host is down and a gateway killed, then the site's two
 #      promises checked from the host's side, for real and reactive power,
@@ -114,6 +118,9 @@ step "Ignition's scripts"
 # Python 3, so their copy of the stepping rules can't drift from
 # step-cases.txt unnoticed. They need nothing beyond the standard library.
 .venv/bin/python -I -m unittest discover -s scada/scripts
+
+step "Sparkplug end to end"
+scripts/sparkplug-e2e.sh
 
 step "Images"
 cargo xtask build
