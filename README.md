@@ -294,7 +294,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel, the core and the decoder input's filter for bare metal;
 3. the tests: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, and the Sparkplug rules, and the Sparkplug codec against its payload vectors;
-4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, and the tests of the SunSpec profile's check;
+4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, and the tests of the SunSpec profile's check and of [Ignition's scripts](#ignition);
 5. both images, debug and release;
 6. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 7. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -569,7 +569,7 @@ With a Sparkplug host as the primary host, the decoder adapter's commands can't 
 
 ### Ignition
 
-Ignition Maker Edition, with Cirrus Link's MQTT Engine, is to take the stand-in host's place as the primary host. `scada/` has what it needs, written to be brought up by hand and not run yet: a compose file for Ignition and the broker, both on 127.0.0.1 only, with the license key, the activation token and the admin password kept in files git ignores; and the Jython for the lease timer and the step handler. The step handler copies the stand-in host's [stepping rules](#commands-to-the-host), and `scada/scripts/step-cases.txt` is the table of cases it's checked against: a test in `governor_upstream` holds the stand-in host's rules and their property test's model to every case, and Ignition's Script Console runs the copy against the same table. [docs/ignition.md](docs/ignition.md) has the bring-up, step by step, and what's still to check on the first one.
+Ignition Maker Edition, with Cirrus Link's MQTT Engine, is to take the stand-in host's place as the primary host. `scada/` has what it needs, written to be brought up by hand and not run yet: a compose file for Ignition and the broker, both on 127.0.0.1 only, with the license key, the activation token and the admin password kept in files git ignores; and the Jython for the lease timer and the step handler. The step handler copies the stand-in host's [stepping rules](#commands-to-the-host), and `scada/scripts/step-cases.txt` is the table of cases it's checked against: a test in `governor_upstream` holds the stand-in host's rules and their property test's model to every case, and Ignition's Script Console runs the copy against the same table. `scripts/ci.sh` runs the Jython's own tests on Python 3, so the copy can't drift from the table unnoticed. [docs/ignition.md](docs/ignition.md) has the bring-up, step by step, and what's still to check on the first one.
 
 ## The decoder input
 

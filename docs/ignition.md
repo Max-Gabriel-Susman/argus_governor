@@ -100,7 +100,7 @@ Check the stepping first. In the Script Console:
 print governor.stepping.check_cases(system.file.readFileAsString("/governor/scripts/step-cases.txt"))
 ```
 
-It prints `[]` when Ignition's copy of the rules agrees with every case in `step-cases.txt`, and the cases it disagrees with otherwise. compose mounts `scada/scripts/` read only at `/governor/scripts` for this. The same table is checked against the stand-in host's rules and against the model in their property test by a test in `governor_upstream`, so the three agree case for case. `scada/scripts/test_scripts.py` checks the plain-Python parts of all three modules on Python 3 (`python3 -m unittest discover -s scada/scripts -v`); Ignition runs them on Jython 2.7, which those tests don't reach, so this console check is the one that counts.
+It prints `[]` when Ignition's copy of the rules agrees with every case in `step-cases.txt`, and the cases it disagrees with otherwise. compose mounts `scada/scripts/` read only at `/governor/scripts` for this. The same table is checked against the stand-in host's rules and against the model in their property test by a test in `governor_upstream`, so the three agree case for case. `scada/scripts/test_scripts.py` checks the plain-Python parts of all three modules on Python 3 (`python3 -m unittest discover -s scada/scripts -v`), and `scripts/ci.sh` runs them on every push; Ignition runs them on Jython 2.7, which those tests don't reach, so this console check is the one that counts.
 
 Then the gateway events:
 

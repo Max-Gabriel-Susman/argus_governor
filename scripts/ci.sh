@@ -16,7 +16,9 @@
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
-#      made-up definitions, since SunSpec's own aren't in the repository;
+#      made-up definitions, since SunSpec's own aren't in the repository,
+#      and the tests of Ignition's scripts (scada/scripts), the stepping
+#      rules against step-cases.txt among them, with the same Python;
 #   5. both images, debug and release;
 #   6. a static check that none of those builds contains an instruction the
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
@@ -92,6 +94,12 @@ fi
 .venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
 .venv/bin/python -I -m unittest discover -s sim/battery
 .venv/bin/python -I -m unittest discover -s profiles
+
+step "Ignition's scripts"
+# The parts of the Jython in scada/scripts that don't need Ignition, on
+# Python 3, so their copy of the stepping rules can't drift from
+# step-cases.txt unnoticed. They need nothing beyond the standard library.
+.venv/bin/python -I -m unittest discover -s scada/scripts
 
 step "Images"
 cargo xtask build
