@@ -177,6 +177,7 @@ argus_governor/
 │   ├── compose.yaml            Ignition Maker Edition and Mosquitto, on 127.0.0.1 only
 │   ├── .env.example            the settings compose.yaml needs, as placeholders
 │   ├── mosquitto/
+│   │   ├── mosquitto.conf      the bench's broker: 127.0.0.1, TLS, client certificates required
 │   │   └── compose.conf        the broker's configuration inside compose
 │   └── scripts/                Jython for Ignition, and its tests on Python 3
 │       ├── stepping.py         the four step commands, copied from the stand-in host
@@ -185,8 +186,10 @@ argus_governor/
 │       ├── step-cases.txt      the step cases the stand-in host's rules and this copy agree on
 │       └── test_scripts.py     tests for the parts that don't need Ignition
 ├── scripts/
+│   ├── broker.sh               runs the bench's broker as your own process
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
+│   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
@@ -587,7 +590,16 @@ Sparkplug B 3.0 runs over MQTT 3.1.1, at QoS 0 and 1, with clean sessions. `gove
 - The task, in `crates/mqtt/src/connection.rs` (the `tokio` feature): given a stream the caller has opened, it sends the CONNECT and then owns the stream and the session. It writes out what the session queues at once, hands on the session's events through a channel, reads the broker's bytes, and runs the session's timers at its next deadline, on the caller's clock, the same one the core gets. Publishing, subscribing and disconnecting go through a handle. One task is one connection: when the session ends, the task shuts the stream down and its last event is the reason, and reconnecting is the caller's. `disconnect` sends a DISCONNECT, so the broker drops the will; dropping every handle closes the connection without one, so the broker publishes the will, as it would if the process had died.
 - TLS, in `crates/mqtt/src/tls.rs` (the `tls` feature): rustls with its ring provider, TLS 1.3 only, trusting only the certificate authority in the file it's given, never the system's roots or a bundled list, and presenting the client's certificate and key, all read as PEM. The broker's certificate must come from that authority and name the host the client asked for (a DNS name, or an IP address in its subject alternative names).
 
-The task is tested on a paused clock against a broker played by hand (the keepalive, the CONNACK and PINGRESP timeouts, a dropped stream, a clean disconnect, dropped handles), and against a real mosquitto that `crates/mqtt/tests/broker.rs` starts on a free loopback port with `crates/mqtt/tests/mosquitto.conf` (plain MQTT, for the test only): a subscription, publishing and receiving at QoS 0 and 1, a PINGREQ answered, a clean disconnect, and the will published after a dropped connection but not after a DISCONNECT. TLS is tested in `crates/mqtt/tests/tls.rs` against a TLS server in the test that requires a client certificate, with certificates openssl makes in a temporary directory: the handshake works and is TLS 1.3, and a broker certificate from another authority, or for another name, is refused. The bench's broker, with TLS on and client certificates required, comes with the gateway's Sparkplug uplink.
+The task is tested on a paused clock against a broker played by hand (the keepalive, the CONNACK and PINGRESP timeouts, a dropped stream, a clean disconnect, dropped handles), and against a real mosquitto that `crates/mqtt/tests/broker.rs` starts on a free loopback port with `crates/mqtt/tests/mosquitto.conf` (plain MQTT, for the test only): a subscription, publishing and receiving at QoS 0 and 1, a PINGREQ answered, a clean disconnect, and the will published after a dropped connection but not after a DISCONNECT. TLS is tested in `crates/mqtt/tests/tls.rs` against a TLS server in the test that requires a client certificate, with certificates openssl makes in a temporary directory: the handshake works and is TLS 1.3, and a broker certificate from another authority, or for another name, is refused.
+
+The bench's broker is mosquitto as your own process, never the system service, with `scada/mosquitto/mosquitto.conf`: on 127.0.0.1 only, TLS 1.3 and up, a client certificate from the project's own authority required, the certificate's common name taken as the user name, and nothing anonymous. `scripts/make-certs.sh DIR [CLIENT...]` makes the authority, the broker's certificate (for 127.0.0.1 and localhost) and one certificate per client (by default `bench-1`, the gateway's default site, and `host`, the stand-in host) in a directory outside the repository: it refuses one inside it, or one that already holds an authority, and makes nothing when it refuses. Keys are EC P-256 and readable only by you. `scripts/broker.sh DIR [PORT]` fills in the config and runs mosquitto on it, on 8883 by default:
+
+```
+scripts/make-certs.sh ~/governor-certs
+scripts/broker.sh ~/governor-certs
+```
+
+`crates/mqtt/tests/bench_broker.rs` runs both scripts, with certificates in a temporary directory and the broker on a free loopback port: a client with a certificate from the authority connects, its messages go through, and the broker logs the certificate's name as the user; a client with a certificate from another authority, one with none, and plain MQTT without TLS are all refused. It also checks the scripts' refusals, the keys' permissions, and that each certificate is the authority's and carries its name. The gateway and the stand-in host don't use the broker yet: that's the Sparkplug uplink, still to come.
 
 | Phase | What happens | What the client does | Next phase |
 | --- | --- | --- | --- |

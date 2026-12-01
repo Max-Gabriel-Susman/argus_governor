@@ -4,7 +4,7 @@ Planned. Nothing on this page has been run. The files are in `scada/`, written t
 
 Ignition Maker Edition takes the stand-in host's place as the primary host: it leases the site its setpoints as Sparkplug B NCMDs, takes the four step commands from buttons on a Perspective view and from the decoder adapter, and shows the site's telemetry with alarms. The site doesn't change: it still takes nothing but leases, and every protective limit stays in force at the site whatever Ignition sends.
 
-It also needs things that aren't in the repository yet. The gateway's Sparkplug uplink, the stand-in host's Sparkplug mode and `scripts/make-certs.sh` come with the next Sparkplug step, and the decoder adapter's Sparkplug mode after that (the Status table in the README says where they stand). The steps below name each one where it's needed.
+It also needs things that aren't in the repository yet. The gateway's Sparkplug uplink and the stand-in host's Sparkplug mode come with the next Sparkplug step (`scripts/make-certs.sh` and the plain broker's config are in already), and the decoder adapter's Sparkplug mode after that (the Status table in the README says where they stand). The steps below name each one where it's needed.
 
 ## What runs where
 
@@ -19,7 +19,7 @@ Both ports are published on 127.0.0.1 only, so nothing outside the workstation r
 
 ### Why the broker runs in Docker beside Ignition
 
-The broker has to be reachable from Ignition inside its container and from the gateway on the workstation, and its certificate names 127.0.0.1 and localhost. A broker run as a plain process, listening on the workstation's 127.0.0.1, can't be reached from a container on Docker's usual network, and running Ignition in the workstation's own network instead would put its web interface on every address the workstation has. So compose runs Mosquitto as a second service in Ignition's network namespace: 127.0.0.1 is then the same address to Ignition as it is to the gateway, the one certificate is good for both, and the broker's port is published on the workstation's 127.0.0.1 beside Ignition's. Its configuration, `scada/mosquitto/compose.conf`, has the same settings as the plain broker the tests run (TLS 1.2 and up, a certificate from our own authority required, the certificate's name as the user name, nothing anonymous), except that it listens on every address inside that namespace, since Docker forwards a published port to the container's own address rather than to its 127.0.0.1.
+The broker has to be reachable from Ignition inside its container and from the gateway on the workstation, and its certificate names 127.0.0.1 and localhost. A broker run as a plain process, listening on the workstation's 127.0.0.1, can't be reached from a container on Docker's usual network, and running Ignition in the workstation's own network instead would put its web interface on every address the workstation has. So compose runs Mosquitto as a second service in Ignition's network namespace: 127.0.0.1 is then the same address to Ignition as it is to the gateway, the one certificate is good for both, and the broker's port is published on the workstation's 127.0.0.1 beside Ignition's. Its configuration, `scada/mosquitto/compose.conf`, has the same settings as the plain broker the tests run, `scada/mosquitto/mosquitto.conf` (a certificate from our own authority required, the certificate's name as the user name, nothing anonymous), except that it listens on every address inside that namespace, since Docker forwards a published port to the container's own address rather than to its 127.0.0.1, and that it takes TLS 1.2 and up where the plain broker takes 1.3 and up: whether MQTT Engine speaks 1.3 hasn't been checked.
 
 The cost: the broker shares Ignition's network, so recreating the `ignition` container takes the broker's network with it, and `docker compose up -d` brings both back. The broker the tests and the drills run is still a plain process of their own, on a free port.
 
@@ -36,7 +36,7 @@ The cost: the broker shares Ignition's network, so recreating the `ignition` con
   scripts/make-certs.sh ~/governor-certs bench-1 ignition argus-input
   ```
 
-  `bench-1` is the site, `ignition` is Ignition's MQTT Engine and `argus-input` the decoder adapter. Each certificate's name is its user name at the broker. (`make-certs.sh` comes with the gateway's Sparkplug uplink.)
+  `bench-1` is the site, `ignition` is Ignition's MQTT Engine and `argus-input` the decoder adapter. Each certificate's name is its user name at the broker.
 
 ### 2. The settings
 

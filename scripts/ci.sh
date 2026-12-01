@@ -16,7 +16,9 @@
 #      filter and adapter, the Sparkplug rules and the MQTT client, the
 #      Sparkplug codec against its payload vectors, the MQTT client against
 #      a mosquitto of its own on a loopback port, and its TLS against a
-#      server in the test, with certificates openssl makes for it;
+#      server in the test, with certificates openssl makes for it, and
+#      against the bench's broker (scripts/broker.sh, with certificates
+#      from scripts/make-certs.sh in a temporary directory);
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on

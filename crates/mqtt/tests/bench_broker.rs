@@ -1,0 +1,452 @@
+//! The bench's broker, as the Sparkplug uplink will use it: certificates from
+//! `scripts/make-certs.sh` in a temporary directory, and mosquitto run by
+//! `scripts/broker.sh` with `scada/mosquitto/mosquitto.conf` on a free
+//! loopback port. TLS only, and a client certificate from our authority
+//! required. It needs mosquitto and openssl, and says so plainly if either
+//! is missing.
+
+#![cfg(feature = "tls")]
+
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use governor_core::time::Instant;
+use governor_mqtt::client::{Config, Event};
+use governor_mqtt::connection::{self, Clock};
+use governor_mqtt::packet::QoS;
+use governor_mqtt::tls;
+use rustls::ClientConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
+
+/// How long anything in these tests may take before it counts as never.
+const NEVER: Duration = Duration::from_secs(10);
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn script(name: &str) -> PathBuf {
+    repo().join("scripts").join(name)
+}
+
+/// A fresh, empty temporary directory, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(what: &str) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "governor-mqtt-{what}-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_certs(dir: &Path, clients: &[&str]) -> Output {
+    if let Err(e) = Command::new("openssl").arg("version").output() {
+        panic!("this test needs openssl, which wouldn't run ({e}): sudo apt install openssl");
+    }
+    Command::new(script("make-certs.sh"))
+        .arg(dir)
+        .args(clients)
+        .output()
+        .expect("scripts/make-certs.sh wouldn't run")
+}
+
+/// A set of certificates made by `scripts/make-certs.sh`.
+fn certificates(what: &str, clients: &[&str]) -> Scratch {
+    let scratch = Scratch::new(what);
+    let out = make_certs(&scratch.0, clients);
+    assert!(
+        out.status.success(),
+        "make-certs.sh failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    scratch
+}
+
+/// The bench's broker, run by `scripts/broker.sh`, which execs mosquitto, so
+/// stopping the child stops the broker.
+struct Broker {
+    child: Child,
+    address: SocketAddr,
+    log: PathBuf,
+}
+
+impl Broker {
+    fn start(certs: &Scratch) -> Self {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("no free loopback port")
+            .port();
+        let log = certs.path("broker.log");
+        let child = Command::new(script("broker.sh"))
+            .arg(&certs.0)
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("scripts/broker.sh wouldn't run");
+        let mut broker = Self {
+            child,
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            log,
+        };
+        let started = std::time::Instant::now();
+        while std::net::TcpStream::connect(broker.address).is_err() {
+            if let Ok(Some(status)) = broker.child.try_wait() {
+                panic!(
+                    "the broker stopped ({status}); it needs mosquitto: sudo apt install \
+                     mosquitto, then sudo systemctl disable --now mosquitto\n{}",
+                    broker.log()
+                );
+            }
+            assert!(
+                started.elapsed() < NEVER,
+                "the broker didn't listen within {NEVER:?}:\n{}",
+                broker.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        broker
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn clock() -> impl Clock {
+    let start = std::time::Instant::now();
+    move || Instant::from_millis(u64::try_from(start.elapsed().as_millis()).unwrap())
+}
+
+/// The TLS configuration for `client`, trusting `authority`'s CA.
+fn client_config(authority: &Scratch, client: &Scratch, name: &str) -> Arc<ClientConfig> {
+    tls::client_config_from_files(
+        &authority.path("ca.crt"),
+        &client.path(&format!("{name}.crt")),
+        &client.path(&format!("{name}.key")),
+    )
+    .unwrap()
+}
+
+/// Waits for the session's first event.
+async fn first_event(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
+    tokio::time::timeout(NEVER, events.recv())
+        .await
+        .expect("no event in time")
+        .expect("the task ended without an event")
+}
+
+/// What a client that the broker won't take sees: a refused handshake, or,
+/// since in TLS 1.3 the client's side of the handshake finishes before the
+/// broker has checked its certificate, a session that closes without ever
+/// being accepted. Returns how it was refused, for the message.
+async fn refused<S>(stream: std::io::Result<S>, id: &str) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let stream = match stream {
+        Err(e) => return format!("handshake: {e}"),
+        Ok(stream) => stream,
+    };
+    let (_handle, mut events) = connection::spawn(Config::new(id), stream, clock()).unwrap();
+    match first_event(&mut events).await {
+        Event::Closed(why) => format!("closed: {why:?}"),
+        other => panic!("{id} was taken by the broker: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_client_with_a_certificate_from_our_authority_connects_and_its_messages_go_through() {
+    let certs = certificates("bench-certs", &[]);
+    let broker = Broker::start(&certs);
+    let config = client_config(&certs, &certs, "bench-1");
+    let stream = tls::connect(broker.address, "127.0.0.1", config)
+        .await
+        .unwrap_or_else(|e| panic!("handshake: {e}\n{}", broker.log()));
+    let (handle, mut events) =
+        connection::spawn(Config::new("governor-test-site"), stream, clock()).unwrap();
+    assert_eq!(
+        first_event(&mut events).await,
+        Event::Connected,
+        "{}",
+        broker.log()
+    );
+    let id = handle
+        .subscribe(&[("test/#", QoS::AtLeastOnce)])
+        .await
+        .unwrap();
+    assert_eq!(
+        first_event(&mut events).await,
+        Event::Subscribed {
+            packet_id: id,
+            results: vec![Some(QoS::AtLeastOnce)],
+        }
+    );
+    handle
+        .publish("test/tls", b"over TLS", QoS::AtMostOnce, false)
+        .await
+        .unwrap();
+    match first_event(&mut events).await {
+        Event::Message(publish) => {
+            assert_eq!(
+                (publish.topic.as_str(), &publish.payload[..]),
+                ("test/tls", &b"over TLS"[..])
+            )
+        }
+        other => panic!("expected the message back, got {other:?}"),
+    }
+    // The broker logs the certificate's common name as the user name.
+    handle.disconnect().await;
+    let log = broker.log();
+    assert!(log.contains("u'bench-1'"), "{log}");
+}
+
+#[tokio::test]
+async fn a_client_certificate_from_another_authority_is_refused() {
+    let certs = certificates("bench-certs", &[]);
+    let other = certificates("other-certs", &["bench-1"]);
+    let broker = Broker::start(&certs);
+    // It trusts the broker, but its own certificate is from elsewhere.
+    let config = client_config(&certs, &other, "bench-1");
+    let how = refused(
+        tls::connect(broker.address, "127.0.0.1", config).await,
+        "governor-test-stranger",
+    )
+    .await;
+    println!("refused by {how}");
+}
+
+#[tokio::test]
+async fn a_client_without_a_certificate_is_refused() {
+    let certs = certificates("bench-certs", &[]);
+    let broker = Broker::start(&certs);
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(certs.path("ca.crt")).unwrap() {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(broker.address).await.unwrap();
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let stream = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await;
+    let how = refused(stream, "governor-test-anonymous").await;
+    println!("refused by {how}");
+}
+
+#[tokio::test]
+async fn plain_mqtt_without_tls_is_refused() {
+    let certs = certificates("bench-certs", &[]);
+    let broker = Broker::start(&certs);
+    let tcp = TcpStream::connect(broker.address).await;
+    let how = refused(tcp, "governor-test-plain").await;
+    println!("refused by {how}");
+}
+
+#[test]
+fn the_broker_listens_on_loopback_only_with_tls_13_and_a_certificate_required() {
+    let template = std::fs::read_to_string(repo().join("scada/mosquitto/mosquitto.conf")).unwrap();
+    let settings: Vec<&str> = template
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    for wanted in [
+        "listener @PORT@ 127.0.0.1",
+        "allow_anonymous false",
+        "require_certificate true",
+        "use_identity_as_username true",
+        "tls_version tlsv1.3",
+        "per_listener_settings false",
+    ] {
+        assert!(settings.contains(&wanted), "{wanted} is missing");
+    }
+    let listeners = settings
+        .iter()
+        .filter(|line| line.starts_with("listener "))
+        .count();
+    assert_eq!(listeners, 1, "one listener, on loopback");
+}
+
+#[test]
+fn make_certs_gives_each_client_a_certificate_from_the_authority_and_keeps_keys_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let certs = certificates("bench-certs", &["site-7", "ignition"]);
+    for name in ["broker", "site-7", "ignition"] {
+        let out = Command::new("openssl")
+            .args(["verify", "-CAfile"])
+            .arg(certs.path("ca.crt"))
+            .arg(certs.path(&format!("{name}.crt")))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let subject = Command::new("openssl")
+            .args(["x509", "-noout", "-subject", "-in"])
+            .arg(certs.path(&format!("{name}.crt")))
+            .output()
+            .unwrap();
+        let subject = String::from_utf8(subject.stdout).unwrap();
+        assert!(
+            subject.trim_end().ends_with(&format!("CN = {name}")),
+            "{subject}"
+        );
+        let mode = |file: &str| {
+            std::fs::metadata(certs.path(file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&format!("{name}.key")), 0o600, "{name}.key");
+        assert_eq!(mode(&format!("{name}.crt")), 0o644, "{name}.crt");
+    }
+    assert_eq!(
+        std::fs::metadata(certs.path("ca.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    // The defaults weren't made, since clients were named.
+    assert!(!certs.path("bench-1.crt").exists());
+    assert!(!certs.path("host.crt").exists());
+}
+
+#[test]
+fn make_certs_makes_the_site_and_the_host_by_default() {
+    let certs = certificates("bench-certs", &[]);
+    for file in [
+        "ca.crt",
+        "broker.crt",
+        "broker.key",
+        "bench-1.crt",
+        "bench-1.key",
+        "host.crt",
+        "host.key",
+    ] {
+        assert!(certs.path(file).exists(), "{file}");
+    }
+    // Nothing left over from making them.
+    let mut names: Vec<String> = std::fs::read_dir(&certs.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "bench-1.crt",
+            "bench-1.key",
+            "broker.crt",
+            "broker.key",
+            "ca.crt",
+            "ca.key",
+            "host.crt",
+            "host.key"
+        ]
+    );
+}
+
+#[test]
+fn make_certs_refuses_the_repository_a_used_directory_and_bad_names() {
+    let inside = repo().join("target").join("governor-certs-refused");
+    let _ = std::fs::remove_dir_all(&inside);
+    let out = make_certs(&inside, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inside the repository"));
+    assert!(!inside.exists(), "a refused directory is never made");
+
+    let certs = certificates("bench-certs", &[]);
+    let before = std::fs::read(certs.path("ca.key")).unwrap();
+    let out = make_certs(&certs.0, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already holds an authority"));
+    assert_eq!(
+        std::fs::read(certs.path("ca.key")).unwrap(),
+        before,
+        "the authority kept"
+    );
+
+    for name in ["broker", "ca", "a/b", "spaces in it", "x+y", ""] {
+        let scratch = Scratch::new("bad-name");
+        let out = make_certs(&scratch.0, &[name]);
+        assert_eq!(out.status.code(), Some(2), "{name:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("can't be a client's name"),
+            "{name:?}"
+        );
+        assert!(!scratch.0.exists(), "{name:?}: nothing made");
+    }
+}
+
+#[test]
+fn broker_sh_refuses_a_bad_port_and_a_directory_without_certificates() {
+    let empty = Scratch::new("no-certs");
+    std::fs::create_dir_all(&empty.0).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(script("broker.sh"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let dir = empty.0.to_str().unwrap();
+    let out = run(&[dir, "1883"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no ca.crt"));
+    for port in ["0", "65536", "99999999", "88a", "-1"] {
+        let out = run(&[dir, port]);
+        assert_eq!(out.status.code(), Some(2), "{port}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("isn't a port"),
+            "{port}"
+        );
+    }
+    let out = run(&[empty.path("missing").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't a directory"));
+    assert!(!empty.path("mosquitto.conf").exists(), "nothing written");
+}
