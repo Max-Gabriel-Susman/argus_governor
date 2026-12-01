@@ -64,6 +64,34 @@
 # through (the output held at 3000 W and 1500 var). It needs strace, and CI
 # doesn't run it yet.
 #
+#     scripts/outage-drill.sh --sparkplug
+#
+# runs phases 1 to 4 and checks 1 and 2 again with both programs in their
+# Sparkplug modes (--uplink sparkplug), through the bench's broker
+# (scripts/broker.sh on a loopback port, with certificates from
+# scripts/make-certs.sh in a temporary directory). Two phases go differently
+# over Sparkplug. There's no acknowledgment timeout, so in phase 2 it's the
+# broker that gives up on the frozen host, once it has been quiet for one
+# and a half keepalives: it publishes the host's will, its STATE offline, and
+# the gateway publishes its NDEATH and leaves. In phase 4 the gateway is
+# killed with 5 samples waiting rather than 8, while the frozen host is
+# still online, so that it dies born. Two more checks, from the host's side:
+#   4. Births and deaths. The host heard an NBIRTH each time the gateway was
+#      born, and never heard data from the site while it wasn't born (it
+#      would have asked for a rebirth, and logged that). When the gateway
+#      was killed, the host heard its NDEATH, the will the broker publishes
+#      for it, with the bdSeq of the birth before.
+#   5. Replays. Records that went out before come back flagged is_historical
+#      (the host counts them), the host kept some records from replays and
+#      some live, and each one it kept carries the time its sample was taken,
+#      not when it was sent: in sequence order, each at least a quarter of a
+#      sample period after the one before. Replays go out at up to 500 a
+#      second, so one stamped as it went would be milliseconds from the next.
+# Phase 5, check 3 and the bandwidth figures belong to the JSON-lines run
+# alone. The run's files go in target/drill-sparkplug, and the broker's log
+# with them. DRILL_BROKER_PORT is the broker's port (default 18884, beside
+# the end-to-end run's 18883). It needs mosquitto and openssl too.
+#
 # Everything goes in target/drill, emptied first: the logs, the host's record
 # file and the gateway's store, left there to read afterwards. Needs sqlite3,
 # to read the store. DRILL_PORT is the host's port (default 7421, so a host
@@ -75,8 +103,19 @@ cd "$(dirname "$0")/.."
 
 target="${CARGO_TARGET_DIR:-target}"
 bin="$target/debug"
-dir="$target/drill"
+# The Sparkplug run keeps its files apart, so both runs can be read after CI.
+if [[ "${1:-}" == --sparkplug ]]; then
+    sparkplug=true
+    dir="$target/drill-sparkplug"
+else
+    sparkplug=false
+    dir="$target/drill"
+fi
 port="${DRILL_PORT:-7421}"
+broker_port="${DRILL_BROKER_PORT:-18884}"
+broker_log="$dir/broker.log"
+# The certificates, in a temporary directory, removed at the end.
+certs=
 host_log="$dir/host.log"
 gateway_log="$dir/gateway.log"
 records="$dir/records.jsonl"
@@ -89,8 +128,17 @@ host_pid=
 gateway_pid=
 strace_pid=
 battery_pid=
+broker_pid=
 # The line the last await found.
 found=
+
+# How each program reaches the other, what the host logs once it's ready,
+# and what the gateway logs once the host has heard its birth: JSON lines
+# here, and Sparkplug's once start_broker has run.
+host_uplink=(--listen "127.0.0.1:$port")
+gateway_uplink=(--upstream "127.0.0.1:$port")
+host_ready="waiting for sites"
+born="connected, birth sent"
 
 # The bench's numbers, which check 1's bound is worked out from: the lease the
 # host offers (passed to it below), the gateway's ramp limit (`max_ramp` in
@@ -133,9 +181,12 @@ fail() {
 
 # However the drill ends, Ctrl-C included, nothing it started keeps running.
 cleanup() {
-    for pid in $host_pid $gateway_pid $strace_pid $battery_pid; do
+    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $broker_pid; do
         kill -KILL "$pid" 2>/dev/null || true
     done
+    if [[ -n "$certs" ]]; then
+        rm -rf "$certs"
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -186,6 +237,22 @@ await() {
     done
 }
 
+# Whether a line of log $1, past its first $4 lines, matches the extended
+# regular expression $2 within $3 seconds. Unlike await, it doesn't fail the
+# drill: it's for what a check judges afterwards.
+within() {
+    local log=$1 pattern=$2 seconds=$3 after=$4
+    local deadline=$((SECONDS + seconds))
+    # grep reads a process substitution, not a pipe, so that its stopping at
+    # the first match can't fail the pipeline under pipefail.
+    while ! grep -E -q "$pattern" < <(tail -n "+$((after + 1))" "$log"); do
+        if ((SECONDS >= deadline)); then
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
 # The number of samples waiting, from a status line.
 waiting() {
     sed -E 's/.*, ([0-9]+) unacknowledged, .*/\1/' <<<"$1"
@@ -201,16 +268,39 @@ last_lease() {
 start_host() {
     local log=${1:-$host_log} kept=${2:-$records} before
     before=$(mark "$log")
-    "$bin/governor_upstream" --listen "127.0.0.1:$port" --setpoint "$setpoint_w" \
+    "$bin/governor_upstream" "${host_uplink[@]}" --setpoint "$setpoint_w" \
         --reactive "$setpoint_var" --duration "$duration_ms" --record "$kept" >>"$log" 2>&1 &
     host_pid=$!
-    await "$log" "waiting for sites" 10 "$before"
+    await "$log" "$host_ready" 10 "$before"
 }
 
 start_gateway() {
     now_ms >>"$starts"
-    "$bin/governor_gateway" --upstream "127.0.0.1:$port" --store "$store" >>"$gateway_log" 2>&1 &
+    "$bin/governor_gateway" "${gateway_uplink[@]}" --store "$store" >>"$gateway_log" 2>&1 &
     gateway_pid=$!
+}
+
+# For --sparkplug: certificates in a temporary directory, the bench's broker
+# on a loopback port, and both programs pointed at it.
+start_broker() {
+    certs=$(mktemp -d)
+    scripts/make-certs.sh "$certs" >"$dir/certs.log" 2>&1 ||
+        fail "scripts/make-certs.sh couldn't make the certificates (it needs openssl)"
+    scripts/broker.sh "$certs" "$broker_port" >"$broker_log" 2>&1 &
+    broker_pid=$!
+    for _ in $(seq 50); do
+        if (: <"/dev/tcp/127.0.0.1/$broker_port") 2>/dev/null; then
+            break
+        fi
+        kill -0 "$broker_pid" 2>/dev/null || fail "the broker stopped (it needs mosquitto): $(tail -n 2 "$broker_log")"
+        sleep 0.1
+    done
+    (: <"/dev/tcp/127.0.0.1/$broker_port") 2>/dev/null || fail "the broker isn't listening on 127.0.0.1:$broker_port"
+    host_uplink=(--uplink sparkplug --broker "127.0.0.1:$broker_port" --certs "$certs")
+    gateway_uplink=(--uplink sparkplug --broker "127.0.0.1:$broker_port" --certs "$certs")
+    host_ready="connected to the broker, online"
+    born="born: sending everything unacknowledged again"
+    say "the broker is up on 127.0.0.1:$broker_port"
 }
 
 stop() {
@@ -419,7 +509,7 @@ command -v sqlite3 >/dev/null || {
 }
 
 case "${1:-}" in
-    "") ;;
+    "" | --sparkplug) ;;
     --slow-disk)
         slow_disk
         exit 0
@@ -434,12 +524,16 @@ case "${1:-}" in
         exit 0
         ;;
     *)
-        echo "usage: scripts/outage-drill.sh [--slow-disk | --battery]" >&2
+        echo "usage: scripts/outage-drill.sh [--sparkplug | --slow-disk | --battery]" >&2
         exit 2
         ;;
 esac
 
 prepare
+if [[ "$sparkplug" == true ]]; then
+    say "over Sparkplug B, through the bench's broker"
+    start_broker
+fi
 start_host
 start_gateway
 await "$gateway_log" "$steady" 20 0
@@ -448,12 +542,15 @@ say "started: the gateway is at 3000 W, on stream $stream"
 
 # The link's bytes in steady state, as the host counted them at its socket:
 # its summary lines over a stretch with no outage, the first line's bytes
-# left out since they came before the stretch began.
-say "steady: counting the link's bytes for ${steady_s} s"
-m=$(mark "$host_log")
-sleep "$steady_s"
-steady_lines=$(tail -n "+$((m + 1))" "$host_log" | grep -F ' telemetry: ' || true)
-steady_reconnects=$(tail -n "+$((m + 1))" "$host_log" | grep -c 'site connected' || true)
+# left out since they came before the stretch began. Over JSON lines only:
+# the Sparkplug figures are still to come.
+if [[ "$sparkplug" == false ]]; then
+    say "steady: counting the link's bytes for ${steady_s} s"
+    m=$(mark "$host_log")
+    sleep "$steady_s"
+    steady_lines=$(tail -n "+$((m + 1))" "$host_log" | grep -F ' telemetry: ' || true)
+    steady_reconnects=$(tail -n "+$((m + 1))" "$host_log" | grep -c 'site connected' || true)
+fi
 
 say "phase 1, host stopped: stopping the host"
 m=$(mark "$gateway_log")
@@ -465,7 +562,7 @@ sleep_until $((last + bound_ms + sample_ms + 500))
 say "  the lease lapsed and the output is at 0 W, with $(waiting "$found") samples waiting; starting the host"
 m=$(mark "$gateway_log")
 start_host
-await "$gateway_log" "connected, birth sent" 15 "$m"
+await "$gateway_log" "$born" 15 "$m"
 await "$gateway_log" "$steady" 25 "$m"
 say "  reconnected, the backlog went up, and the gateway is back at 3000 W"
 
@@ -473,10 +570,18 @@ say "phase 2, host frozen: stopping the host with SIGSTOP"
 m=$(mark "$gateway_log")
 kill -STOP "$host_pid"
 last=$(last_lease)
-await "$gateway_log" "the host acknowledged nothing for 5 s" 15 "$m"
+if [[ "$sparkplug" == true ]]; then
+    # The broker gives up on the host after one and a half keepalives
+    # (7.5 s), publishes its will, and the gateway leaves.
+    await "$gateway_log" "the connection to the broker ended" 20 "$m"
+    gave_up="the broker published the frozen host's will, and the gateway left"
+else
+    await "$gateway_log" "the host acknowledged nothing for 5 s" 15 "$m"
+    gave_up="the gateway gave up on the host after 5 s"
+fi
 await "$gateway_log" "output 0 W, .*lease lapsed" 20 "$m"
 sleep_until $((last + bound_ms + sample_ms + 500))
-say "  the gateway gave up on the host after 5 s, and the output is at 0 W, with $(waiting "$found") samples waiting; resuming the host"
+say "  $gave_up, and the output is at 0 W, with $(waiting "$found") samples waiting; resuming the host"
 m=$(mark "$gateway_log")
 kill -CONT "$host_pid"
 await "$gateway_log" "$steady" 30 "$m"
@@ -501,15 +606,41 @@ await "$gateway_log" "lease accepted" 15 "$m"
 await "$gateway_log" "$steady" 25 "$m"
 say "  a lease quoting the new boot nonce came, and the gateway is back at 3000 W"
 
-say "phase 4, gateway killed: freezing the host until 8 samples wait"
+# Over Sparkplug, the gateway must die born, so it's killed before the broker
+# gives up on the frozen host (7.5 s), with 5 samples waiting rather than 8.
+if [[ "$sparkplug" == true ]]; then
+    kill_waiting=5
+    kill_pattern=', ([5-9]|[1-9][0-9]+) unacknowledged, '
+else
+    kill_waiting=8
+    kill_pattern=', ([89]|[1-9][0-9]+) unacknowledged, '
+fi
+say "phase 4, gateway killed: freezing the host until $kill_waiting samples wait"
 m=$(mark "$gateway_log")
 kill -STOP "$host_pid"
-await "$gateway_log" ', ([89]|[1-9][0-9]+) unacknowledged, ' 25 "$m"
+await "$gateway_log" "$kill_pattern" 25 "$m"
 waited=$(waiting "$found")
+if [[ "$sparkplug" == true ]]; then
+    if grep -q "the connection to the broker ended" < <(tail -n "+$((m + 1))" "$gateway_log"); then
+        fail "the broker gave up on the frozen host before $kill_waiting samples waited, so the gateway wouldn't die born"
+    fi
+    # The birth the host heard last, whose bdSeq the gateway's will carries.
+    killed_bd_seq=$(sed -nE 's/.* INFO birth site="[^"]*" bd_seq=([0-9]+) .*/\1/p' "$host_log" | tail -n 1)
+    host_mark=$(mark "$host_log")
+fi
 kill -KILL "$gateway_pid"
 wait "$gateway_pid" 2>/dev/null || true
 say "  killed the gateway with $waited samples waiting; resuming the host and starting the gateway again"
 kill -CONT "$host_pid"
+if [[ "$sparkplug" == true ]]; then
+    # Judged in check 4. Nothing the gateway sent could be its NDEATH: it
+    # died at once, so only the broker could have published it, as its will.
+    will_heard=false
+    if [[ -n "$killed_bd_seq" ]] &&
+        within "$host_log" " INFO death site=\"[^\"]*\" bd_seq=$killed_bd_seq( |\$)" 10 "$host_mark"; then
+        will_heard=true
+    fi
+fi
 m=$(mark "$gateway_log")
 start_gateway
 await "$gateway_log" "telemetry store open" 10 "$m"
@@ -523,7 +654,12 @@ say "  it came back on stream $stream with $kept samples waiting, sent them, and
 stop "$gateway_pid"
 stop "$host_pid"
 
-battery_phases
+if [[ "$sparkplug" == true ]]; then
+    stop "$broker_pid"
+    broker_pid=
+else
+    battery_phases
+fi
 
 passed=true
 
@@ -697,6 +833,84 @@ else
     passed=false
 fi
 
+# The drill's verdict, once every check has had its say.
+finish() {
+    if [[ "$passed" == true ]]; then
+        say "PASS, in $SECONDS s; the logs are in $dir"
+    else
+        fail "a check failed"
+    fi
+}
+
+if [[ "$sparkplug" == true ]]; then
+    # Check 4. From the host's log: it heard every birth the gateway logged,
+    # it never heard data from the site while it wasn't born (it would have
+    # asked for a rebirth, and logged it), and the killed gateway's will
+    # reached it (phase 4).
+    births=$(grep -c ' INFO birth site=' "$host_log" || true)
+    borns=$(grep -c "$born" "$gateway_log" || true)
+    unborn=$(grep -c 'lost track of the site' "$host_log" || true)
+    will="the host heard the NDEATH with bdSeq ${killed_bd_seq:-?}"
+    [[ "$will_heard" == true ]] || will="the host never heard an NDEATH with bdSeq ${killed_bd_seq:-?}"
+    summary="the gateway was born $borns times and the host heard $births NBIRTHs, and asked for $unborn rebirths for data from a site that wasn't born; after the gateway's kill -9, $will"
+    if ((births >= 5 && births == borns && unborn == 0)) && [[ "$will_heard" == true ]]; then
+        say "check 4, the host hears each birth before any data, and a killed gateway's will: $summary: PASS"
+    else
+        say "check 4, the host hears each birth before any data, and a killed gateway's will: $summary: FAIL"
+        passed=false
+    fi
+
+    # Check 5. The replays the host counted, each one a record that came
+    # flagged is_historical, then the records it kept, in sequence order (as
+    # check 2 found them): how many came from replays and how many live, and
+    # how close each came after the one before, by the time it carries. Only
+    # records of the same gateway run are compared: a run takes its first
+    # sample as it starts, which can be soon after the last run's last one.
+    replays_heard=$({ grep -F ' telemetry: ' "$host_log" || true; } | sed -nE 's/.* replays=([0-9]+) .*/\1/p' |
+        awk '{ n += $1 } END { print n + 0 }')
+    least_ms=$((sample_ms / 4))
+    grep -F "\"stream\":$stream," "$records" |
+        sed -nE 's/.*"replay":(true|false),.*"time_ms":([0-9]+),.*/\2 \1/p' >"$dir/kept.txt" || true
+    read -r kept_replays kept_live near closest < <(
+        awk -v least="$least_ms" '
+            # The gateway run going at time t: the last one started by then.
+            function run_of(t,    r, i) {
+                r = 0
+                for (i = 1; i <= runs; i++) if (start[i] <= t) r = i
+                return r
+            }
+            FILENAME == ARGV[1] { start[++runs] = $1 + 0; next }
+            {
+                t = $1 + 0
+                r = run_of(t)
+                if ($2 == "true") replays++
+                else live++
+                if (FNR > 1 && r == was_run) {
+                    gap = t - was
+                    if (closest == "" || gap < closest) closest = gap
+                    if (gap < least) {
+                        near++
+                        if (near <= 5) printf "    record %d carries %d, %d ms after the one before\n", FNR, t, gap > "/dev/stderr"
+                    }
+                }
+                was = t
+                was_run = r
+            }
+            END { printf "%d %d %d %d\n", replays + 0, live + 0, near + 0, closest == "" ? -1 : closest }
+        ' "$starts" "$dir/kept.txt"
+    )
+    [[ -n "${closest:-}" ]] || fail "check 5 couldn't be worked out"
+    summary="the host heard $replays_heard replayed records flagged is_historical, and of the $((kept_replays + kept_live)) records it kept, $kept_replays from replays and $kept_live live, the closest came $closest ms after the one before, by the times they carry ($least_ms ms at least)"
+    if ((replays_heard > 0 && kept_replays > 0 && kept_live > 0 && near == 0 && closest >= least_ms)); then
+        say "check 5, replays come back flagged, with their original times: $summary: PASS"
+    else
+        say "check 5, replays come back flagged, with their original times: $summary, $near too close: FAIL"
+        passed=false
+    fi
+    finish
+    exit 0
+fi
+
 # Check 3, worked out in phase 5.
 printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
 [[ "$check3_passed" == true ]] || passed=false
@@ -765,8 +979,4 @@ else
     passed=false
 fi
 
-if [[ "$passed" == true ]]; then
-    say "PASS, in $SECONDS s; the logs are in $dir"
-else
-    fail "a check failed"
-fi
+finish

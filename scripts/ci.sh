@@ -49,7 +49,12 @@
 #      and the link's bandwidth measured, steady and in a replay; then the
 #      gateway killed while it drives the battery simulator over Modbus,
 #      with each device profile, and the battery's own heartbeat timeout
-#      checked from the simulator's side.
+#      checked from the simulator's side;
+#  11. the outage drill over Sparkplug (scripts/outage-drill.sh
+#      --sparkplug): the same four outages through the bench's broker, the
+#      same two promises, and from the host's side, each birth heard before
+#      any data, a killed gateway's will, and replays flagged is_historical
+#      with their original times.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, mosquitto (with its system service
@@ -168,5 +173,8 @@ cargo deny check
 
 step "Outage drill"
 scripts/outage-drill.sh
+
+step "Outage drill over Sparkplug"
+scripts/outage-drill.sh --sparkplug
 
 printf '\nci: all checks passed\n'
