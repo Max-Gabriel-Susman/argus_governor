@@ -4,7 +4,9 @@
 //! The NBIRTH declares every metric with its name, alias and datatype. NDATA
 //! then sends telemetry by alias alone, without the datatype, as Sparkplug
 //! 3.0 recommends. An NCMD may name a metric or give its alias, and may leave
-//! its datatype out; if it gives one, it must be the metric's.
+//! its datatype out; if it gives one, it must be the metric's. Every reader
+//! here finds a metric by [`Metric::refers_to`]'s rule, so a name and an
+//! alias that disagree are neither metric.
 //!
 //! | Metric | Alias | Datatype | Written by the host |
 //! | --- | --- | --- | --- |
@@ -203,12 +205,14 @@ impl Name {
         matches!(self, Self::Rebirth | Self::Ack) || Self::LEASE.contains(&self)
     }
 
-    fn by_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|n| n.as_str() == name)
+    /// Which metric this is, by [`Metric::refers_to`].
+    fn of(metric: &Metric) -> Option<Self> {
+        Self::ALL.into_iter().find(|n| n.is(metric))
     }
 
-    fn by_alias(alias: u64) -> Option<Self> {
-        Self::ALL.into_iter().find(|n| n.alias() == Some(alias))
+    /// Whether `metric` is this one, by [`Metric::refers_to`].
+    fn is(self, metric: &Metric) -> bool {
+        metric.refers_to(self.as_str(), self.alias())
     }
 }
 
@@ -438,14 +442,7 @@ pub fn commands(payload: &Payload) -> Vec<Command> {
     let mut lease_at = None;
     let mut lease_bad = None;
     for metric in &payload.metrics {
-        let name = match (&metric.name, metric.alias) {
-            (Some(text), _) => Name::by_name(text),
-            (None, Some(alias)) => Name::by_alias(alias),
-            (None, None) => None,
-        };
-        // A metric that gives both must give a matching pair.
-        let name = name.filter(|n| metric.alias.is_none_or(|a| n.alias() == Some(a)));
-        let Some(name) = name else {
+        let Some(name) = Name::of(metric) else {
             out.push(Command::Refused(Refusal::Unknown {
                 name: metric.name.clone(),
                 alias: metric.alias,
@@ -555,16 +552,11 @@ pub fn ack_command(through: u64) -> Payload {
     }
 }
 
-/// Reads what an NBIRTH says about the site, by name. For the stand-in host
-/// and the tests. None if the boot nonce is missing or null, or any of the
-/// three is malformed.
+/// Reads what an NBIRTH says about the site. For the stand-in host and the
+/// tests. None if the boot nonce is missing or null, or any of the three is
+/// malformed.
 pub fn read_birth(payload: &Payload) -> Option<Birth> {
-    let find = |name: Name| {
-        payload
-            .metrics
-            .iter()
-            .find(|m| m.name.as_deref() == Some(name.as_str()))
-    };
+    let find = |name: Name| payload.metrics.iter().find(|m| name.is(m));
     // A metric that may be null: Some(None) when it is.
     let nullable = |name: Name| -> Option<Option<&Value>> {
         let metric = find(name)?;
@@ -595,15 +587,10 @@ pub fn read_birth(payload: &Payload) -> Option<Birth> {
     })
 }
 
-/// Reads a telemetry record back from its NDATA, by alias. For the stand-in
-/// host and the tests. None if any of the eight is missing or malformed.
+/// Reads a telemetry record back from its NDATA. For the stand-in host and
+/// the tests. None if any of the eight is missing or malformed.
 pub fn read_data(payload: &Payload) -> Option<Telemetry> {
-    let find = |name: Name| {
-        payload
-            .metrics
-            .iter()
-            .find(|m| m.alias == name.alias() || m.name.as_deref() == Some(name.as_str()))
-    };
+    let find = |name: Name| payload.metrics.iter().find(|m| name.is(m));
     let int = |name: Name| match find(name)?.value {
         Some(Value::Int(v)) => Some(v),
         _ => None,
@@ -678,9 +665,17 @@ mod tests {
     #[test]
     fn every_metric_has_its_own_name_and_alias() {
         for a in Name::ALL {
-            assert_eq!(Name::by_name(a.as_str()), Some(a));
+            let named = Metric {
+                name: Some(a.as_str().into()),
+                ..Metric::default()
+            };
+            assert_eq!(Name::of(&named), Some(a));
             if let Some(alias) = a.alias() {
-                assert_eq!(Name::by_alias(alias), Some(a));
+                let aliased = Metric {
+                    alias: Some(alias),
+                    ..Metric::default()
+                };
+                assert_eq!(Name::of(&aliased), Some(a));
             }
             for b in Name::ALL {
                 if a != b {
@@ -926,6 +921,89 @@ mod tests {
     }
 
     #[test]
+    fn a_record_reads_back_by_name_and_by_name_with_its_alias_too() {
+        let record = record(false, true);
+        let by_alias = data(5, 1, &record);
+        for keep_alias in [false, true] {
+            let mut payload = by_alias.clone();
+            for (metric, name) in payload.metrics.iter_mut().zip(Name::TELEMETRY) {
+                metric.name = Some(name.as_str().into());
+                if !keep_alias {
+                    metric.alias = None;
+                }
+            }
+            assert_eq!(read_data(&payload), Some(record), "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn a_metric_whose_name_and_alias_disagree_is_neither_in_a_record() {
+        let record = record(false, true);
+        // Named output_var, with output_w's alias, ahead of the rest: by
+        // alias it would pass for output_w, and by name for output_var.
+        let mut payload = data(5, 1, &record);
+        payload.metrics[1].name = Some(Name::OutputVar.as_str().into());
+        payload.metrics[1].alias = Name::OutputW.alias();
+        payload.metrics[1].value = Some(Value::Int(99));
+        payload.metrics.swap(0, 1);
+        assert_eq!(read_data(&payload), None, "{payload:?}");
+        // The same metric with its own alias is read.
+        payload.metrics[0].alias = Name::OutputVar.alias();
+        let mut expected = record;
+        expected.sample.output_var = 99;
+        assert_eq!(read_data(&payload), Some(expected));
+    }
+
+    #[test]
+    fn a_metric_whose_name_and_alias_disagree_is_neither_in_a_birth() {
+        let site = Birth {
+            boot_nonce: 77,
+            last_lease_sequence: Some(5),
+            acked: Some(9),
+        };
+        let mut payload = birth(5, 0, 0, &site);
+        assert_eq!(read_birth(&payload), Some(site));
+        let nonce = payload
+            .metrics
+            .iter_mut()
+            .find(|m| m.name.as_deref() == Some(Name::BootNonce.as_str()))
+            .unwrap();
+        nonce.alias = Name::Ack.alias();
+        assert_eq!(read_birth(&payload), None);
+    }
+
+    #[test]
+    fn a_command_whose_name_and_alias_disagree_is_neither() {
+        let payload = Payload {
+            metrics: vec![
+                Metric {
+                    name: Some(Name::Ack.as_str().into()),
+                    alias: Name::Rebirth.alias(),
+                    value: Some(Value::Long(8)),
+                    ..Metric::default()
+                },
+                Metric {
+                    name: Some(Name::Rebirth.as_str().into()),
+                    alias: Name::Rebirth.alias(),
+                    value: Some(Value::Boolean(true)),
+                    ..Metric::default()
+                },
+            ],
+            ..Payload::default()
+        };
+        assert_eq!(
+            commands(&payload),
+            [
+                Command::Refused(Refusal::Unknown {
+                    name: Some(Name::Ack.as_str().into()),
+                    alias: Name::Rebirth.alias(),
+                }),
+                Command::Rebirth,
+            ]
+        );
+    }
+
+    #[test]
     fn a_whole_lease_in_one_command_is_a_lease() {
         assert_eq!(commands(&lease_command(&LEASE)), [Command::Lease(LEASE)]);
         let extremes = Lease {
@@ -947,7 +1025,7 @@ mod tests {
         let mut payload = lease_command(&LEASE);
         payload.metrics.reverse();
         for metric in &mut payload.metrics {
-            let name = Name::by_name(metric.name.as_deref().unwrap()).unwrap();
+            let name = Name::of(metric).unwrap();
             metric.name = None;
             metric.alias = name.alias();
             metric.datatype = None;

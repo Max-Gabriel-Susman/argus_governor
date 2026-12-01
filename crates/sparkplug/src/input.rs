@@ -16,7 +16,8 @@
 //! | `Input/command` | 3 | String | no: the command's name, null in the NBIRTH |
 //! | `Input/sequence` | 4 | UInt64 | no: the command's number in this run; in the NBIRTH, the last one sent, null before the first |
 //!
-//! Each NDATA carries all three `Input/` metrics, by alias. The command's
+//! Each NDATA carries all three `Input/` metrics, by alias. The readers find
+//! each metric by [`Metric::refers_to`]'s rule, as the site's do. The command's
 //! name is the stand-in host's (`real-up`, `real-down`, `reactive-up`,
 //! `reactive-down`); this module only checks that it's there and short,
 //! and the host refuses a name it doesn't know, as its command port does.
@@ -178,12 +179,13 @@ pub fn data(timestamp_ms: u64, seq: u8, step: &Step) -> Payload {
     }
 }
 
-/// A metric by its name, or by its alias if it has no name.
+/// A metric by [`Metric::refers_to`]'s rule: by its name, and by its alias
+/// only if it has no name; a name with another metric's alias is neither.
 fn find(payload: &Payload, name: Name) -> Option<&Metric> {
-    payload.metrics.iter().find(|m| match (&m.name, m.alias) {
-        (Some(text), _) => text == name.as_str(),
-        (None, alias) => alias.is_some() && alias == name.alias(),
-    })
+    payload
+        .metrics
+        .iter()
+        .find(|m| m.refers_to(name.as_str(), name.alias()))
 }
 
 /// A metric's value: Some(None) when it's null, None when it's missing or
@@ -567,7 +569,7 @@ mod tests {
             spoil(2, Some(by_alias(4, Some(Value::Int(7))))),
             // An alias the node doesn't have, in place of the sequence.
             spoil(2, Some(by_alias(9, Some(Value::Long(7))))),
-            // A name with the sequence's alias: the name wins.
+            // A name the node doesn't have, with the sequence's alias.
             spoil(
                 2,
                 Some(Metric {
@@ -584,6 +586,43 @@ mod tests {
         let longest = "x".repeat(MAX_COMMAND_BYTES);
         let payload = spoil(1, Some(by_alias(3, Some(Value::String(longest.clone())))));
         assert_eq!(read_step(&payload), Some(step(RUN, 7, &longest)));
+    }
+
+    #[test]
+    fn a_metric_whose_name_and_alias_disagree_is_neither() {
+        let good = data(1, 1, &step(RUN, 7, "real-up"));
+        // The sequence by name, with the run nonce's alias: neither the
+        // sequence nor the run nonce, so the step is missing its sequence.
+        let mut payload = good.clone();
+        payload.metrics[2] = Metric {
+            name: Some(Name::Sequence.as_str().into()),
+            alias: Name::RunNonce.alias(),
+            value: Some(Value::Long(7)),
+            ..Metric::default()
+        };
+        assert_eq!(read_step(&payload), None, "{payload:?}");
+        // Ahead of the run nonce, it doesn't pass for the run nonce either.
+        payload.metrics.swap(0, 2);
+        payload.metrics[2] = by_alias(4, Some(Value::Long(7)));
+        assert_eq!(read_step(&payload), None, "{payload:?}");
+        // With its own alias, it's the sequence.
+        let mut payload = good.clone();
+        payload.metrics[2].name = Some(Name::Sequence.as_str().into());
+        assert_eq!(read_step(&payload), Some(step(RUN, 7, "real-up")));
+        // And the birth: the run nonce named, with the command's alias.
+        let node = Birth {
+            run_nonce: RUN,
+            last_sequence: Some(3),
+        };
+        let mut payload = birth(1, 0, 0, &node);
+        assert_eq!(read_birth(&payload), Some(node));
+        let nonce = payload
+            .metrics
+            .iter_mut()
+            .find(|m| m.name.as_deref() == Some(Name::RunNonce.as_str()))
+            .unwrap();
+        nonce.alias = Name::Command.alias();
+        assert_eq!(read_birth(&payload), None);
     }
 
     #[test]

@@ -174,6 +174,21 @@ impl Payload {
 }
 
 impl Metric {
+    /// Whether this is the metric with `name` and `alias` (None for a
+    /// metric with no alias, such as `bdSeq`). The one rule every reader in
+    /// this crate uses: a metric that gives a name is known by it, and if it
+    /// gives an alias as well, the alias must be that name's; one that gives
+    /// only an alias is known by the alias. A name and an alias that
+    /// disagree make it no metric at all, rather than whichever one a
+    /// reader happens to look at first.
+    pub fn refers_to(&self, name: &str, alias: Option<u64>) -> bool {
+        match (&self.name, self.alias) {
+            (Some(text), given) => text == name && (given.is_none() || given == alias),
+            (None, Some(given)) => Some(given) == alias,
+            (None, None) => false,
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(name) = &self.name {
@@ -412,6 +427,33 @@ mod tests {
             value: Some(value),
             ..Metric::default()
         }
+    }
+
+    #[test]
+    fn a_metric_is_known_by_its_name_or_its_alias_never_by_a_pair_that_disagree() {
+        let given = |name: Option<&str>, alias: Option<u64>| Metric {
+            name: name.map(Into::into),
+            alias,
+            ..Metric::default()
+        };
+        // By name alone, by alias alone, and by both when they agree.
+        assert!(given(Some("Telemetry/Ack"), None).refers_to("Telemetry/Ack", Some(2)));
+        assert!(given(None, Some(2)).refers_to("Telemetry/Ack", Some(2)));
+        assert!(given(Some("Telemetry/Ack"), Some(2)).refers_to("Telemetry/Ack", Some(2)));
+        // A metric with no alias goes by name alone.
+        assert!(given(Some("bdSeq"), None).refers_to("bdSeq", None));
+        assert!(!given(None, Some(2)).refers_to("bdSeq", None));
+        // Not by another name, or another alias.
+        assert!(!given(Some("Telemetry/Ack"), None).refers_to("Telemetry/Ac", Some(2)));
+        assert!(!given(None, Some(3)).refers_to("Telemetry/Ack", Some(2)));
+        // A name and an alias that disagree are neither metric.
+        let disagreeing = given(Some("Telemetry/Ack"), Some(3));
+        assert!(!disagreeing.refers_to("Telemetry/Ack", Some(2)));
+        assert!(!disagreeing.refers_to("Site/boot_nonce", Some(3)));
+        assert!(!given(Some("bdSeq"), Some(3)).refers_to("bdSeq", None));
+        // And a metric that gives neither is no metric.
+        assert!(!given(None, None).refers_to("bdSeq", None));
+        assert!(!given(None, None).refers_to("Telemetry/Ack", Some(2)));
     }
 
     #[test]
