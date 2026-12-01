@@ -6,7 +6,9 @@ Run from the repository's root with Python 3:
 
 They check stepping.py against step-cases.txt and against a plain model,
 Steps in steps.py against the cases of crates/sparkplug/src/input.rs's unit
-tests, and next_lease in lease.py. Nothing here needs Ignition. They run on
+tests, steps.py's functions for Ignition against a stand-in for its system
+module (the write check and the locks), and next_lease in lease.py. Nothing
+here needs Ignition. They run on
 Python 3; Ignition runs the scripts on Jython 2.7, which these tests can't
 reach.
 """
@@ -184,6 +186,251 @@ class StepsCheck(unittest.TestCase):
         s.birth(1, RUN + 1, None)
         self.assertEqual(s.take(RUN + 1, 1), steps.TAKEN)
         self.assertEqual(s.take(RUN, 10), steps.OTHER_RUN)
+
+
+class Good(object):
+    """A tag's quality, or a write's result: both answer isGood()."""
+
+    def __init__(self, good):
+        self.good = good
+
+    def isGood(self):
+        return self.good
+
+    def __repr__(self):
+        return "Good" if self.good else "Bad"
+
+
+class Value(object):
+    def __init__(self, value, good):
+        self.value = value
+        self.quality = Good(good)
+
+
+class Tags(object):
+    """system.tag, as far as steps.py uses it: tags in a dict, reads and
+    writes that can be made to fail per tag, and a hook called on each."""
+
+    def __init__(self):
+        self.values = {}
+        self.bad_reads = set()
+        self.bad_writes = set()
+        self.writes = []
+        self.on_call = None
+
+    def readBlocking(self, paths):
+        if self.on_call is not None:
+            self.on_call("read", paths)
+        return [Value(self.values.get(p), p in self.values and p not in self.bad_reads) for p in paths]
+
+    def writeBlocking(self, paths, values):
+        if self.on_call is not None:
+            self.on_call("write", paths)
+        self.writes.append(list(zip(paths, values)))
+        results = []
+        for path, value in zip(paths, values):
+            if path in self.bad_writes:
+                results.append(Good(False))
+            else:
+                self.values[path] = value
+                results.append(Good(True))
+        return results
+
+
+class Logger(object):
+    def __init__(self):
+        self.lines = []
+
+    def _log(self, line):
+        self.lines.append(line)
+
+    warn = info = debug = _log
+
+
+class Util(object):
+    def __init__(self):
+        self.logger = Logger()
+
+    def getLogger(self, name):
+        return self.logger
+
+
+class System(object):
+    def __init__(self):
+        self.tag = Tags()
+        self.util = Util()
+
+
+W = steps.HELD + "/setpoint_w"
+VAR = steps.HELD + "/setpoint_var"
+CHANGES = steps.HELD + "/changes"
+BD_SEQ = steps.INPUT_NODE + "/bdSeq"
+RUN_NONCE = steps.INPUT_NODE + "/Input/run_nonce"
+SEQUENCE = steps.INPUT_NODE + "/Input/sequence"
+REBIRTH = steps.INPUT_NODE + "/Node Control/Rebirth"
+
+
+class LockedSteps(steps.Steps):
+    """Steps that records whether the check's lock was held at each call."""
+
+    def __init__(self, held):
+        steps.Steps.__init__(self)
+        self.held = held
+
+    def birth(self, *args):
+        self.held.append(("birth", steps._steps_lock.locked()))
+        return steps.Steps.birth(self, *args)
+
+    def death(self, *args):
+        self.held.append(("death", steps._steps_lock.locked()))
+        return steps.Steps.death(self, *args)
+
+    def take(self, *args):
+        self.held.append(("take", steps._steps_lock.locked()))
+        return steps.Steps.take(self, *args)
+
+
+class StepHandler(unittest.TestCase):
+    """steps.py's functions for Ignition, with a stand-in for system."""
+
+    def setUp(self):
+        self.system = System()
+        self.tags = self.system.tag
+        self.tags.values.update({W: 3000, VAR: 1500, CHANGES: 4})
+        steps.system = self.system
+        saved = steps._steps
+        steps._steps = steps.Steps()
+
+        def restore():
+            del steps.system
+            steps._steps = saved
+
+        self.addCleanup(restore)
+
+    def tearDown(self):
+        self.assertFalse(steps._held_lock.locked(), "the held setpoints' lock was left held")
+        self.assertFalse(steps._steps_lock.locked(), "the check's lock was left held")
+
+    def held(self):
+        return self.tags.values[W], self.tags.values[VAR], self.tags.values[CHANGES]
+
+    def birth(self, bd_seq=0, run_nonce=RUN, sequence=None):
+        self.tags.values.update({BD_SEQ: bd_seq, RUN_NONCE: run_nonce})
+        if sequence is None:
+            self.tags.values.pop(SEQUENCE, None)
+        else:
+            self.tags.values[SEQUENCE] = sequence
+        steps.on_input_birth()
+
+    def test_a_step_writes_the_new_held_setpoints_and_counts_the_change(self):
+        self.assertEqual(steps.on_button("real-up"), "held 3500 W, 1500 var")
+        self.assertEqual(self.held(), (3500, 1500, 5))
+        self.assertEqual(self.tags.writes, [[(W, 3500), (VAR, 1500), (CHANGES, 5)]])
+
+    def test_a_refused_step_writes_nothing(self):
+        self.tags.values.update({W: 5000, VAR: 0})
+        self.assertEqual(
+            steps.on_button("real-up"), "refused: real power is at its limit, 5000 W; held 5000 W, 0 var"
+        )
+        self.assertEqual(steps.on_button("jump"), "refused: no such command")
+        self.assertEqual(self.tags.writes, [])
+
+    def test_held_setpoints_that_cant_be_read_are_refused_and_nothing_written(self):
+        self.tags.bad_reads.add(CHANGES)
+        self.assertEqual(steps.on_button("real-up"), "refused: the held setpoints can't be read")
+        self.assertEqual(self.tags.writes, [])
+
+    def test_held_setpoints_outside_the_rating_are_refused_and_nothing_written(self):
+        self.tags.values.update({W: 4500, VAR: 2180})
+        self.assertTrue(steps.on_button("reactive-down").startswith("refused: 4500 W and 2180 var exceed"))
+        self.assertEqual(self.tags.writes, [])
+
+    def test_a_failed_write_is_reported_and_never_as_held(self):
+        self.tags.bad_writes.update([W, VAR, CHANGES])
+        reply = steps.on_button("real-up")
+        self.assertEqual(reply, "failed: the held setpoints weren't all written; check them")
+        self.assertEqual(self.held(), (3000, 1500, 4))
+        self.assertTrue(any("real-up failed" in line for line in self.system.util.logger.lines))
+
+    def test_a_write_that_fails_for_one_tag_alone_is_reported_too(self):
+        for path in (W, VAR, CHANGES):
+            self.tags.bad_writes = set([path])
+            reply = steps.on_button("reactive-down")
+            self.assertTrue(reply.startswith("failed: "), (path, reply))
+
+    def test_the_held_setpoints_are_read_and_written_under_their_lock(self):
+        calls = []
+        self.tags.on_call = lambda kind, paths: calls.append((kind, steps._held_lock.locked()))
+        steps.on_button("real-up")
+        self.assertEqual(calls, [("read", True), ("write", True)])
+
+    def test_the_adapters_births_deaths_and_steps_are_checked_under_the_checks_lock(self):
+        held = []
+        steps._steps = LockedSteps(held)
+        reads = []
+
+        def on_call(kind, paths):
+            reads.append((kind, paths[0], steps._steps_lock.locked(), steps._held_lock.locked()))
+
+        self.tags.on_call = on_call
+        self.birth(bd_seq=2)
+        steps.on_input_step(RUN, 1, "real-up")
+        steps.on_input_death(2)
+        self.assertEqual(held, [("birth", True), ("take", True), ("death", True)])
+        self.assertEqual(
+            reads,
+            [
+                ("read", BD_SEQ, True, False),
+                ("read", W, True, True),
+                ("write", W, True, True),
+            ],
+            "the birth is read under the check's lock, and a step taken is applied under both",
+        )
+
+    def test_a_step_from_the_adapter_is_applied_once(self):
+        self.birth()
+        self.assertEqual(steps.on_input_step(RUN, 1, "real-up"), "held 3500 W, 1500 var")
+        self.assertEqual(steps.on_input_step(RUN, 1, "real-up"), steps.NOT_NEW)
+        self.assertEqual(steps.on_input_step(RUN, 2, "real-down"), "held 3000 W, 1500 var")
+        self.assertEqual(self.held(), (3000, 1500, 6))
+
+    def test_the_birth_takes_the_last_sequence_from_its_tags(self):
+        self.birth(sequence=6)
+        self.assertEqual(steps.on_input_step(RUN, 6, "real-up"), steps.NOT_NEW)
+        self.assertEqual(steps.on_input_step(RUN, 7, "real-up"), "held 3500 W, 1500 var")
+
+    def test_a_step_from_an_adapter_that_isnt_born_asks_for_a_rebirth(self):
+        self.assertEqual(steps.on_input_step(RUN, 1, "real-up"), steps.NOT_BORN)
+        self.assertEqual(self.tags.writes, [[(REBIRTH, True)]])
+        self.birth(bd_seq=3)
+        steps.on_input_death(3)
+        self.assertEqual(steps.on_input_step(RUN, 1, "real-up"), steps.NOT_BORN)
+        self.assertEqual(self.held(), (3000, 1500, 4))
+
+    def test_steps_from_many_threads_at_once_are_each_applied(self):
+        # Eight threads, each stepping real power up and back down 25 times.
+        # Every step is carried out, since none can reach a limit, so with
+        # no step lost the count is 400 and real power is back at 0 W.
+        import threading
+
+        self.tags.values.update({W: 0, VAR: 0, CHANGES: 0})
+        replies = []
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, old)
+
+        def press():
+            for _ in range(25):
+                replies.append(steps.on_button("real-up"))
+                replies.append(steps.on_button("real-down"))
+
+        threads = [threading.Thread(target=press) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertTrue(all(r.startswith("held ") for r in replies))
+        self.assertEqual(self.held(), (0, 0, 400))
 
 
 SITE = (77, None)

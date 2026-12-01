@@ -21,6 +21,8 @@
 # and are what the buttons and the tag change scripts call: docs/ignition.md
 # says which.
 
+import threading
+
 try:
     stepping = governor.stepping  # noqa: F821, Ignition's project library
 except NameError:
@@ -92,31 +94,32 @@ HELD = "[default]Governor/Held"
 INPUT_NODE = "[MQTT Engine]Edge Nodes/bench/argus-input"
 
 _steps = Steps()
-_lock = None
+
+# Ignition can run tag change scripts and button actions on more than one
+# thread at once. _steps_lock guards _steps, and _held_lock guards each read,
+# step and write of the held setpoints, so two steps can't both start from
+# the same held setpoints and one of them be lost. A step from the adapter
+# holds _steps_lock while it takes _held_lock, so steps are applied in the
+# order they're taken. Nothing takes the two the other way round, so they
+# can't deadlock. Both are made here, once, when the module loads.
+_steps_lock = threading.Lock()
+_held_lock = threading.Lock()
 
 
 def _logger():
     return system.util.getLogger("governor.steps")  # noqa: F821
 
 
-def _held_lock():
-    global _lock
-    if _lock is None:
-        import threading
-
-        _lock = threading.Lock()
-    return _lock
-
-
 def apply_step(command, source):
     """Steps the held setpoints by command, from source (for the log).
     Returns what the stand-in host's command port would answer: the new
-    held setpoints, or why the command was refused."""
+    held setpoints, or why the command was refused. If the write fails, it
+    says so instead, since the held setpoints may then be partly changed."""
     if command not in stepping.COMMANDS:
         _logger().warn("%s: no such command %r" % (source, command))
         return "refused: no such command"
     paths = [HELD + "/setpoint_w", HELD + "/setpoint_var", HELD + "/changes"]
-    with _held_lock():
+    with _held_lock:
         values = system.tag.readBlocking(paths)  # noqa: F821
         if not all(v.quality.isGood() for v in values):
             _logger().warn("%s: %s refused, the held setpoints can't be read" % (source, command))
@@ -132,7 +135,16 @@ def apply_step(command, source):
         if refused is not None:
             _logger().info("%s: %s refused, %s" % (source, command, refused))
             return "refused: %s; held %d W, %d var" % (refused, setpoint_w, setpoint_var)
-        system.tag.writeBlocking(paths, [next_w, next_var, changes + 1])  # noqa: F821
+        results = system.tag.writeBlocking(paths, [next_w, next_var, changes + 1])  # noqa: F821
+        if not all(r.isGood() for r in results):
+            # Some of the three may have been written. Held setpoints the
+            # step left outside the rating fail check_held, so the lease
+            # timer sends nothing and the last lease runs out.
+            _logger().warn(
+                "%s: %s failed, the held setpoints weren't all written: %s"
+                % (source, command, list(results))
+            )
+            return "failed: the held setpoints weren't all written; check them"
     _logger().info("%s: %s, held %d W, %d var" % (source, command, next_w, next_var))
     return "held %d W, %d var" % (next_w, next_var)
 
@@ -143,31 +155,45 @@ def on_button(command):
 
 
 def on_input_birth():
-    """The adapter's NBIRTH, read from its tags."""
-    values = system.tag.readBlocking(  # noqa: F821
-        [INPUT_NODE + "/bdSeq", INPUT_NODE + "/Input/run_nonce", INPUT_NODE + "/Input/sequence"]
-    )
-    if not (values[0].quality.isGood() and values[1].quality.isGood()):
-        _logger().warn("argus-input: a birth without a bdSeq or a run nonce")
-        return
-    last = values[2].value if values[2].quality.isGood() else None
-    if last is not None:
-        last = int(last)
-    _steps.birth(int(values[0].value), int(values[1].value), last)
+    """The adapter's NBIRTH, read from its tags.
+
+    MQTT Engine updates each tag as its message arrives, and this script
+    reads them afterwards, so an NDATA that came just after the NBIRTH may
+    already have moved Input/sequence on. Reading the tags can't tell the
+    birth's value from that one, so the gap can't be closed from here. Within
+    a run the sequence only rises, though, so once the birth's own value is
+    in the tag, the value read is that or a later one: the steps that came in the gap are skipped as already
+    taken, and none is ever taken twice. A step that arrives late is worse
+    than one that never arrives. Holding _steps_lock from the read to the
+    birth at least keeps a step from being taken in between."""
+    with _steps_lock:
+        values = system.tag.readBlocking(  # noqa: F821
+            [INPUT_NODE + "/bdSeq", INPUT_NODE + "/Input/run_nonce", INPUT_NODE + "/Input/sequence"]
+        )
+        if not (values[0].quality.isGood() and values[1].quality.isGood()):
+            _logger().warn("argus-input: a birth without a bdSeq or a run nonce")
+            return
+        last = values[2].value if values[2].quality.isGood() else None
+        if last is not None:
+            last = int(last)
+        _steps.birth(int(values[0].value), int(values[1].value), last)
     _logger().info("argus-input: born, run %d, last sequence %s" % (int(values[1].value), last))
 
 
 def on_input_death(bd_seq):
     """The adapter's NDEATH, with its bdSeq."""
-    if _steps.death(int(bd_seq)):
+    with _steps_lock:
+        ended = _steps.death(int(bd_seq))
+    if ended:
         _logger().info("argus-input: dead")
 
 
 def on_input_step(run_nonce, sequence, command):
     """One NDATA from the adapter: its three Input/ metrics."""
-    why = _steps.take(int(run_nonce), int(sequence))
-    if why == TAKEN:
-        return apply_step(command, "argus-input %d" % int(sequence))
+    with _steps_lock:
+        why = _steps.take(int(run_nonce), int(sequence))
+        if why == TAKEN:
+            return apply_step(command, "argus-input %d" % int(sequence))
     _logger().info("argus-input: step %s ignored, %s" % (sequence, why))
     if why == NOT_BORN:
         # Sparkplug's rule for data from a node the host hasn't seen born.
