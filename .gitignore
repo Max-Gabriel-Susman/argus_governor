@@ -1,5 +1,8 @@
 /target
 # The gateway's telemetry store, when it runs from here.
 /telemetry.db*
+# Ignition's license key, activation token and admin password, for the bench.
+/scada/.env
+/scada/secrets/
 # Python's bytecode, from running the decoder's scripts and tests.
 __pycache__/

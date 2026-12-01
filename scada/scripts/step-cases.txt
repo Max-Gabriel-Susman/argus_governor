@@ -1,0 +1,77 @@
+# The step cases: what each command does to the held setpoints.
+#
+# One case a line, six fields split by ';':
+#   setpoint_w;setpoint_var;command;next_w;next_var;refusal
+# The refusal is empty when the command is carried out. A refused command
+# leaves the setpoints as they were.
+#
+# The stand-in host's rules (sim/upstream/src/setpoints.rs) and the plain
+# model in its property test both agree with every line, checked by a test
+# in governor_upstream. stepping.py's check_cases runs Ignition's copy of the
+# rules against the same lines.
+
+# Each command, one step its own way.
+1000;550;real-up;1500;550;
+1000;550;real-down;500;550;
+1000;550;reactive-up;1000;1100;
+1000;550;reactive-down;1000;0;
+0;0;real-up;500;0;
+0;0;reactive-up;0;550;
+0;0;reactive-down;0;-550;
+
+# Real power steps down through 0 W into charging, and back up.
+500;0;real-down;0;0;
+0;0;real-down;-500;0;
+-500;0;real-down;-1000;0;
+-4500;0;real-up;-4000;0;
+4500;0;real-down;4000;0;
+
+# Real power stops at 5000 W either way, and a step a limit cuts short goes
+# as far as the limit.
+4800;0;real-up;5000;0;
+5000;0;real-up;5000;0;real power is at its limit, 5000 W
+-4800;0;real-down;-5000;0;
+-4999;0;real-down;-5000;0;
+-5000;0;real-down;-5000;0;real power is at its limit, -5000 W, charging
+5000;0;real-down;4500;0;
+1;1;real-down;-499;1;
+
+# Reactive power stops at 2200 var either way.
+0;1650;reactive-up;0;2200;
+0;2200;reactive-up;0;2200;reactive power is at its limit, 2200 var
+2000;2200;reactive-up;2000;2200;reactive power is at its limit, 2200 var
+0;-2000;reactive-down;0;-2200;
+-3000;-1900;reactive-down;-3000;-2200;
+0;-2200;reactive-down;0;-2200;reactive power is at its limit, -2200 var
+3000;-2200;reactive-up;3000;-1650;
+
+# A real step cuts reactive power back to what the rating leaves, keeping
+# its sign. 4500 W leaves 2179 var, 4600 W leaves 1959, 4999 W leaves 99, and
+# 5000 W leaves none.
+3000;2200;real-up;3500;2200;
+4000;2200;real-up;4500;2179;
+4000;-2200;real-up;4500;-2179;
+-4000;-2200;real-down;-4500;-2179;
+4500;-2179;real-up;5000;0;
+4500;1000;real-up;5000;0;
+4600;1000;real-up;5000;0;
+-4600;-1000;real-down;-5000;0;
+
+# Stepping back doesn't give the vars back: a limit cut them.
+5000;0;real-down;4500;0;
+
+# A reactive step stops at what the rating leaves, and never moves real
+# power.
+4500;1650;reactive-up;4500;2179;
+4500;2179;reactive-up;4500;2179;the 5000 VA rating leaves no more reactive power beside 4500 W
+4500;2179;reactive-down;4500;1629;
+4500;-2179;reactive-down;4500;-2179;the 5000 VA rating leaves no more reactive power beside 4500 W
+4500;-2179;reactive-up;4500;-1629;
+-4500;2179;reactive-up;-4500;2179;the 5000 VA rating leaves no more reactive power beside -4500 W
+4600;1500;reactive-up;4600;1959;
+4600;1959;reactive-up;4600;1959;the 5000 VA rating leaves no more reactive power beside 4600 W
+4999;2;reactive-up;4999;99;
+4999;99;reactive-up;4999;99;the 5000 VA rating leaves no more reactive power beside 4999 W
+4999;99;reactive-down;4999;-99;
+5000;0;reactive-up;5000;0;the 5000 VA rating leaves no more reactive power beside 5000 W
+-5000;0;reactive-down;-5000;0;the 5000 VA rating leaves no more reactive power beside -5000 W

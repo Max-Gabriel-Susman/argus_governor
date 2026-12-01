@@ -31,6 +31,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise |
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Started: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime, the site's metrics, the session as a state machine, and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node) with the host's check that takes each of its steps once, all with unit and property tests. Nothing uses it yet: the gateway still talks JSON lines |
+| Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, and the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to. It needs the gateway's Sparkplug uplink, which isn't built yet |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
 | Specs | Over-the-air updates, remote access with its threat model, and the PLC's trip, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md), [docs/remote-access.md](docs/remote-access.md) and [docs/register-map.md](docs/register-map.md). Nothing in them is built, and the decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are proposals with their alternatives |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
@@ -149,12 +150,24 @@ argus_governor/
 ├── docs/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
+│   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
 │   ├── inventory/
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   ├── ota.md                  over-the-air updates: the specification, planned
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map, starting with the PLC's trip, planned
 │   └── remote-access.md        remote access and the threat model: the specification, planned
+├── scada/                      Ignition and its broker, for the bench, brought up by hand
+│   ├── compose.yaml            Ignition Maker Edition and Mosquitto, on 127.0.0.1 only
+│   ├── .env.example            the settings compose.yaml needs, as placeholders
+│   ├── mosquitto/
+│   │   └── compose.conf        the broker's configuration inside compose
+│   └── scripts/                Jython for Ignition, and its tests on Python 3
+│       ├── stepping.py         the four step commands, copied from the stand-in host
+│       ├── steps.py            the step handler, for the buttons and the decoder adapter
+│       ├── lease.py            the lease timer
+│       ├── step-cases.txt      the step cases the stand-in host's rules and this copy agree on
+│       └── test_scripts.py     tests for the parts that don't need Ignition
 ├── scripts/
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
@@ -482,6 +495,10 @@ With a Sparkplug host as the primary host, the decoder adapter's commands can't 
 - The metrics: `bdSeq` and `Node Control/Rebirth`, as the site has them; `Input/run_nonce` (UInt64), drawn fresh each time the adapter starts; `Input/command` (String), the command's name, null in the NBIRTH; and `Input/sequence` (UInt64), the command's number in this run, which the NBIRTH holds as the last one sent (null before the first). Each NDATA carries the three `Input/` metrics by alias. Its NDEATH is the same as the site's, `bdSeq` alone.
 - The host takes a step only from a born node, only from the run its latest NBIRTH announced, and only with a sequence above the last one it took from that run. A repeated or older sequence, a step from another run, and a step from a node that isn't born all change nothing. An NDEATH ends the birth only if it carries the birth's `bdSeq`, so a will from an older connection, published late, doesn't. A rebirth of the same run keeps the last sequence taken; a new run starts from what its birth says. The birth's last sequence covers a host that restarted: anything sent before the birth counts as taken, since a step that arrives late is worse than one that never arrives.
 - The command's name is the stand-in host's (`real-up`, `real-down`, `reactive-up`, `reactive-down`). The check only asks that it be there and at most 32 bytes; the host refuses a name it doesn't know, as its command port does.
+
+### Ignition
+
+Ignition Maker Edition, with Cirrus Link's MQTT Engine, is to take the stand-in host's place as the primary host. `scada/` has what it needs, written to be brought up by hand and not run yet: a compose file for Ignition and the broker, both on 127.0.0.1 only, with the license key, the activation token and the admin password kept in files git ignores; and the Jython for the lease timer and the step handler. The step handler copies the stand-in host's [stepping rules](#commands-to-the-host), and `scada/scripts/step-cases.txt` is the table of cases it's checked against: a test in `governor_upstream` holds the stand-in host's rules and their property test's model to every case, and Ignition's Script Console runs the copy against the same table. [docs/ignition.md](docs/ignition.md) has the bring-up, step by step, and what's still to check on the first one.
 
 ## The decoder input
 

@@ -371,6 +371,123 @@ mod tests {
         );
     }
 
+    /// The table Ignition's copy of these rules is checked against.
+    const STEP_CASES: &str = include_str!("../../../scada/scripts/step-cases.txt");
+
+    /// One line of the table: the line number, the held setpoints, the
+    /// command, the setpoints after it, and the refusal if it was refused.
+    type Case = (usize, i32, i32, Command, i32, i32, Option<String>);
+
+    fn step_cases() -> Vec<Case> {
+        let mut cases = Vec::new();
+        for (index, line) in STEP_CASES.lines().enumerate() {
+            let number = index + 1;
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split(';').collect();
+            assert_eq!(fields.len(), 6, "line {number}: six fields");
+            let int = |field: &str| -> i32 {
+                field
+                    .parse()
+                    .unwrap_or_else(|e| panic!("line {number}: {field:?}: {e}"))
+            };
+            let command = Command::from_name(fields[2].trim())
+                .unwrap_or_else(|| panic!("line {number}: no command {:?}", fields[2]));
+            let refused = Some(fields[5].trim().to_string()).filter(|r| !r.is_empty());
+            cases.push((
+                number,
+                int(fields[0]),
+                int(fields[1]),
+                command,
+                int(fields[3]),
+                int(fields[4]),
+                refused,
+            ));
+        }
+        cases
+    }
+
+    #[test]
+    fn the_step_cases_table_is_what_the_rules_and_the_model_do() {
+        let cases = step_cases();
+        assert!(cases.len() >= 40, "the table has {} cases", cases.len());
+        for (number, w, var, command, next_w, next_var, refused) in cases {
+            let start = Held::new(w, var).unwrap_or_else(|e| panic!("line {number}: {e}"));
+            match (start.step(command), &refused) {
+                (Ok(next), None) => assert_eq!(
+                    (next.setpoint_w(), next.setpoint_var()),
+                    (next_w, next_var),
+                    "line {number}: {command} from {start}"
+                ),
+                (Err(why), Some(expected)) => {
+                    assert_eq!(&why.to_string(), expected, "line {number}");
+                    assert_eq!(
+                        (next_w, next_var),
+                        (w, var),
+                        "line {number}: a refusal changes nothing"
+                    );
+                }
+                (got, _) => panic!("line {number}: {command} from {start} gave {got:?}"),
+            }
+            let expected = refused.is_none().then_some((next_w, next_var));
+            assert_eq!(
+                model_step(w, var, command),
+                expected,
+                "line {number}: the model"
+            );
+        }
+    }
+
+    #[test]
+    fn the_step_cases_table_covers_every_command_and_every_kind_of_limit() {
+        let cases = step_cases();
+        let refusal = |w, var, command| Held::new(w, var).unwrap().step(command).err();
+        for command in Command::ALL {
+            assert!(
+                cases.iter().any(|c| c.3 == command && c.6.is_none()),
+                "{command} carried out"
+            );
+            assert!(
+                cases.iter().any(|c| c.3 == command && c.6.is_some()),
+                "{command} refused"
+            );
+        }
+        let refusals: Vec<Refused> = cases
+            .iter()
+            .filter_map(|c| refusal(c.1, c.2, c.3))
+            .collect();
+        for kind in [
+            Refused::RealAtLimit(REAL_LIMIT_W),
+            Refused::RealAtLimit(-REAL_LIMIT_W),
+            Refused::ReactiveAtLimit(REACTIVE_LIMIT_VAR),
+            Refused::ReactiveAtLimit(-REACTIVE_LIMIT_VAR),
+        ] {
+            assert!(refusals.contains(&kind), "{kind:?}");
+        }
+        assert!(
+            refusals.iter().any(|r| matches!(r, Refused::NoRoom { .. })),
+            "the rating refusing a reactive step"
+        );
+        // Steps cut short: real power by its limit, reactive power by its
+        // range and by the rating, and reactive power cut by a real step.
+        let carried: Vec<&Case> = cases.iter().filter(|c| c.6.is_none()).collect();
+        let real = |c: &&&Case| matches!(c.3, Command::RealUp | Command::RealDown);
+        assert!(
+            carried
+                .iter()
+                .any(|c| real(&c) && (c.4 - c.1).abs() < REAL_STEP_W)
+        );
+        assert!(carried.iter().any(|c| !real(&c)
+            && (c.5 - c.2).abs() < REACTIVE_STEP_VAR
+            && c.5.abs() == REACTIVE_LIMIT_VAR));
+        assert!(carried.iter().any(|c| !real(&c)
+            && (c.5 - c.2).abs() < REACTIVE_STEP_VAR
+            && c.5.abs() < REACTIVE_LIMIT_VAR));
+        assert!(carried.iter().any(|c| real(&c) && c.5.abs() < c.2.abs()));
+    }
+
     // The model: the rules as plainly as they can be put, with the rating's
     // room from a floating-point square root. That's exact here: every
     // number is far below 2^52, and the root of a whole number that isn't a

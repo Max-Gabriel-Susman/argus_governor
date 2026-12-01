@@ -1,0 +1,69 @@
+# Ignition Maker Edition as the primary host, and Mosquitto as the MQTT
+# broker, for the bench. Planned: this file hasn't been brought up yet.
+# docs/ignition.md has the bring-up, step by step. From scada/:
+#
+#     cp .env.example .env    # then fill it in
+#     docker compose up -d
+#
+# Ignition's web interface is then on http://127.0.0.1:8088, and the broker
+# on 127.0.0.1:8883 for the gateway and the stand-in host. Neither is
+# published on any other address.
+
+name: argus-governor-scada
+
+services:
+  ignition:
+    # The official image, pinned. Check the tag on Docker Hub before the first
+    # bring-up, and move it only on purpose.
+    image: inductiveautomation/ignition:8.3.0
+    environment:
+      ACCEPT_IGNITION_EULA: "Y"
+      IGNITION_EDITION: maker
+      GATEWAY_ADMIN_USERNAME: ${GATEWAY_ADMIN_USERNAME:?set it in scada/.env}
+      GATEWAY_ADMIN_PASSWORD_FILE: /run/secrets/gateway-admin-password
+      # A Maker license is leased, so the gateway needs an internet
+      # connection to activate it and to keep the lease.
+      IGNITION_LICENSE_KEY: ${IGNITION_LICENSE_KEY:?set it in scada/.env}
+      IGNITION_ACTIVATION_TOKEN: ${IGNITION_ACTIVATION_TOKEN:?set it in scada/.env}
+      # Cirrus Link's MQTT Engine, from the module file mounted below.
+      ACCEPT_MODULE_LICENSES: com.cirruslink.mqtt.engine.gateway
+      ACCEPT_MODULE_CERTS: com.cirruslink.mqtt.engine.gateway
+    secrets:
+      - gateway-admin-password
+    ports:
+      # The gateway's web interface.
+      - "127.0.0.1:8088:8088"
+      # The broker, which runs in this container's network (see mosquitto).
+      - "127.0.0.1:8883:8883"
+    volumes:
+      # A named volume: a bind mount here would start empty and stop the
+      # gateway from starting.
+      - ignition-data:/usr/local/bin/ignition/data
+      - ${MQTT_ENGINE_MODULE:?set it in scada/.env}:/usr/local/bin/ignition/user-lib/modules/MQTT-Engine.modl:ro
+      # The scripts, read only, so the Script Console can check the stepping
+      # against step-cases.txt.
+      - ./scripts:/governor/scripts:ro
+
+  mosquitto:
+    # The broker runs in Ignition's network namespace, so 127.0.0.1 is the
+    # same address to Ignition inside the container as it is to the gateway
+    # and the stand-in host outside it, and the broker's certificate (for
+    # 127.0.0.1 and localhost) is good for all three. Its port is published
+    # on the ignition service above.
+    image: eclipse-mosquitto:2.0.18
+    network_mode: service:ignition
+    depends_on:
+      - ignition
+    # As you, so it can read the keys in CERTS_DIR, which only you can.
+    user: "${HOST_UID:?set it in scada/.env}:${HOST_GID:?set it in scada/.env}"
+    command: ["mosquitto", "-c", "/governor/mosquitto.conf"]
+    volumes:
+      - ./mosquitto/compose.conf:/governor/mosquitto.conf:ro
+      - ${CERTS_DIR:?set it in scada/.env}:/governor/certs:ro
+
+volumes:
+  ignition-data:
+
+secrets:
+  gateway-admin-password:
+    file: ./secrets/gateway-admin-password
