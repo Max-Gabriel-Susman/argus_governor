@@ -20,7 +20,8 @@
 #   crates/input      governor_input, the decoder input's adapter: the decoder's
 #                     output on stdin, through the filter, to the command port
 #   crates/mqtt       the MQTT 3.1.1 client Sparkplug needs: the packets and
-#                     the client's session, with no I/O
+#                     the client's session, with no I/O, and behind features,
+#                     the task that runs it over a stream, and TLS
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
@@ -92,6 +93,16 @@ rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled
 # (--battery modbus), until the core's own codec (milestone 3). TCP only:
 # without the default features, which add RTU over a serial port.
 tokio-modbus = { version = "=0.17.0", default-features = false, features = ["tcp"] }
+# TLS for governor_mqtt's connection to the broker. Without the default
+# features, which pick aws-lc-rs for the crypto (a C and assembly build of
+# its own): ring instead, TLS 1.3 only. ring is under Apache-2.0 and ISC,
+# hence ISC in deny.toml, and rustls brings subtle (BSD-3-Clause), which
+# deny.toml allows for that crate alone.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+# PEM files, read with the parser rustls's own types carry, rather than
+# rustls-pemfile, which RustSec lists as unmaintained (RUSTSEC-2025-0134).
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }

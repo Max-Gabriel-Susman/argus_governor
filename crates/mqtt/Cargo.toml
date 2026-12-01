@@ -8,6 +8,17 @@ publish.workspace = true
 [dependencies]
 # The caller's monotonic clock, the same Instant the core and the gateway use.
 governor_core = { workspace = true }
+tokio = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[features]
+# The task that runs a session over any stream (`connection`).
+tokio = ["dep:tokio"]
+# TLS for that stream, from our own authority (`tls`).
+tls = ["tokio", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls"]
 
 [dev-dependencies]
 proptest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

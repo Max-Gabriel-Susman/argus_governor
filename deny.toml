@@ -17,14 +17,24 @@ yanked = "deny"
 [licenses]
 # Every crate in the graph must carry one of these. Anything else fails the
 # check, including the non-commercial licenses of the dnp3 and rodbus crates.
-allow = ["Apache-2.0", "MIT", "MPL-2.0", "Unicode-3.0"]
+# ISC is for ring, rustls's crypto in governor_mqtt (ISC and Apache-2.0
+# together), and untrusted, which ring uses.
+allow = ["Apache-2.0", "ISC", "MIT", "MPL-2.0", "Unicode-3.0"]
 confidence-threshold = 0.93
+# rustls depends on subtle, for constant-time comparisons, whatever its
+# crypto provider. BSD-3-Clause is allowed for that crate alone, so nothing
+# else under it gets in unnoticed.
+exceptions = [{ allow = ["BSD-3-Clause"], crate = "subtle" }]
 
 [bans]
 # Two versions of one crate is a warning. syn 2 is expected: darling, under
-# embassy-executor's macros, hasn't moved to syn 3 yet.
+# embassy-executor's macros, hasn't moved to syn 3 yet, and getrandom 0.2 is
+# what ring 0.17, under rustls, still uses.
 multiple-versions = "warn"
-skip = [{ crate = "syn@2", reason = "darling still uses syn 2" }]
+skip = [
+    { crate = "syn@2", reason = "darling still uses syn 2" },
+    { crate = "getrandom@0.2", reason = "ring 0.17 still uses getrandom 0.2" },
+]
 # A dependency without a version requirement can change under us. The
 # workspace's own crates are path dependencies and never published, so they
 # are allowed one.

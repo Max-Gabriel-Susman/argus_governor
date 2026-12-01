@@ -6,13 +6,17 @@
 # In order, stopping at the first failure:
 #   1. formatting (cargo fmt);
 #   2. lints, with warnings as errors (clippy): the host crates and their
-#      tests, the loader for UEFI with and without its qemu feature, and the
-#      kernel, the core and the decoder input's filter for bare metal;
-#   3. the tests, on the host: unit tests, the property tests for the core,
-#      the gateway's store and its register maps' scaling, the stand-in
-#      host's setpoint stepping, the decoder input's filter and adapter,
-#      the Sparkplug rules and the MQTT client, and the Sparkplug codec
-#      against its payload vectors;
+#      tests, with every feature and the MQTT client without its I/O
+#      features too, the loader for UEFI with and without its qemu feature,
+#      and the kernel, the core and the decoder input's filter for bare
+#      metal;
+#   3. the tests, on the host, with every feature: unit tests, the property
+#      tests for the core, the gateway's store and its register maps'
+#      scaling, the stand-in host's setpoint stepping, the decoder input's
+#      filter and adapter, the Sparkplug rules and the MQTT client, the
+#      Sparkplug codec against its payload vectors, the MQTT client against
+#      a mosquitto of its own on a loopback port, and its TLS against a
+#      server in the test, with certificates openssl makes for it;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
@@ -38,7 +42,8 @@
 #      checked from the simulator's side.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
-# objdump (binutils), cargo-deny, sqlite3, and python3 with its venv module
+# objdump (binutils), cargo-deny, sqlite3, mosquitto (with its system service
+# disabled: the test runs its own), openssl, and python3 with its venv module
 # (python3-venv); pip fetches pymodbus the first time. QEMU_TIMEOUT bounds the QEMU
 # image's boot (default 120 s here) and HALT_TIMEOUT the hardware image's,
 # which only ends at the timeout because it halts (default 30 s).
@@ -76,7 +81,10 @@ step "Formatting"
 cargo fmt --all --check
 
 step "Lints"
-cargo clippy --workspace --exclude governor_loader --exclude governor_kernel --all-targets -- -D warnings
+# Every feature of the host crates (governor_mqtt's tokio and tls), and
+# governor_mqtt without them too, the way its no-I/O users build it.
+cargo clippy --workspace --exclude governor_loader --exclude governor_kernel --all-targets --all-features -- -D warnings
+cargo clippy --package governor_mqtt --all-targets -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi --features qemu -- -D warnings
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
@@ -84,7 +92,7 @@ cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 
 step "Tests"
-cargo test --workspace --exclude governor_loader --exclude governor_kernel
+cargo test --workspace --exclude governor_loader --exclude governor_kernel --all-features
 
 step "Battery simulator"
 # -I keeps PYTHONPATH (a sourced ROS setup, say) out of the venv's Python.
