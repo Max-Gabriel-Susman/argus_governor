@@ -33,6 +33,22 @@ pub struct IssuerId(pub u16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootNonce(pub u64);
 
+impl BootNonce {
+    /// Every nonce the node draws is below this, 2^53. A host may hold the
+    /// nonce as a signed 64-bit integer (Ignition does) or as a double (a
+    /// browser's number does), and below 2^53 neither can change it: no sign
+    /// to flip, and no bits a double would round away. A nonce drawn from a
+    /// full u64 would come back negative from about half of all boots, and
+    /// the node would refuse every lease quoting it.
+    pub const LIMIT: u64 = 1 << 53;
+
+    /// The nonce for a random number from the OS: its low 53 bits, so
+    /// 2^53 equally likely nonces.
+    pub const fn from_random(random: u64) -> Self {
+        Self(random & (Self::LIMIT - 1))
+    }
+}
+
 /// A lease as it arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lease {
@@ -276,6 +292,35 @@ mod tests {
         };
         assert_eq!(leases.offer(&replay, at(0)), Err(Rejected::WrongBootNonce));
         assert_eq!(leases.setpoint(at(0)), None);
+    }
+
+    #[test]
+    fn a_boot_nonce_from_any_random_number_is_below_2_to_the_53() {
+        assert_eq!(BootNonce::LIMIT, 9_007_199_254_740_992);
+        for random in [u64::MAX, 1 << 63, (1 << 53) | 5, 1 << 53, i64::MAX as u64] {
+            let nonce = BootNonce::from_random(random);
+            assert!(
+                nonce.0 < BootNonce::LIMIT,
+                "{random:#x} gave {:#x}",
+                nonce.0
+            );
+            // A host holding it as a signed 64-bit integer reads it back.
+            assert_eq!(nonce.0 as i64 as u64, nonce.0);
+            assert!(nonce.0 as i64 >= 0);
+        }
+    }
+
+    #[test]
+    fn a_boot_nonce_keeps_every_one_of_the_random_numbers_low_53_bits() {
+        let below = BootNonce::LIMIT - 1;
+        assert_eq!(BootNonce::from_random(below), BootNonce(below));
+        assert_eq!(BootNonce::from_random(u64::MAX), BootNonce(below));
+        assert_eq!(BootNonce::from_random(1 << 53), BootNonce(0));
+        assert_eq!(BootNonce::from_random((1 << 63) | 5), BootNonce(5));
+        assert_eq!(BootNonce::from_random(0), BootNonce(0));
+        for bit in 0..53 {
+            assert_eq!(BootNonce::from_random(1 << bit), BootNonce(1 << bit));
+        }
     }
 
     #[test]

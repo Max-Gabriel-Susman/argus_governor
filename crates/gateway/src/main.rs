@@ -99,12 +99,9 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // The boot nonce is drawn fresh at every start, so no lease from before
-    // it can count. So is a stream ID, but only a new store takes it: one
-    // that kept records from before keeps their stream.
-    let (boot_nonce, new_stream) = match (getrandom::u64(), getrandom::u64()) {
-        (Ok(nonce), Ok(stream)) => (BootNonce(nonce), stream),
-        (Err(e), _) | (_, Err(e)) => {
+    let (boot_nonce, new_stream) = match draw() {
+        Ok(drawn) => drawn,
+        Err(e) => {
             eprintln!("governor_gateway: no random number from the OS: {e}");
             return ExitCode::FAILURE;
         }
@@ -336,6 +333,17 @@ impl Reporter {
     }
 }
 
+/// This start's boot nonce and a stream ID, from the OS.
+///
+/// The boot nonce is drawn fresh at every start, so no lease from before it
+/// can count. It keeps 53 of the random bits ([`BootNonce::from_random`]), so
+/// a host that holds it as a signed 64-bit integer, as Ignition does, or as a
+/// double quotes back the same number. The stream ID is drawn too, but only a
+/// new store takes it: one that kept records from before keeps their stream.
+fn draw() -> Result<(BootNonce, u64), getrandom::Error> {
+    Ok((BootNonce::from_random(getrandom::u64()?), getrandom::u64()?))
+}
+
 /// The options, or `None` for --help.
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut options = Options {
@@ -396,6 +404,18 @@ mod tests {
 
     fn options(args: &[&str]) -> Result<Option<Options>, String> {
         parse(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn every_boot_nonce_drawn_fits_a_signed_64_bit_integer_and_a_double() {
+        // From a full u64, each draw would be at or above 2^53 with odds of
+        // 2047 in 2048, so 1,000 draws all below it can't be luck.
+        for _ in 0..1_000 {
+            let (nonce, _) = draw().unwrap();
+            assert!(nonce.0 < BootNonce::LIMIT, "{:#x}", nonce.0);
+            assert!(i64::try_from(nonce.0).is_ok());
+            assert_eq!(nonce.0 as f64 as u64, nonce.0);
+        }
     }
 
     #[test]

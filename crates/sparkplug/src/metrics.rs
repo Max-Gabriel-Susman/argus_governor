@@ -32,7 +32,9 @@
 //! reads the NDEATH without the NBIRTH's aliases in mind.
 //!
 //! The two `Site/` metrics are what the JSON-lines birth tells the host: the
-//! boot nonce, drawn fresh at each start, which a lease must quote to count,
+//! boot nonce, drawn fresh at each start, which a lease must quote to count
+//! (the gateway keeps it below 2^53, so a host holding it as a signed 64-bit
+//! integer or a double quotes it back unchanged),
 //! and the last lease sequence the site accepted, so a host that restarted
 //! numbers its leases above it. Only the NBIRTH carries them.
 
