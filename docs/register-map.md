@@ -1,6 +1,91 @@
 # The register map
 
-**Planned. Nothing in this document is built.** The register map will be the contract between the core, the PLC's program and the battery simulator: each follows it, so moving the PLC from OpenPLC's runtime in Docker to the Arduino Opta changes no Rust. The battery's registers will follow SunSpec's IEEE 1547-2018 Modbus profile, and the heartbeat and lease registers will go in a vendor-specific model of the project's own design. Addresses are assigned when the code exists (milestones 3 and 3b). This first part is the PLC's trip, the one state machine at Level 1.
+The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so moving the PLC from OpenPLC's runtime in Docker to the Arduino Opta changes no Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The gateway doesn't read it yet. **The PLC's trip, the one state machine at Level 1, is planned, and nothing in its part is built;** its addresses are assigned when its code exists (milestone 3b).
+
+## The battery
+
+**Simulated.** `sim/battery/battery_sim.py` serves these maps over Modbus TCP, from the device profiles in `profiles/`; the README's [battery simulator](../README.md#the-battery-simulator) section says how to run it. All the registers are holding registers, read with function code 03 and written with 06 or 16; the simulator answers anything else with exception 01, an address outside the map with 02, and a refused write with 02 or 03 (below). A profile is a JSON file: `sim/battery/regmap.py` documents its fields.
+
+### SunSpec: `profiles/sunspec.json`
+
+Unit 1. `profiles/make_sunspec.py` makes it from SunSpec's model definitions, cited in [references.md](references.md), so every point of each model is at the offset the definition gives it, with its type and its scale-factor register. 32-bit values go high word first. A point the simulator doesn't implement reads as SunSpec's "not implemented" value for its type.
+
+| Address | What |
+| --- | --- |
+| 40000 to 40001 | "SunS" |
+| 40002 to 40069 | model 1, common: manufacturer `argus_governor`, model `Simulated battery`, options `simulated` |
+| 40070 to 40224 | model 701, DER AC measurement |
+| 40225 to 40291 | model 704, DER AC controls |
+| 40292 to 40300 | model 713, DER storage capacity |
+| 40301 to 40364 | model 802, battery base |
+| 40365 to 40370 | model 64100, the project's vendor model |
+| 40371 to 40372 | the end marker: 0xFFFF, length 0 |
+
+The points it implements:
+
+| Address | Point | Type | Scale factor at | Access | What |
+| --- | --- | --- | --- | --- | --- |
+| 40080 | 701 `W` | int16 | 40186 (0) | read | the output in W, positive discharging |
+| 40082 | 701 `Var` | int16 | 40189 (0) | read | the reactive output in var, positive injecting |
+| 40247 | 704 `WSetEna` | enum16 | | read, write 0 or 1 | 1 applies `WSet`; 0 at the start |
+| 40248 | 704 `WSetMod` | enum16 | | read, write 0 or 1 | 1, the start, means `WSet` is in watts; in 0, a percentage, the simulator holds 0 W |
+| 40249 to 40250 | 704 `WSet` | int32 | 40280 (0) | read, write | the real power setpoint in W |
+| 40260 | 704 `VarSetEna` | enum16 | | read, write 0 or 1 | 1 applies `VarSet`; 0 at the start |
+| 40261 | 704 `VarSetMod` | enum16 | | read, write 0 to 4 | 4, the start, means `VarSet` is in vars; in the percentage modes the simulator holds 0 var |
+| 40263 to 40264 | 704 `VarSet` | int32 | 40282 (0) | read, write | the reactive setpoint in var |
+| 40294 | 713 `WHRtg` | uint16 | 40299 (0) | read | the energy rating in Wh |
+| 40295 | 713 `WHAvail` | uint16 | 40299 (0) | read | the energy stored now, in Wh |
+| 40296 | 713 `SoC` | uint16 | 40300 (-1) | read | the state of charge in tenths of a percent |
+| 40304 | 802 `WHRtg` | uint16 | 40354 (0) | read | the energy rating in Wh |
+| 40305, 40306 | 802 `WChaRteMax`, `WDisChaRteMax` | uint16 | 40355 (0) | read | the charge and discharge rating in W |
+| 40312 | 802 `SoC` | uint16 | 40357 (-1) | read | the state of charge, as 713's |
+| 40348 | 802 `W` | int16 | 40364 (0) | read | the output, as 701's |
+
+The vendor model, 64100, is the project's own design, in the range SunSpec leaves to vendors:
+
+| Address | Offset | Point | Type | Access | What |
+| --- | --- | --- | --- | --- | --- |
+| 40365 | 0 | `ID` | uint16 | read | 64100 |
+| 40366 | 1 | `L` | uint16 | read | 4 |
+| 40367 | 2 | `Hb` | uint16 | read, write | the master's heartbeat: any change counts as a beat |
+| 40368 | 3 | `Ena` | uint16 | read, write 0 or 1 | the run enable, which stands in for the PLC's enable wire: 0 at the start, and 0 holds the output at 0 |
+| 40369 | 4 | `HbTms` | uint16 | read | the heartbeat timeout in ms |
+| 40370 | 5 | `St` | enum16 | read | 0 stopped (`Ena` is 0), 1 running, 2 heartbeat lost |
+
+Model 802 has a controller heartbeat of its own, `CtrlHb`; the simulator leaves it unimplemented and keeps the heartbeat in the vendor model, beside the enable, so the awkward map below can carry the same two points.
+
+### An awkward vendor: `profiles/vendor-awkward.json`
+
+Unit 7. A made-up vendor map, the project's own design and no real device's, awkward on purpose so that the gateway's profile handling has something to get wrong: 32-bit values low word first, fixed scale factors (not registers) that differ from the SunSpec profile's, a gap between its two blocks, and setpoint writes refused until the write enable holds 0x55AA. It has no `WSetEna` or mode registers: the setpoints apply as soon as the battery is enabled and beating.
+
+| Address | Type | Scale | Access | What |
+| --- | --- | --- | --- | --- |
+| 1000 | uint16 | 10 Wh | read | the energy rating |
+| 1001 | uint16 | 0.01 % | read | the state of charge |
+| 1002 to 1003 | int32, low word first | 10 W | read | the output, positive discharging |
+| 1004 to 1005 | int32, low word first | 10 var | read | the reactive output, positive injecting |
+| 1006 | uint16 | | read | the state, as `St` above |
+| 1007 | uint16 | ms | read | the heartbeat timeout |
+| 1008 to 1009 | | | | not in the map: exception 02 |
+| 1010 | uint16 | | read, write | the heartbeat |
+| 1011 | uint16 | | read, write 0 or 1 | the run enable |
+| 1012 | uint16 | | read, write | the write enable: 0x55AA unlocks the setpoints, anything else locks them; 0 at the start |
+| 1013 | | | read | reserved: reads 0, and a write is exception 02, so the unlock and a setpoint can't go in one request |
+| 1014 to 1015 | int32, low word first | 10 W | read, write while unlocked | the real power setpoint |
+| 1016 to 1017 | int32, low word first | 10 var | read, write while unlocked | the reactive setpoint |
+
+### What a write does
+
+The simulator checks a write whole before applying any of it, so a refused write changes nothing:
+
+- a register that isn't writable, or isn't in the map: exception 02;
+- a 32-bit point written in half, a value outside the point's list, or a setpoint while the awkward map is locked: exception 03.
+
+### The heartbeat, and what the battery does without it
+
+The master must change the heartbeat at least once every timeout (2000 ms by default, `--heartbeat-timeout-ms`, and readable at `HbTms`). From the moment it hasn't, the battery takes its setpoints as 0, ramps to 0 W and 0 var at its own ramp rate (2000 W a second by default), and clears both setpoints, so they read 0 and a master that comes back starts from 0 W. Until the first beat the heartbeat counts as lost. So once the beats stop at time t, the output's magnitude never rises after t plus the timeout, and it's 0 by t plus the timeout plus the output's magnitude then over the ramp rate. That's fail-safe behavior, simulated, and the simulator's tests check it on random runs.
+
+The battery also holds its output to its ratings (5000 W, 2200 var, set by options) and stops discharging when empty and charging when full. It reports the output in whole steps of the point's scale, rounded to the nearest, halves away from zero.
 
 ## The PLC's trip
 

@@ -6,3 +6,5 @@
 /scada/secrets/
 # Python's bytecode, from running the decoder's scripts and tests.
 __pycache__/
+# The venv for the battery simulator, which scripts/ci.sh makes.
+/.venv/

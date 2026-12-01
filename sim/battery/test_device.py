@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Tests for the simulated device: both profiles, read and written the way a
+Modbus master would, on a fake clock.
+
+    .venv/bin/python -m unittest discover -s sim/battery -v
+"""
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import regmap  # noqa: E402
+from battery import Config  # noqa: E402
+from device import Device  # noqa: E402
+from regmap import ILLEGAL_ADDRESS, ILLEGAL_VALUE  # noqa: E402
+
+PROFILES = os.path.join(HERE, '..', '..', 'profiles')
+
+
+def device(name, now=0, **config):
+    return Device(regmap.load(os.path.join(PROFILES, name)), Config(**config), now)
+
+
+def address(dev, point):
+    return dev.profile.point(point).address
+
+
+def words(dev, kind, raw):
+    return regmap.encode_raw(kind, raw, dev.profile.word_order)
+
+
+def read_value(dev, point, now):
+    """A point's engineering value, read and scaled the way a master would."""
+    p = dev.profile.point(point)
+    regs = dev.read(p.address, p.size, now)
+    raw = regmap.decode_raw(p.kind, regs, dev.profile.word_order)
+    sf = dev.profile.scale(p)
+    if isinstance(p.sf, tuple):
+        # Read the scale factor register too, as a SunSpec master does.
+        sf = regmap.to_signed(dev.read(p.sf[1], 1, now)[0], 16)
+    return raw * 10 ** sf
+
+
+def beat(dev, now):
+    a = address(dev, 'heartbeat')
+    value = dev.read(a, 1, now)[0]
+    assert dev.write(a, [(value + 1) & 0xFFFF], now) is None
+
+
+class SunSpec(unittest.TestCase):
+    def start(self, w=3000, var=1000):
+        dev = device('sunspec.json')
+        for point, raw in (('enable', 1), ('wset_ena', 1), ('varset_ena', 1)):
+            self.assertIsNone(dev.write(address(dev, point), [raw], 0))
+        self.assertIsNone(dev.write(address(dev, 'wset'), words(dev, 'int32', w), 0))
+        self.assertIsNone(dev.write(address(dev, 'varset'), words(dev, 'int32', var), 0))
+        beat(dev, 0)
+        return dev
+
+    def test_a_master_that_enables_beats_and_sets_gets_its_output(self):
+        dev = self.start()
+        for t in range(500, 3001, 500):
+            beat(dev, t)
+        self.assertEqual(read_value(dev, 'w', 3000), 3000)
+        self.assertEqual(read_value(dev, 'var', 3000), 1000)
+        self.assertEqual(read_value(dev, 'state', 3000), 1)
+        # Both W points, 701's and 802's, read the same.
+        self.assertEqual(dev.read(40348, 1, 3000), dev.read(40080, 1, 3000))
+
+    def test_the_state_of_charge_reads_in_tenths_of_a_percent_with_its_scale_factor(self):
+        dev = device('sunspec.json', start_soc_permille=437)
+        self.assertEqual(dev.read(address(dev, 'soc'), 1, 0), [437])
+        self.assertEqual(regmap.to_signed(dev.read(40300, 1, 0)[0], 16), -1)
+        self.assertAlmostEqual(read_value(dev, 'soc', 0), 43.7)
+        # 802's SoC reads the same, with its own scale factor.
+        self.assertEqual(dev.read(40312, 1, 0), [437])
+
+    def test_the_whole_map_reads_in_one_request(self):
+        dev = device('sunspec.json')
+        start, count = dev.profile.ranges[0]
+        regs = dev.read(start, count, 0)
+        self.assertEqual(len(regs), count)
+        self.assertEqual(regs[:2], [0x5375, 0x6E53])
+        self.assertEqual(regs[-2:], [0xFFFF, 0])
+
+    def test_reading_past_the_end_marker_is_an_illegal_address(self):
+        dev = device('sunspec.json')
+        start, count = dev.profile.ranges[0]
+        self.assertEqual(dev.read(start + count - 1, 2, 0), ILLEGAL_ADDRESS)
+        self.assertEqual(dev.read(39999, 1, 0), ILLEGAL_ADDRESS)
+
+    def test_writing_a_read_only_register_is_an_illegal_address(self):
+        dev = device('sunspec.json')
+        self.assertEqual(dev.write(address(dev, 'w'), [1], 0), ILLEGAL_ADDRESS)
+        self.assertEqual(dev.write(40000, [1], 0), ILLEGAL_ADDRESS)
+
+    def test_a_32_bit_setpoint_written_in_half_is_refused(self):
+        dev = device('sunspec.json')
+        self.assertEqual(dev.write(address(dev, 'wset'), [0], 0), ILLEGAL_VALUE)
+        self.assertEqual(dev.write(address(dev, 'wset') + 1, [0], 0), ILLEGAL_VALUE)
+
+    def test_an_enum_value_the_point_does_not_have_is_refused(self):
+        dev = device('sunspec.json')
+        self.assertEqual(dev.write(address(dev, 'wset_ena'), [2], 0), ILLEGAL_VALUE)
+        self.assertEqual(dev.write(address(dev, 'enable'), [7], 0), ILLEGAL_VALUE)
+
+    def test_a_refused_write_changes_nothing_even_in_part(self):
+        dev = device('sunspec.json')
+        ena = address(dev, 'wset_ena')
+        # WSetEna then WSetMod with a bad mode: neither is applied.
+        self.assertEqual(dev.write(ena, [1, 5], 0), ILLEGAL_VALUE)
+        self.assertEqual(dev.read(ena, 2, 0), [0, 1])
+
+    def test_negative_setpoints_charge(self):
+        dev = self.start(w=-2000, var=-500)
+        for t in range(500, 3001, 500):
+            beat(dev, t)
+        self.assertEqual(read_value(dev, 'w', 3000), -2000)
+        self.assertEqual(read_value(dev, 'var', 3000), -500)
+
+    def test_when_the_master_stops_beating_the_output_reaches_zero_and_the_setpoint_reads_zero(self):
+        dev = self.start()
+        for t in range(500, 3001, 500):
+            beat(dev, t)
+        self.assertEqual(read_value(dev, 'w', 4999), 3000)
+        # The last beat was at 3000, the timeout is 2 s, and 3 kW takes 1.5 s.
+        self.assertEqual(read_value(dev, 'state', 5000), 2)
+        self.assertEqual(read_value(dev, 'w', 6500), 0)
+        self.assertEqual(read_value(dev, 'wset', 6500), 0)
+        self.assertEqual(read_value(dev, 'varset', 6500), 0)
+
+    def test_the_vendor_model_reports_the_heartbeat_timeout(self):
+        dev = device('sunspec.json', heartbeat_timeout_ms=750)
+        self.assertEqual(read_value(dev, 'heartbeat_timeout_ms', 0), 750)
+
+    def test_the_ratings_read_from_the_battery_model(self):
+        dev = device('sunspec.json', capacity_wh=12_000, w_max=4000)
+        self.assertEqual(read_value(dev, 'wh_rating', 0), 12_000)
+        self.assertEqual(read_value(dev, 'w_max', 0), 4000)
+        self.assertEqual(read_value(dev, 'wh_avail', 0), 6000)
+
+
+class Awkward(unittest.TestCase):
+    def test_a_setpoint_write_is_refused_until_the_write_enable_holds_its_value(self):
+        dev = device('vendor-awkward.json')
+        wset = address(dev, 'wset')
+        unlock = address(dev, 'write_enable')
+        self.assertEqual(dev.write(wset, words(dev, 'int32', 300), 0), ILLEGAL_VALUE)
+        self.assertIsNone(dev.write(unlock, [1], 0))
+        self.assertEqual(dev.write(wset, words(dev, 'int32', 300), 0), ILLEGAL_VALUE)
+        self.assertIsNone(dev.write(unlock, [0x55AA], 0))
+        self.assertIsNone(dev.write(wset, words(dev, 'int32', 300), 0))
+        self.assertEqual(read_value(dev, 'wset', 0), 3000)
+        # Locked again, and the setpoint stays as it was.
+        self.assertIsNone(dev.write(unlock, [0], 0))
+        self.assertEqual(dev.write(address(dev, 'varset'), words(dev, 'int32', 10), 0), ILLEGAL_VALUE)
+        self.assertEqual(read_value(dev, 'wset', 0), 3000)
+
+    def test_the_heartbeat_and_enable_are_not_guarded(self):
+        dev = device('vendor-awkward.json')
+        self.assertIsNone(dev.write(address(dev, 'enable'), [1], 0))
+        beat(dev, 0)
+
+    def test_its_32_bit_values_go_low_word_first_in_tens_of_watts(self):
+        dev = device('vendor-awkward.json')
+        self.assertIsNone(dev.write(address(dev, 'enable'), [1], 0))
+        self.assertIsNone(dev.write(address(dev, 'write_enable'), [0x55AA], 0))
+        # -250 tens of watts, low word first: 0xFF06, then 0xFFFF.
+        self.assertIsNone(dev.write(address(dev, 'wset'), [0xFF06, 0xFFFF], 0))
+        for t in range(0, 3001, 500):
+            beat(dev, t)
+        self.assertEqual(dev.read(address(dev, 'w'), 2, 3000), [0xFF06, 0xFFFF])
+        self.assertEqual(read_value(dev, 'w', 3000), -2500)
+
+    def test_its_state_of_charge_reads_in_hundredths_of_a_percent(self):
+        dev = device('vendor-awkward.json', start_soc_permille=437)
+        self.assertEqual(dev.read(address(dev, 'soc'), 1, 0), [4370])
+
+    def test_the_gap_between_its_blocks_is_an_illegal_address(self):
+        dev = device('vendor-awkward.json')
+        self.assertEqual(dev.read(1000, 18, 0), ILLEGAL_ADDRESS)
+        self.assertEqual(dev.read(1008, 1, 0), ILLEGAL_ADDRESS)
+        self.assertEqual(len(dev.read(1000, 8, 0)), 8)
+
+    def test_the_unlock_and_the_setpoint_cannot_go_in_one_write(self):
+        dev = device('vendor-awkward.json')
+        # 1013 sits between them and belongs to nothing.
+        self.assertEqual(dev.write(1012, [0x55AA, 0, 300, 0], 0), ILLEGAL_ADDRESS)
+
+    def test_with_no_gate_registers_the_setpoint_applies_once_enabled_and_beating(self):
+        dev = device('vendor-awkward.json')
+        self.assertIsNone(dev.write(address(dev, 'write_enable'), [0x55AA], 0))
+        self.assertIsNone(dev.write(address(dev, 'wset'), words(dev, 'int32', 100), 0))
+        self.assertIsNone(dev.write(address(dev, 'varset'), words(dev, 'int32', -50), 0))
+        self.assertIsNone(dev.write(address(dev, 'enable'), [1], 0))
+        for t in range(0, 3001, 500):
+            beat(dev, t)
+        self.assertEqual(read_value(dev, 'w', 3000), 1000)
+        self.assertEqual(read_value(dev, 'var', 3000), -500)
+
+
+class Status(unittest.TestCase):
+    def test_the_status_line_shows_the_output_in_whole_watts(self):
+        dev = device('sunspec.json')
+        line = dev.status(0)
+        self.assertTrue(line.startswith('battery t_ms=0 output_w=0 output_var=0 soc_permille=500'))
+        self.assertIn('state=stopped heartbeat_age_ms=none', line)
+
+
+if __name__ == '__main__':
+    unittest.main()

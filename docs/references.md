@@ -20,12 +20,16 @@ The public specifications and documents this repository is written from. Nothing
 - Eclipse Sparkplug 3.0.0 specification (also ISO/IEC 20237:2023), for `governor_sparkplug`: the topic namespace and the STATE topic with its JSON payload, the `Payload` protobuf schema and the datatype numbers, how signed integers travel in `int_value` and `long_value`, aliases, bdSeq and seq, the NBIRTH, NDATA, NDEATH (as the MQTT will) and NCMD messages, `Node Control/Rebirth`, `is_historical`, and the edge node's behavior around the primary host's STATE.
 - Protocol Buffers documentation (Google): the wire format (varints, the four wire types, field keys, length-delimited fields, unknown fields, groups, last-one-wins for repeated scalars and oneofs) and proto2's optional fields, for the hand-written codec; and its runtime for Python (the `protobuf` package), which serialized the codec's test vectors.
 - MQTT Version 3.1.1 (OASIS Standard): the will message, clean sessions and QoS levels, which the session's actions assume.
+- Modbus Application Protocol Specification V1.1b3 (Modbus Organization): holding registers, function codes 03, 06 and 16, and the exception codes 01 to 03, which the battery simulator answers with.
+- SunSpec information models: the model definitions in the sunspec/models repository (https://github.com/sunspec/models, Apache-2.0), `json/model_1.json`, `model_701.json`, `model_704.json`, `model_713.json` and `model_802.json`, from which `profiles/make_sunspec.py` makes the SunSpec profile: each point's offset, size, type, scale-factor point and units, the symbols of 704's `WSetEna`, `WSetMod`, `VarSetEna` and `VarSetMod`, and 701's sign convention for `W`. The definitions aren't in this repository.
+- SunSpec Information Model Specification: the device layout (the "SunS" marker at 40000, each model's ID and length, the 0xFFFF end marker), the "not implemented" value of each type, and the vendor range of model IDs (64000 to 64999), which the simulator follows.
+- pymodbus's documentation (3.16): its TCP server, the `SimDevice` and `SimData` datastore and its action hook, and its asyncio client, for the battery simulator and its tests.
 - The documentation of the `uefi`, `embassy-executor`, `tokio`, `rusqlite`, `serde_json`, `tracing`, `tracing-appender` and `proptest` crates.
 
 ## For the planned work
 
-- Modbus Application Protocol Specification V1.1b3, and Modbus over Serial Line Specification and Implementation Guide V1.02 (Modbus Organization).
-- SunSpec information models, and SunSpec's IEEE 1547-2018 Modbus profile.
+- Modbus over Serial Line Specification and Implementation Guide V1.02 (Modbus Organization), and the rest of the application protocol, for the hand-written codec.
+- SunSpec's IEEE 1547-2018 Modbus profile, beyond the models the simulator serves.
 - IEEE 1547-2018, interconnection and interoperability of distributed energy resources.
 - IEC 61131-3, for the PLC's Structured Text.
 - OpenPLC v4's editor and runtime (Autonomy Logic), for the PLC's program and its debugger function codes.

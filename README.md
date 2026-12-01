@@ -30,6 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise and measures the link's [bytes per site per day](#bandwidth), steady and in a replay |
+| Battery simulator | The battery as a process of its own, over Modbus TCP, with two device profiles, driven by the gateway | Started: the [simulator](#the-battery-simulator), labeled simulated, with its own heartbeat timeout, serving SunSpec's models or an awkward vendor map from a profile, with tests on a fake clock run by `scripts/ci.sh`. The gateway doesn't drive it yet |
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Started: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime, the site's metrics, the session as a state machine, and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node) with the host's check that takes each of its steps once, all with unit and property tests. Nothing uses it yet: the gateway still talks JSON lines |
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, and the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to. It needs the gateway's Sparkplug uplink, which isn't built yet |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
@@ -155,7 +156,7 @@ argus_governor/
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   ├── ota.md                  over-the-air updates: the specification, planned
 │   ├── references.md           public specifications and documents the code follows
-│   ├── register-map.md         the register map, starting with the PLC's trip, planned
+│   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip, planned
 │   └── remote-access.md        remote access and the threat model: the specification, planned
 ├── scada/                      Ignition and its broker, for the bench, brought up by hand
 │   ├── compose.yaml            Ignition Maker Edition and Mosquitto, on 127.0.0.1 only
@@ -174,7 +175,18 @@ argus_governor/
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── outage-drill.sh         the host and the gateway through four failures, then both promises checked
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
+├── profiles/                   device profiles: a battery's register map as data
+│   ├── sunspec.json            SunSpec models 1, 701, 704, 713 and 802, and the project's vendor model
+│   ├── make_sunspec.py         makes sunspec.json from SunSpec's model definitions
+│   └── vendor-awkward.json     a made-up vendor map, awkward on purpose
 ├── sim/
+│   ├── battery/                the battery simulator, in Python, simulated
+│   │   ├── battery_sim.py      the command line and the Modbus TCP server, on loopback
+│   │   ├── battery.py          the battery, without I/O: the ramp, the ratings, the heartbeat
+│   │   ├── device.py           the battery's registers, through a profile
+│   │   ├── regmap.py           profiles: loading, checking, encoding and scaling
+│   │   ├── requirements.txt    pymodbus, pinned
+│   │   └── test_*.py           the tests, on a fake clock
 │   └── upstream/               governor_upstream: a stand-in for the primary host
 │       └── src/main.rs
 └── xtask/                      the build tool: builds both crates and lays out the ESPs
@@ -195,7 +207,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with (`sudo apt install sqlite3`), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv (`sudo apt install sqlite3 python3-venv`), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -277,11 +289,12 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel, the core and the decoder input's filter for bare metal;
 3. the tests: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, and the Sparkplug rules, and the Sparkplug codec against its payload vectors;
-4. both images, debug and release;
-5. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
-6. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
-7. the dependency policy in `deny.toml` (`cargo deny`);
-8. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`).
+4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus;
+5. both images, debug and release;
+6. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
+7. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
+8. the dependency policy in `deny.toml` (`cargo deny`);
+9. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`).
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
@@ -472,7 +485,25 @@ The drill also measures how many bytes the link carries, so a site's data plan c
 
 So a site that was cut off sends its backlog at about the steady rate's cost per sample: an hour's outage is about 0.75 MB more to send when the link comes back, on top of the steady traffic. The link sends at most 500 records a second, so by that arithmetic (not measured) a day's backlog takes about 3 minutes at about 100 kB a second. The figures are the payload only: TCP and IP headers and the link's acknowledgments come on top, and how much they add depends on how the kernel groups the writes into segments, which the drill doesn't measure. The JSON-lines link has no TLS. The stream ID is random, up to 20 digits, so a record's size, and these figures, move by a byte or so from one drill to the next. A record is mostly field names and numbers, so the same telemetry over Sparkplug B, with metrics by alias, may well cost less, but nothing has measured it yet. That waits for the gateway's Sparkplug uplink, and these numbers will gain a Sparkplug column then.
 
-The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway; that waits for a battery simulator of its own. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
+The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway. The [battery simulator](#the-battery-simulator) now runs as a process of its own, but the gateway doesn't drive it yet; once it does, the drill gains a phase that watches the simulator's output when the gateway dies. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
+
+## The battery simulator
+
+`sim/battery/battery_sim.py` is a simulated battery that serves its registers over Modbus TCP on a loopback address, so the gateway can drive a battery that isn't inside itself, and the battery's own protective limit can be tested. It's simulated: an energy store with no losses behind an inverter, with a charge and discharge rating (5 kW), a reactive rating (2.2 kvar either way), a ramp rate (2 kW a second, and the same in var) and a capacity (10 kWh, starting half full), each a command-line option. It runs on Python 3.10 with pymodbus, pinned in `sim/battery/requirements.txt`, in a venv inside the clone:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r sim/battery/requirements.txt
+.venv/bin/python sim/battery/battery_sim.py --profile profiles/sunspec.json      # on 127.0.0.1:1502
+.venv/bin/python sim/battery/battery_sim.py --help
+```
+
+- **Profiles.** The registers come from a device profile, a JSON file in `profiles/`, so one simulator serves more than one map and the gateway can read the same files. `profiles/sunspec.json` is SunSpec's IEEE 1547-2018 profile: models 1, 701, 704, 713 and 802 from address 40000, with a vendor model of the project's own for the heartbeat and the enable. `profiles/make_sunspec.py` makes it from SunSpec's own model definitions, so every offset, type and scale-factor register is theirs. `profiles/vendor-awkward.json` is a made-up vendor map that's awkward on purpose: 32-bit values low word first, fixed scale factors that differ from SunSpec's, a gap between its two blocks, and setpoint writes refused until a write-enable register holds 0x55AA. [docs/register-map.md](docs/register-map.md#the-battery) has both maps.
+- **The heartbeat.** The master must change the heartbeat register at least once every timeout (2 s by default). From the moment it hasn't, the battery takes its setpoints as 0, ramps to 0 W and 0 var by itself at its own ramp rate, and clears both setpoints, so a master that comes back starts from 0 W rather than from the setpoint it left. Until the first beat, and while the enable register holds 0, the output stays at 0. That's fail-safe behavior, simulated, and it needs nothing from the gateway once the beats stop.
+- **Writes** are checked whole before any part is applied: a register that isn't writable is an illegal address, and a 32-bit value written in half, a value the point doesn't take, or a guarded setpoint without the write enable is an illegal value. Each refusal changes nothing.
+- **Watching it.** Once a second it prints a status line: the time since it started, the output in W and var, the state of charge, the state (stopped, running or heartbeat_lost) and the heartbeat's age.
+
+The battery's logic has no I/O: every call takes the time, so the tests run on a fake clock and nothing in them waits. They cover the ramp, the ratings, the state of charge, each gate, the heartbeat timeout (with random runs that check the output only falls once the beats stop, and reaches 0 in time), both profiles' encodings and their checks, and the server over loopback with pymodbus's client. `scripts/ci.sh` sets up the venv and runs them. The gateway doesn't talk to the simulator yet: that's next, through tokio-modbus, with `--battery modbus`, and a drill phase that kills the gateway and watches the simulator's output reach 0 W by its own heartbeat timeout.
 
 ## Sparkplug B
 

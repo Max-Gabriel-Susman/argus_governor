@@ -1,0 +1,4 @@
+# The battery simulator's one dependency, pinned (BSD-3-Clause). Its core
+# needs nothing else. Install into the venv inside the clone:
+#     .venv/bin/pip install -r sim/battery/requirements.txt
+pymodbus==3.16.2

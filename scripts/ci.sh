@@ -12,23 +12,26 @@
 #      the gateway's store, the stand-in host's setpoint stepping, the
 #      decoder input's filter and adapter, and the Sparkplug rules, and the
 #      Sparkplug codec against its payload vectors;
-#   4. both images, debug and release;
-#   5. a static check that none of those builds contains an instruction the
+#   4. the battery simulator's tests, in the venv .venv/ inside the clone,
+#      made here if it isn't there and given the pinned pymodbus;
+#   5. both images, debug and release;
+#   6. a static check that none of those builds contains an instruction the
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
 #      guard can't see Cargo config files; this check doesn't need to;
-#   6. both images booted under TCG, which checks every instruction executed
+#   7. both images booted under TCG, which checks every instruction executed
 #      against the Goldmont model: the QEMU image must report success, and
 #      the hardware image must reach its Embassy task and halt;
-#   7. the dependency policy in deny.toml: licenses, banned crates, RustSec
+#   8. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
-#   8. the outage drill (scripts/outage-drill.sh): the stand-in host and the
+#   9. the outage drill (scripts/outage-drill.sh): the stand-in host and the
 #      gateway through a stopped host, a frozen host, a gateway restarted
 #      while the host is down and a gateway killed, then the site's two
 #      promises checked from the host's side, for real and reactive power,
 #      and the link's bandwidth measured, steady and in a replay.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
-# objdump (binutils), cargo-deny and sqlite3. QEMU_TIMEOUT bounds the QEMU
+# objdump (binutils), cargo-deny, sqlite3, and python3 with its venv module
+# (python3-venv); pip fetches pymodbus the first time. QEMU_TIMEOUT bounds the QEMU
 # image's boot (default 120 s here) and HALT_TIMEOUT the hardware image's,
 # which only ends at the timeout because it halts (default 30 s).
 
@@ -74,6 +77,14 @@ cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnin
 
 step "Tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel
+
+step "Battery simulator"
+# -I keeps PYTHONPATH (a sourced ROS setup, say) out of the venv's Python.
+if [[ ! -x .venv/bin/python ]]; then
+    python3 -m venv .venv
+fi
+.venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
+.venv/bin/python -I -m unittest discover -s sim/battery
 
 step "Images"
 cargo xtask build

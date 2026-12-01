@@ -1,0 +1,22 @@
+{
+  "name": "vendor-awkward",
+  "description": "A made-up vendor map, awkward on purpose: 32-bit values low word first, fixed scale factors that differ from SunSpec's (power in tens of watts, state of charge in hundredths of a percent), a gap between its two blocks, and setpoint writes refused until the write enable holds 0x55AA. The project's own design, for the simulator: no real device's map.",
+  "unit_id": 7,
+  "word_order": "low_first",
+  "ranges": [{"start": 1000, "count": 8}, {"start": 1010, "count": 8}],
+  "constants": [],
+  "points": [
+    {"point": "wh_rating", "name": "capacity, 10 Wh", "address": 1000, "type": "uint16", "sf": 1},
+    {"point": "soc", "name": "state of charge, 0.01 %", "address": 1001, "type": "uint16", "sf": -2},
+    {"point": "w", "name": "output, 10 W, discharging positive", "address": 1002, "type": "int32", "sf": 1},
+    {"point": "var", "name": "reactive output, 10 var, injecting positive", "address": 1004, "type": "int32", "sf": 1},
+    {"point": "state", "name": "state", "address": 1006, "type": "uint16"},
+    {"point": "heartbeat_timeout_ms", "name": "heartbeat timeout, ms", "address": 1007, "type": "uint16"},
+    {"point": "heartbeat", "name": "heartbeat", "address": 1010, "type": "uint16", "access": "rw"},
+    {"point": "enable", "name": "run enable", "address": 1011, "type": "uint16", "access": "rw", "values": [0, 1]},
+    {"point": "write_enable", "name": "write enable", "address": 1012, "type": "uint16", "access": "rw"},
+    {"point": "wset", "name": "setpoint, 10 W", "address": 1014, "type": "int32", "sf": 1, "access": "rw"},
+    {"point": "varset", "name": "reactive setpoint, 10 var", "address": 1016, "type": "int32", "sf": 1, "access": "rw"}
+  ],
+  "write_enable": {"point": "write_enable", "value": 21930, "guards": ["wset", "varset"]}
+}
