@@ -1,0 +1,12 @@
+# What make_vectors.py needs, pinned: grpcio-tools compiles Eclipse Tahu's
+# sparkplug_b.proto (its bundled protoc), and protobuf serializes the
+# payloads. grpcio and typing-extensions come with grpcio-tools. Licenses:
+# grpcio-tools and grpcio Apache-2.0, protobuf BSD-3-Clause,
+# typing-extensions PSF-2.0. Only for remaking the vectors: the tests read
+# the committed payloads.txt and need none of this. Install into the venv
+# inside the clone:
+#     .venv/bin/pip install -r crates/sparkplug/vectors/requirements.txt
+grpcio-tools==1.86.0
+grpcio==1.86.0
+protobuf==7.36.2
+typing-extensions==4.16.0

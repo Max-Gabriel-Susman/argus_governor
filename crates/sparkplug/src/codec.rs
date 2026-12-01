@@ -1,11 +1,12 @@
 //! The parts of Sparkplug B's `Payload` message this crate uses, encoded and
 //! decoded by hand in the protobuf wire format.
 //!
-//! The schema is the one in the Sparkplug 3.0 specification (its protobuf
-//! annex): a payload is a timestamp, a list of metrics and a sequence
-//! number, and a metric is a name, an alias, a timestamp, a datatype, two
-//! flags and one value. Of the values, this crate uses the four its
-//! datatypes need: `int_value` (32-bit and narrower integers),
+//! The schema is the published one, Eclipse Tahu's `sparkplug_b.proto`,
+//! which the Sparkplug 3.0 specification refers to; the field numbers below
+//! are checked against it. A payload is a timestamp, a list of metrics and
+//! a sequence number, and a metric is a name, an alias, a timestamp, a
+//! datatype, two flags and one value. Of the values, this crate uses the
+//! four its datatypes need: `int_value` (32-bit and narrower integers),
 //! `long_value` (64-bit integers), `boolean_value` and `string_value`.
 //!
 //! Decoding follows protobuf's rules for a reader that knows only part of a
@@ -530,14 +531,52 @@ mod tests {
 
     #[test]
     fn a_value_this_crate_doesnt_use_replaces_one_read_before_it() {
-        let mut bytes = key(METRIC_INT_VALUE, VARINT);
-        bytes.push(3);
-        bytes.extend(key(12, I32)); // float_value
-        bytes.extend([0; 4]);
-        assert_eq!(Metric::decode(&bytes).unwrap().value, None);
-        bytes.extend(key(METRIC_LONG_VALUE, VARINT));
-        bytes.push(4);
-        assert_eq!(Metric::decode(&bytes).unwrap().value, Some(Value::Long(4)));
+        // Every other member of the value oneof in Tahu's sparkplug_b.proto:
+        // float (12), double (13), bytes (16), dataset (17), template (18)
+        // and extension (19), each in its own wire format.
+        let unused: [(u32, u8, &[u8]); 6] = [
+            (12, I32, &[0; 4]),
+            (13, I64, &[0; 8]),
+            (16, LEN, &[1, 0xFF]),
+            (17, LEN, &[2, 0x08, 0x01]),
+            (18, LEN, &[0]),
+            (19, LEN, &[0]),
+        ];
+        for (field, wire, body) in unused {
+            let mut bytes = key(METRIC_INT_VALUE, VARINT);
+            bytes.push(3);
+            bytes.extend(key(field, wire));
+            bytes.extend(body);
+            assert_eq!(Metric::decode(&bytes).unwrap().value, None, "field {field}");
+            bytes.extend(key(METRIC_LONG_VALUE, VARINT));
+            bytes.push(4);
+            assert_eq!(
+                Metric::decode(&bytes).unwrap().value,
+                Some(Value::Long(4)),
+                "field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_field_numbers_are_the_published_schemas() {
+        // Eclipse Tahu's sparkplug_b.proto: Payload and Metric.
+        assert_eq!((PAYLOAD_TIMESTAMP, PAYLOAD_METRICS, PAYLOAD_SEQ), (1, 2, 3));
+        assert_eq!(
+            [
+                METRIC_NAME,
+                METRIC_ALIAS,
+                METRIC_TIMESTAMP,
+                METRIC_DATATYPE,
+                METRIC_IS_HISTORICAL,
+                METRIC_IS_NULL,
+                METRIC_INT_VALUE,
+                METRIC_LONG_VALUE,
+                METRIC_BOOLEAN_VALUE,
+                METRIC_STRING_VALUE,
+            ],
+            [1, 2, 3, 4, 5, 7, 10, 11, 14, 15]
+        );
     }
 
     #[test]

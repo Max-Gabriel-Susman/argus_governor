@@ -26,7 +26,10 @@
 //! - The node subscribes to NCMD, and to the primary host's STATE if there is
 //!   one, before it publishes the NBIRTH. With a primary host, the NBIRTH
 //!   waits for a STATE that says online on this connection; a STATE with an
-//!   older timestamp than one already seen is ignored. When the host goes
+//!   older timestamp than one already seen is ignored. While the node is
+//!   born, the newest STATE seen is the online one it was born on, so this
+//!   is the specification's rule that an offline STATE older than the last
+//!   online one is ignored. When the host goes
 //!   offline, the node publishes its NDEATH and disconnects, and its
 //!   telemetry stays in the store until the host is back.
 //! - After every NBIRTH, everything unacknowledged goes out again, oldest
@@ -737,6 +740,23 @@ mod tests {
         session.handle(NOW, Event::Connected);
         receive(&mut session, STATE, &state(true, 100));
         assert!(session.is_born());
+    }
+
+    #[test]
+    fn only_an_offline_state_older_than_the_online_one_is_ignored() {
+        // Sparkplug 3.0 (tck-id-operational-behavior-edge-node-termination-
+        // host-offline-timestamp): an offline STATE older than the online
+        // one the node was born on is ignored. One just as new is not.
+        let mut session = Session::new(config(true), 0);
+        session.handle(NOW, Event::Connect);
+        session.handle(NOW, Event::Connected);
+        receive(&mut session, STATE, &state(true, 100));
+        receive(&mut session, STATE, &state(false, 1));
+        assert!(session.is_born());
+        let actions = receive(&mut session, STATE, &state(false, 100));
+        assert_eq!(published(&actions)[0].0, "spBv1.0/bench/NDEATH/site-1");
+        assert_eq!(actions[1], Action::Disconnect);
+        assert!(!session.is_born());
     }
 
     #[test]

@@ -2,122 +2,63 @@
 """Make the Sparkplug B payload vectors that governor_sparkplug's codec is
 checked against.
 
-The payloads are built and serialized by Google's protobuf runtime for
-Python (the `protobuf` package), from the Sparkplug B `Payload` schema in the
-Eclipse Sparkplug 3.0.0 specification (its protobuf annex). The schema is
-declared below as a descriptor, field by field, rather than compiled from a
-.proto file, so no protoc is needed. It covers the payload's fields, the
-metric's fields and the value fields up to `bytes_value`, and the MetaData,
-PropertySet and PropertyValue messages that some vectors fill in as fields
-the Rust codec doesn't use and must skip. The DataSet, Template and
-extension value types are left out: no vector uses them.
+The schema is the published one: Eclipse Tahu's sparkplug_b.proto, the
+Sparkplug B protobuf schema the Sparkplug 3.0.0 specification refers to. It
+isn't in this repository (it's under the EPL-2.0), so download it and give
+its path with --proto. It is the file sparkplug_b/sparkplug_b.proto in the
+Eclipse Tahu repository, https://github.com/eclipse-tahu/tahu.
+
+This script compiles it with grpcio-tools' protoc into a temporary
+directory, imports the generated module from there, and has Google's
+protobuf runtime for Python build and serialize each payload. Nothing
+generated is kept. The packages are pinned in requirements.txt beside this
+script; install them into the venv inside the clone first:
+
+    .venv/bin/pip install -r crates/sparkplug/vectors/requirements.txt
 
 Each output line is a name and the payload's bytes in hex. The Rust test
 (crates/sparkplug/tests/vectors.rs) decodes every vector and compares it with
 what it expects, and encodes what it expects and compares the bytes.
 
-Run it from anywhere, and commit what it writes:
+Run it from the clone, and commit what it writes:
 
-    python3 crates/sparkplug/vectors/make_vectors.py \\
+    .venv/bin/python -I crates/sparkplug/vectors/make_vectors.py \\
+        --proto PATH/TO/sparkplug_b.proto \\
         --out crates/sparkplug/vectors/payloads.txt
 """
 
 import argparse
+import hashlib
+import importlib.util
+import os
 import sys
-
-from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-
-F = descriptor_pb2.FieldDescriptorProto
+import tempfile
 
 # Sparkplug datatypes, by their numbers in the specification.
-INT32, INT64, UINT16, UINT32, UINT64, BOOLEAN = 3, 4, 6, 7, 8, 11
+INT32, INT64, UINT16, UINT32, UINT64, BOOLEAN, STRING = 3, 4, 6, 7, 8, 11, 12
+DATASET, TEMPLATE = 16, 19
 
 NOW = 1764500000000
 SAMPLE_MS = NOW - 1000
 
 
-def field(message, name, number, kind, label=F.LABEL_OPTIONAL, type_name=None, oneof=None):
-    f = message.field.add()
-    f.name, f.number, f.type, f.label = name, number, kind, label
-    if type_name:
-        f.type_name = type_name
-    if oneof is not None:
-        f.oneof_index = oneof
-    return f
+def compile_schema(proto, out_dir):
+    """Compiles the .proto at `proto` into `out_dir` with grpcio-tools'
+    protoc, and returns the generated module."""
+    from grpc_tools import protoc
 
-
-def schema():
-    """The Payload message and the nested ones the vectors use."""
-    file = descriptor_pb2.FileDescriptorProto()
-    file.name = "sparkplug_b_subset.proto"
-    file.package = "org.eclipse.tahu.protobuf"
-    file.syntax = "proto2"
-
-    payload = file.message_type.add()
-    payload.name = "Payload"
-
-    meta = payload.nested_type.add()
-    meta.name = "MetaData"
-    field(meta, "is_multi_part", 1, F.TYPE_BOOL)
-    field(meta, "content_type", 2, F.TYPE_STRING)
-    field(meta, "size", 3, F.TYPE_UINT64)
-    field(meta, "seq", 4, F.TYPE_UINT64)
-    field(meta, "file_name", 5, F.TYPE_STRING)
-    field(meta, "file_type", 6, F.TYPE_STRING)
-    field(meta, "md5", 7, F.TYPE_STRING)
-    field(meta, "description", 8, F.TYPE_STRING)
-
-    prop_value = payload.nested_type.add()
-    prop_value.name = "PropertyValue"
-    prop_value.oneof_decl.add().name = "value"
-    field(prop_value, "type", 1, F.TYPE_UINT32)
-    field(prop_value, "is_null", 2, F.TYPE_BOOL)
-    field(prop_value, "int_value", 3, F.TYPE_UINT32, oneof=0)
-    field(prop_value, "long_value", 4, F.TYPE_UINT64, oneof=0)
-    field(prop_value, "float_value", 5, F.TYPE_FLOAT, oneof=0)
-    field(prop_value, "double_value", 6, F.TYPE_DOUBLE, oneof=0)
-    field(prop_value, "boolean_value", 7, F.TYPE_BOOL, oneof=0)
-    field(prop_value, "string_value", 8, F.TYPE_STRING, oneof=0)
-
-    prop_set = payload.nested_type.add()
-    prop_set.name = "PropertySet"
-    field(prop_set, "keys", 1, F.TYPE_STRING, F.LABEL_REPEATED)
-    field(prop_set, "values", 2, F.TYPE_MESSAGE, F.LABEL_REPEATED,
-          ".org.eclipse.tahu.protobuf.Payload.PropertyValue")
-
-    metric = payload.nested_type.add()
-    metric.name = "Metric"
-    metric.oneof_decl.add().name = "value"
-    field(metric, "name", 1, F.TYPE_STRING)
-    field(metric, "alias", 2, F.TYPE_UINT64)
-    field(metric, "timestamp", 3, F.TYPE_UINT64)
-    field(metric, "datatype", 4, F.TYPE_UINT32)
-    field(metric, "is_historical", 5, F.TYPE_BOOL)
-    field(metric, "is_transient", 6, F.TYPE_BOOL)
-    field(metric, "is_null", 7, F.TYPE_BOOL)
-    field(metric, "metadata", 8, F.TYPE_MESSAGE,
-          type_name=".org.eclipse.tahu.protobuf.Payload.MetaData")
-    field(metric, "properties", 9, F.TYPE_MESSAGE,
-          type_name=".org.eclipse.tahu.protobuf.Payload.PropertySet")
-    field(metric, "int_value", 10, F.TYPE_UINT32, oneof=0)
-    field(metric, "long_value", 11, F.TYPE_UINT64, oneof=0)
-    field(metric, "float_value", 12, F.TYPE_FLOAT, oneof=0)
-    field(metric, "double_value", 13, F.TYPE_DOUBLE, oneof=0)
-    field(metric, "boolean_value", 14, F.TYPE_BOOL, oneof=0)
-    field(metric, "string_value", 15, F.TYPE_STRING, oneof=0)
-    field(metric, "bytes_value", 16, F.TYPE_BYTES, oneof=0)
-
-    field(payload, "timestamp", 1, F.TYPE_UINT64)
-    field(payload, "metrics", 2, F.TYPE_MESSAGE, F.LABEL_REPEATED,
-          ".org.eclipse.tahu.protobuf.Payload.Metric")
-    field(payload, "seq", 3, F.TYPE_UINT64)
-    field(payload, "uuid", 4, F.TYPE_STRING)
-    field(payload, "body", 5, F.TYPE_BYTES)
-
-    pool = descriptor_pool.DescriptorPool()
-    pool.Add(file)
-    return message_factory.GetMessageClass(
-        pool.FindMessageTypeByName("org.eclipse.tahu.protobuf.Payload"))
+    proto = os.path.abspath(proto)
+    include, name = os.path.split(proto)
+    status = protoc.main(["protoc", f"--proto_path={include}",
+                          f"--python_out={out_dir}", proto])
+    if status != 0:
+        raise SystemExit(f"protoc couldn't compile {proto} (status {status})")
+    module_name = os.path.splitext(name)[0] + "_pb2"
+    path = os.path.join(out_dir, module_name + ".py")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def bits32(value):
@@ -248,24 +189,65 @@ def vectors(Payload):
     p.metrics.add(long_value=2**64 - 1)
     out.append(("widest_values", p))
 
+    # The value types in the schema that the Rust codec never reads, which it
+    # must skip, whole and nested: a dataset, a template with a metric and a
+    # parameter inside it, an empty extension value, and properties holding
+    # a property set and a list of them. A metric the codec does read comes
+    # after them, so a skip that loses its place shows.
+    p = Payload(seq=9)
+    m = p.metrics.add(name="a dataset", datatype=DATASET)
+    m.dataset_value.num_of_columns = 2
+    m.dataset_value.columns.extend(["n", "s"])
+    m.dataset_value.types.extend([INT32, STRING])
+    row = m.dataset_value.rows.add()
+    row.elements.add(int_value=bits32(-5))
+    row.elements.add(string_value="row")
+    m = p.metrics.add(name="a template", datatype=TEMPLATE)
+    m.template_value.version = "1"
+    m.template_value.is_definition = True
+    m.template_value.metrics.add(name="inner", datatype=INT32, int_value=1)
+    m.template_value.parameters.add(name="p", type=STRING, string_value="v")
+    m = p.metrics.add(name="an extension")
+    m.extension_value.SetInParent()
+    m = p.metrics.add(alias=6, datatype=BOOLEAN, boolean_value=True)
+    m.properties.keys.append("nested")
+    value = m.properties.values.add(type=20)
+    value.propertyset_value.keys.append("k")
+    value.propertyset_value.values.add(type=UINT32, int_value=3)
+    m.properties.keys.append("list")
+    value = m.properties.values.add(type=21)
+    value.propertysets_value.propertyset.add().keys.append("e")
+    out.append(("value_types_skipped", p))
+
     return out
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--proto", required=True,
+                        help="Eclipse Tahu's sparkplug_b.proto (see above for where to get it)")
     parser.add_argument("--out", required=True,
                         help="the file to write, one 'name hex' line per vector")
     args = parser.parse_args(argv)
-    import google.protobuf
-    Payload = schema()
-    lines = [f"# Made by make_vectors.py with protobuf {google.protobuf.__version__}.",
+    from importlib.metadata import version
+    with tempfile.TemporaryDirectory() as generated:
+        Payload = compile_schema(args.proto, generated).Payload
+        made = [(name, payload.SerializeToString().hex())
+                for name, payload in vectors(Payload)]
+    lines = [f"# Made by make_vectors.py with protobuf {version('protobuf')} and"
+             f" grpcio-tools {version('grpcio-tools')},",
+             f"# from sparkplug_b.proto with sha256 {sha256(args.proto)}.",
              "# Each line: a name, then the payload's bytes in hex."]
-    for name, payload in vectors(Payload):
-        lines.append(f"{name} {payload.SerializeToString().hex()}")
+    lines += [f"{name} {hex_bytes}" for name, hex_bytes in made]
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"wrote {len(lines) - 2} vectors to {args.out}", file=sys.stderr)
+    print(f"wrote {len(made)} vectors to {args.out}", file=sys.stderr)
 
 
 if __name__ == "__main__":

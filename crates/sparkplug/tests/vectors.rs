@@ -1,5 +1,6 @@
 //! The codec against payloads made by another implementation: Google's
-//! protobuf runtime for Python, from the Sparkplug B schema, by
+//! protobuf runtime for Python, from the published Sparkplug B schema
+//! (Eclipse Tahu's `sparkplug_b.proto`, compiled by grpcio-tools), by
 //! `vectors/make_vectors.py`. Each vector is decoded and compared with what
 //! this crate expects, and, unless it holds fields this crate doesn't use,
 //! what this crate encodes for it must be the same bytes.
@@ -58,6 +59,7 @@ fn every_vector_in_the_file_is_checked_here() {
             "rebirth_and_ack_command",
             "unused_fields_skipped",
             "widest_values",
+            "value_types_skipped",
         ]
     );
 }
@@ -198,4 +200,30 @@ fn the_widest_values_match() {
         seq: Some(u64::MAX),
     };
     both_ways("widest_values", &expected);
+}
+
+#[test]
+fn dataset_template_and_extension_values_are_skipped_whole() {
+    let payload = Payload::decode(&vector("value_types_skipped")).unwrap();
+    let named = |name: &str, datatype: Option<u32>| Metric {
+        name: Some(name.into()),
+        datatype,
+        ..Metric::default()
+    };
+    let expected = Payload {
+        seq: Some(9),
+        metrics: vec![
+            named("a dataset", Some(16)),
+            named("a template", Some(19)),
+            named("an extension", None),
+            Metric {
+                alias: Some(6),
+                datatype: Some(11),
+                value: Some(Value::Boolean(true)),
+                ..Metric::default()
+            },
+        ],
+        ..Payload::default()
+    };
+    assert_eq!(payload, expected);
 }
