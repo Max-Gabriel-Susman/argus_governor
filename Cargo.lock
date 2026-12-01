@@ -355,8 +355,14 @@ dependencies = [
 name = "governor_input"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
+ "governor_core",
  "governor_intent",
+ "governor_mqtt",
+ "governor_sparkplug",
  "proptest",
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

@@ -15,9 +15,14 @@
 //! is written so it reads back to the same number. Live, the command then
 //! goes to the host, and the host's reply, or why it couldn't be sent, goes
 //! on stderr. A command that can't be sent is dropped, never kept for later.
+//!
+//! With a Sparkplug primary host, such as Ignition, there's no command port:
+//! [`sparkplug`] makes the adapter an edge node of its own, and each command
+//! goes to the host as one NDATA, a step of the node.
 
 pub mod line;
 pub mod port;
+pub mod sparkplug;
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -110,7 +115,7 @@ impl From<io::Error> for Stop {
 /// Live, each command goes to the host too. Bad lines, replies and failed
 /// sends are reported on `log`.
 pub fn run<R, O, L>(
-    mut input: R,
+    input: R,
     params: Params,
     mode: Mode,
     out: &mut O,
@@ -120,6 +125,33 @@ where
     R: BufRead,
     O: Write,
     L: Write,
+{
+    run_with(input, params, out, log, |fired| match mode {
+        Mode::Offline => None,
+        Mode::Live(to) => {
+            Some(port::send(to, fired.intent.command()).map_err(|e| format!("to {to}: {e}")))
+        }
+    })
+}
+
+/// [`run`], with each command fired handed to `deliver` after it's printed.
+/// `deliver` returns None if it didn't try to send it (offline), the
+/// outcome to report if it did: what the host made of it, or why it wasn't
+/// sent, as the words that follow "not sent" in the log (`to 127.0.0.1:7422:
+/// connection refused`). The Sparkplug mode delivers each command as a step
+/// of the adapter's node.
+pub fn run_with<R, O, L, D>(
+    mut input: R,
+    params: Params,
+    out: &mut O,
+    log: &mut L,
+    mut deliver: D,
+) -> Result<Summary, Stop>
+where
+    R: BufRead,
+    O: Write,
+    L: Write,
+    D: FnMut(&Fired) -> Option<Result<String, String>>,
 {
     params.check().map_err(Stop::Params)?;
     let first = match line::next(&mut input)? {
@@ -162,20 +194,19 @@ where
         summary.commands += 1;
         writeln!(out, "{}", fired_line(&fired))?;
         out.flush()?;
-        if let Mode::Live(to) = mode {
-            let command = fired.intent.command();
-            match port::send(to, command) {
-                Ok(reply) => {
-                    writeln!(log, "governor_input: bin {}: {command}: {reply}", fired.bin)?
-                }
-                Err(e) => {
-                    summary.unsent += 1;
-                    writeln!(
-                        log,
-                        "governor_input: bin {}: {command} not sent to {to}: {e}",
-                        fired.bin
-                    )?;
-                }
+        let command = fired.intent.command();
+        match deliver(&fired) {
+            None => {}
+            Some(Ok(reply)) => {
+                writeln!(log, "governor_input: bin {}: {command}: {reply}", fired.bin)?
+            }
+            Some(Err(why)) => {
+                summary.unsent += 1;
+                writeln!(
+                    log,
+                    "governor_input: bin {}: {command} not sent {why}",
+                    fired.bin
+                )?;
             }
         }
     }
@@ -400,6 +431,61 @@ mod tests {
         };
         let (result, _, _) = offline("", params);
         assert!(matches!(result, Err(Stop::Params(_))));
+    }
+
+    #[test]
+    fn each_command_is_delivered_once_after_its_line_and_its_outcome_is_logged() {
+        let params = Params {
+            wait_bins: 30,
+            ..Params::default()
+        };
+        let input = format!(
+            "{EQUAL}{}{}",
+            frames(Intent::Up, 0.9, 50),
+            frames(Intent::Left, 0.9, 40)
+        );
+        let (mut out, mut log) = (Vec::new(), Vec::new());
+        let mut delivered = Vec::new();
+        let summary = run_with(input.as_bytes(), params, &mut out, &mut log, |fired| {
+            delivered.push((fired.bin, fired.intent.command()));
+            Some(if delivered.len() % 2 == 1 {
+                Ok(format!("sent as step {}", delivered.len()))
+            } else {
+                Err("while the node isn't born".to_owned())
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            delivered,
+            [(19, "real-up"), (49, "real-up"), (79, "reactive-down")]
+        );
+        // The same lines on stdout as offline, whatever became of them.
+        assert_eq!(String::from_utf8(out).unwrap(), offline(&input, params).1);
+        assert_eq!(
+            String::from_utf8(log).unwrap().lines().collect::<Vec<_>>(),
+            [
+                "governor_input: bin 19: real-up: sent as step 1",
+                "governor_input: bin 49: real-up not sent while the node isn't born",
+                "governor_input: bin 79: reactive-down: sent as step 3",
+            ]
+        );
+        assert_eq!((summary.commands, summary.unsent), (3, 1));
+    }
+
+    #[test]
+    fn offline_nothing_is_delivered_and_nothing_is_unsent() {
+        let input = format!("{EQUAL}{}", frames(Intent::Down, 0.9, 50));
+        let (mut out, mut log) = (Vec::new(), Vec::new());
+        let mut asked = 0;
+        let summary = run_with(input.as_bytes(), no_wait(), &mut out, &mut log, |_| {
+            asked += 1;
+            None
+        })
+        .unwrap();
+        assert_eq!(asked, summary.commands);
+        assert!(summary.commands > 0);
+        assert_eq!(summary.unsent, 0);
+        assert!(log.is_empty());
     }
 
     #[test]
