@@ -14,7 +14,9 @@
 #      and the Sparkplug rules, and the Sparkplug codec against its payload
 #      vectors;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
-#      made here if it isn't there and given the pinned pymodbus;
+#      made here if it isn't there and given the pinned pymodbus, and the
+#      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
+#      made-up definitions, since SunSpec's own aren't in the repository;
 #   5. both images, debug and release;
 #   6. a static check that none of those builds contains an instruction the
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
@@ -89,6 +91,7 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
 .venv/bin/python -I -m unittest discover -s sim/battery
+.venv/bin/python -I -m unittest discover -s profiles
 
 step "Images"
 cargo xtask build

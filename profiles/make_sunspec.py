@@ -19,7 +19,8 @@ leaves to vendors), then the end marker (0xFFFF, length 0).
     python3 profiles/make_sunspec.py --models ~/src/sunspec-models/json \\
         --out profiles/sunspec.json
 
-Commit what it writes. It needs nothing beyond the standard library.
+Commit what it writes, after check_sunspec.py beside it passes on the same
+definitions. It needs nothing beyond the standard library.
 """
 
 import argparse

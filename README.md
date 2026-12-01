@@ -181,6 +181,8 @@ argus_governor/
 ├── profiles/                   device profiles: a battery's register map as data
 │   ├── sunspec.json            SunSpec models 1, 701, 704, 713 and 802, and the project's vendor model
 │   ├── make_sunspec.py         makes sunspec.json from SunSpec's model definitions
+│   ├── check_sunspec.py        checks sunspec.json against those definitions, point by point
+│   ├── test_check_sunspec.py   its tests, on made-up definitions
 │   └── vendor-awkward.json     a made-up vendor map, awkward on purpose
 ├── sim/
 │   ├── battery/                the battery simulator, in Python, simulated
@@ -292,7 +294,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests, the loader for UEFI with and without its `qemu` feature, and the kernel, the core and the decoder input's filter for bare metal;
 3. the tests: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, and the Sparkplug rules, and the Sparkplug codec against its payload vectors;
-4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus;
+4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, and the tests of the SunSpec profile's check;
 5. both images, debug and release;
 6. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 7. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
@@ -522,7 +524,7 @@ python3 -m venv .venv
 .venv/bin/python sim/battery/battery_sim.py --help
 ```
 
-- **Profiles.** The registers come from a device profile, a JSON file in `profiles/`, so one simulator serves more than one map and the gateway can read the same files. `profiles/sunspec.json` is SunSpec's IEEE 1547-2018 profile: models 1, 701, 704, 713 and 802 from address 40000, with a vendor model of the project's own for the heartbeat and the enable. `profiles/make_sunspec.py` makes it from SunSpec's own model definitions, so every offset, type and scale-factor register is theirs. `profiles/vendor-awkward.json` is a made-up vendor map that's awkward on purpose: 32-bit values low word first, fixed scale factors that differ from SunSpec's, a gap between its two blocks, and setpoint writes refused until a write-enable register holds 0x55AA. [docs/register-map.md](docs/register-map.md#the-battery) has both maps.
+- **Profiles.** The registers come from a device profile, a JSON file in `profiles/`, so one simulator serves more than one map and the gateway can read the same files. `profiles/sunspec.json` is SunSpec's IEEE 1547-2018 profile: models 1, 701, 704, 713 and 802 from address 40000, with a vendor model of the project's own for the heartbeat and the enable. `profiles/make_sunspec.py` makes it from SunSpec's own model definitions, so every offset, type and scale-factor register is theirs, and `profiles/check_sunspec.py` checks it against the same definitions a second way, written apart from the generator: each point's address, type, size, scale-factor register, access and units, the meaning of each gate value, the models' chain from "SunS" to the end marker, and the older SMDX files' offsets for models 1 and 802 (the 700-series models have none). Its tests run in `scripts/ci.sh` on made-up definitions; the real check needs SunSpec's files, which aren't in this repository, so it's run by hand after a change to the profile or the generator. `profiles/vendor-awkward.json` is a made-up vendor map that's awkward on purpose: 32-bit values low word first, fixed scale factors that differ from SunSpec's, a gap between its two blocks, and setpoint writes refused until a write-enable register holds 0x55AA. [docs/register-map.md](docs/register-map.md#the-battery) has both maps.
 - **The heartbeat.** The master must change the heartbeat register at least once every timeout (2 s by default). From the moment it hasn't, the battery takes its setpoints as 0, ramps to 0 W and 0 var by itself at its own ramp rate, and clears both setpoints, so a master that comes back starts from 0 W rather than from the setpoint it left. Until the first beat, and while the enable register holds 0, the output stays at 0. That's fail-safe behavior, simulated, and it needs nothing from the gateway once the beats stop.
 - **Writes** are checked whole before any part is applied: a register that isn't writable is an illegal address, and a 32-bit value written in half, a value the point doesn't take, or a guarded setpoint without the write enable is an illegal value. Each refusal changes nothing.
 - **Watching it.** Once a second it prints a status line: the time since it started, the output in W and var, the state of charge, the state (stopped, running or heartbeat_lost) and the heartbeat's age.

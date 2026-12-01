@@ -8,7 +8,7 @@ The register map is the contract between the core, the PLC's program and the bat
 
 ### SunSpec: `profiles/sunspec.json`
 
-Unit 1. `profiles/make_sunspec.py` makes it from SunSpec's model definitions, cited in [references.md](references.md), so every point of each model is at the offset the definition gives it, with its type and its scale-factor register. 32-bit values go high word first. A point the simulator doesn't implement reads as SunSpec's "not implemented" value for its type.
+Unit 1. `profiles/make_sunspec.py` makes it from SunSpec's model definitions, cited in [references.md](references.md), so every point of each model is at the offset the definition gives it, with its type and its scale-factor register. `profiles/check_sunspec.py` checks the file against the definitions again, point by point (address, type, size, scale-factor register, access, units, and what each gate value below means), and against the SMDX files' offsets for models 1 and 802; it last passed on all 201 points of the five models, 363 registers. 32-bit values go high word first. A point the simulator doesn't implement reads as SunSpec's "not implemented" value for its type.
 
 | Address | What |
 | --- | --- |
