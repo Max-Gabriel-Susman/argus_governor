@@ -106,6 +106,8 @@ rustls-pki-types = { version = "=1.16.0", features = ["std"] }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
+governor_mqtt = { path = "crates/mqtt" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }
+governor_sparkplug = { path = "crates/sparkplug" }
 governor_uplink = { path = "crates/uplink" }

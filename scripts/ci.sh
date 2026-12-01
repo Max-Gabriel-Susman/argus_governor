@@ -18,7 +18,9 @@
 #      a mosquitto of its own on a loopback port, and its TLS against a
 #      server in the test, with certificates openssl makes for it, and
 #      against the bench's broker (scripts/broker.sh, with certificates
-#      from scripts/make-certs.sh in a temporary directory);
+#      from scripts/make-certs.sh in a temporary directory), and the
+#      gateway's Sparkplug uplink against that broker, with the test as
+#      the primary host;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on

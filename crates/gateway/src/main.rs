@@ -5,9 +5,10 @@
 //! or with `--battery modbus` the battery simulator in `sim/battery`, over
 //! Modbus TCP.
 //!
-//!     cargo run -p governor_gateway -- [--upstream ADDRESS] [--site NAME] [--store PATH]
-//!         [--capacity SAMPLES] [--battery internal|modbus] [--modbus ADDRESS]
-//!         [--profile PATH]
+//!     cargo run -p governor_gateway -- [--uplink json|sparkplug] [--upstream ADDRESS]
+//!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
+//!         [--site NAME] [--store PATH] [--capacity SAMPLES]
+//!         [--battery internal|modbus] [--modbus ADDRESS] [--profile PATH]
 
 mod battery;
 mod clock;
@@ -15,6 +16,7 @@ mod link;
 mod modbus;
 mod profile;
 mod site;
+mod sparkplug;
 mod store;
 mod telemetry;
 
@@ -27,8 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use governor_core::lease::{BootNonce, LeaseStatus};
 use governor_core::outbox::Storage;
 use governor_core::time::Instant;
+use governor_sparkplug::session::{Config as SessionConfig, Session};
+use governor_sparkplug::topic::Id;
 use governor_uplink::Sample;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
@@ -45,11 +49,24 @@ const PERIOD: Duration = Duration::from_millis(100);
 /// stands.
 const REPORT: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "usage: governor_gateway [--upstream ADDRESS] [--site NAME] [--store PATH]
+const USAGE: &str = "usage: governor_gateway [--uplink json|sparkplug] [--upstream ADDRESS]
+                        [--broker ADDRESS] [--certs DIR] [--group ID]
+                        [--primary-host ID] [--site NAME] [--store PATH]
                         [--capacity SAMPLES] [--battery internal|modbus]
                         [--modbus ADDRESS] [--profile PATH]
-  --upstream  the primary host, or its stand-in (default 127.0.0.1:7420)
-  --site      this site's name, sent in each birth (default bench-1)
+  --uplink    json, JSON lines over TCP to the host (the default), or
+              sparkplug, Sparkplug B over MQTT and TLS through a broker
+  --upstream  with --uplink json, the primary host, or its stand-in
+              (default 127.0.0.1:7420)
+  --broker    with --uplink sparkplug, the broker's IP address and port
+              (default 127.0.0.1:8883)
+  --certs     with --uplink sparkplug, the directory scripts/make-certs.sh
+              made: ca.crt, and the site's NAME.crt and NAME.key (required)
+  --group     with --uplink sparkplug, the Sparkplug group (default bench)
+  --primary-host  with --uplink sparkplug, the host whose STATE must say
+              online before the site is born and takes leases (default host)
+  --site      this site's name, sent in each birth, and its Sparkplug edge
+              node ID (default bench-1)
   --store     the telemetry store, made if it isn't there (default telemetry.db)
   --capacity  the most samples the store keeps, at least 2 (default 604800, a week)
   --battery   internal, a simulated battery inside the gateway (the default), or
@@ -62,12 +79,38 @@ const USAGE: &str = "usage: governor_gateway [--upstream ADDRESS] [--site NAME] 
 
 /// What the command line asks for.
 struct Options {
-    upstream: String,
+    uplink: UplinkOptions,
     site: String,
     store: PathBuf,
     capacity: usize,
     /// The battery over Modbus, or None for the one inside the gateway.
     modbus: Option<ModbusOptions>,
+}
+
+/// Which way the site reaches the primary host.
+#[derive(Debug, PartialEq, Eq)]
+enum UplinkOptions {
+    /// JSON lines over TCP, to this address.
+    Json {
+        upstream: String,
+    },
+    Sparkplug(SparkplugOptions),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SparkplugOptions {
+    broker: SocketAddr,
+    certs: PathBuf,
+    group: Id,
+    /// The site's name, as Sparkplug's edge node ID.
+    edge_node: Id,
+    primary_host: Id,
+}
+
+/// The link the gateway runs, on a thread of its own.
+enum Uplink {
+    Json(Link),
+    Sparkplug(sparkplug::Uplink),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,6 +140,26 @@ async fn main() -> ExitCode {
         Err(message) => {
             eprintln!("governor_gateway: {message}\n{USAGE}");
             return ExitCode::from(2);
+        }
+    };
+    // The certificates are read at the start, so a missing or broken one
+    // stops the gateway at once rather than failing every connection.
+    let tls = match &options.uplink {
+        UplinkOptions::Json { .. } => None,
+        UplinkOptions::Sparkplug(sparkplug) => {
+            let file = |name: &str| sparkplug.certs.join(name);
+            let site = &options.site;
+            match governor_mqtt::tls::client_config_from_files(
+                &file("ca.crt"),
+                &file(&format!("{site}.crt")),
+                &file(&format!("{site}.key")),
+            ) {
+                Ok(config) => Some(config),
+                Err(e) => {
+                    eprintln!("governor_gateway: --certs: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     };
     let (boot_nonce, new_stream) = match draw() {
@@ -166,15 +229,48 @@ async fn main() -> ExitCode {
     let (sample_tx, sample_rx) = mpsc::channel(64);
     let (backlog_tx, backlog_rx) = watch::channel(Backlog::default());
     let behind = Behind::default();
-    let link = Link {
-        upstream: options.upstream,
-        site: options.site,
-        boot_nonce,
-        clock,
-        last_sequence: sequence_rx,
-        leases: lease_tx,
-        samples: sample_rx,
+    let (stop_tx, stop_rx) = watch::channel(false);
+    // Said by the link's thread once the link has finished.
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let link = match (options.uplink, tls) {
+        (UplinkOptions::Sparkplug(sparkplug), Some(tls)) => {
+            info!(broker = %sparkplug.broker, group = sparkplug.group.as_str(), primary_host = sparkplug.primary_host.as_str(), "the uplink is Sparkplug B");
+            let edge_node = sparkplug.edge_node;
+            let client_id = format!("{}-{}", sparkplug.group.as_str(), edge_node.as_str());
+            Uplink::Sparkplug(sparkplug::Uplink {
+                broker: sparkplug.broker,
+                tls,
+                client_id,
+                session: Session::new(
+                    SessionConfig {
+                        group: sparkplug.group,
+                        edge_node,
+                        primary_host: Some(sparkplug.primary_host),
+                        boot_nonce: boot_nonce.0,
+                    },
+                    0,
+                ),
+                clock,
+                last_sequence: sequence_rx,
+                leases: lease_tx,
+                samples: sample_rx,
+                stop: stop_rx,
+            })
+        }
+        (UplinkOptions::Sparkplug(_), None) => {
+            unreachable!("the certificates are read whenever the uplink is Sparkplug")
+        }
+        (UplinkOptions::Json { upstream }, _) => Uplink::Json(Link {
+            upstream,
+            site: options.site,
+            boot_nonce,
+            clock,
+            last_sequence: sequence_rx,
+            leases: lease_tx,
+            samples: sample_rx,
+        }),
     };
+    let waits_to_stop = matches!(link, Uplink::Sparkplug(_));
     let telemetry = Telemetry::new(store, backlog_tx, behind.clone());
     // The link gets a thread and a runtime of its own, because SQLite blocks
     // until each sample is on disk, and a slow disk mustn't hold up a control
@@ -185,7 +281,13 @@ async fn main() -> ExitCode {
         .and_then(|runtime| {
             std::thread::Builder::new()
                 .name("link".into())
-                .spawn(move || runtime.block_on(link.run(telemetry)))
+                .spawn(move || {
+                    match link {
+                        Uplink::Json(link) => runtime.block_on(link.run(telemetry)),
+                        Uplink::Sparkplug(uplink) => runtime.block_on(uplink.run(telemetry)),
+                    }
+                    let _ = done_tx.send(());
+                })
         });
     if let Err(e) = spawned {
         eprintln!("governor_gateway: can't start the link: {e}");
@@ -231,6 +333,15 @@ async fn main() -> ExitCode {
             _ = report.tick() => reporter.report(&site, clock.now()),
             _ = &mut shutdown => {
                 info!("stopping");
+                // The Sparkplug uplink publishes the NDEATH and disconnects,
+                // for at most this long. The JSON-lines link takes no notice
+                // and simply ends with the process, as it always has.
+                stop_tx.send_replace(true);
+                if waits_to_stop
+                    && tokio::time::timeout(sparkplug::STOP_TIMEOUT, done_rx).await.is_err()
+                {
+                    warn!("the link didn't finish in time");
+                }
                 return ExitCode::SUCCESS;
             }
         }
@@ -347,7 +458,9 @@ fn draw() -> Result<(BootNonce, u64), getrandom::Error> {
 /// The options, or `None` for --help.
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut options = Options {
-        upstream: String::from("127.0.0.1:7420"),
+        uplink: UplinkOptions::Json {
+            upstream: String::from("127.0.0.1:7420"),
+        },
         site: String::from("bench-1"),
         store: PathBuf::from("telemetry.db"),
         capacity: CAPACITY,
@@ -356,10 +469,38 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     let mut modbus = false;
     let mut address = None;
     let mut profile = None;
+    let mut sparkplug = false;
+    let mut upstream = None;
+    let mut broker = None;
+    let mut certs = None;
+    let mut group = None;
+    let mut primary_host = None;
+    let id = |flag: &str, text: String| {
+        Id::new(&text).map_err(|_| {
+            format!("{flag}: {text:?} can't be a Sparkplug ID (not empty, and no '/', '+' or '#')")
+        })
+    };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--upstream" => options.upstream = value()?,
+            "--uplink" => {
+                sparkplug = match value()?.as_str() {
+                    "json" => false,
+                    "sparkplug" => true,
+                    other => return Err(format!("--uplink: json or sparkplug, not {other}")),
+                }
+            }
+            "--upstream" => upstream = Some(value()?),
+            "--broker" => {
+                let text = value()?;
+                broker = Some(
+                    text.parse::<SocketAddr>()
+                        .map_err(|e| format!("--broker: {text}: {e} (an IP address and port)"))?,
+                )
+            }
+            "--certs" => certs = Some(PathBuf::from(value()?)),
+            "--group" => group = Some(id("--group", value()?)?),
+            "--primary-host" => primary_host = Some(id("--primary-host", value()?)?),
             "--site" => options.site = value()?,
             "--store" => options.store = value()?.into(),
             "--capacity" => {
@@ -394,6 +535,24 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         });
     } else if address.is_some() || profile.is_some() {
         return Err("--modbus and --profile go with --battery modbus".into());
+    }
+    if sparkplug {
+        if upstream.is_some() {
+            return Err("--upstream goes with --uplink json".into());
+        }
+        options.uplink = UplinkOptions::Sparkplug(SparkplugOptions {
+            broker: broker.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8883))),
+            certs: certs.ok_or("--uplink sparkplug needs --certs DIR")?,
+            group: group.unwrap_or_else(|| Id::new("bench").unwrap()),
+            edge_node: id("--site", options.site.clone())?,
+            primary_host: primary_host.unwrap_or_else(|| Id::new("host").unwrap()),
+        });
+    } else if broker.is_some() || certs.is_some() || group.is_some() || primary_host.is_some() {
+        return Err(
+            "--broker, --certs, --group and --primary-host go with --uplink sparkplug".into(),
+        );
+    } else if let Some(upstream) = upstream {
+        options.uplink = UplinkOptions::Json { upstream };
     }
     Ok(Some(options))
 }
@@ -449,6 +608,117 @@ mod tests {
                 profile: "profiles/vendor-awkward.json".into(),
             })
         );
+    }
+
+    #[test]
+    fn the_uplink_is_json_lines_unless_asked_for() {
+        let json = |upstream: &str| UplinkOptions::Json {
+            upstream: upstream.into(),
+        };
+        assert_eq!(
+            options(&[]).unwrap().unwrap().uplink,
+            json("127.0.0.1:7420")
+        );
+        let o = options(&["--uplink", "json", "--upstream", "10.0.0.2:7000"]);
+        assert_eq!(o.unwrap().unwrap().uplink, json("10.0.0.2:7000"));
+        let o = options(&["--upstream", "10.0.0.2:7000"]);
+        assert_eq!(o.unwrap().unwrap().uplink, json("10.0.0.2:7000"));
+    }
+
+    #[test]
+    fn sparkplug_takes_a_broker_certificates_a_group_and_a_primary_host() {
+        let id = |text: &str| Id::new(text).unwrap();
+        let o = options(&["--uplink", "sparkplug", "--certs", "/tmp/certs"]);
+        assert_eq!(
+            o.unwrap().unwrap().uplink,
+            UplinkOptions::Sparkplug(SparkplugOptions {
+                broker: "127.0.0.1:8883".parse().unwrap(),
+                certs: "/tmp/certs".into(),
+                group: id("bench"),
+                edge_node: id("bench-1"),
+                primary_host: id("host"),
+            })
+        );
+        let o = options(&[
+            "--site",
+            "site-7",
+            "--primary-host",
+            "ignition",
+            "--uplink",
+            "sparkplug",
+            "--group",
+            "plant",
+            "--broker",
+            "127.0.0.1:18883",
+            "--certs",
+            "c",
+        ]);
+        assert_eq!(
+            o.unwrap().unwrap().uplink,
+            UplinkOptions::Sparkplug(SparkplugOptions {
+                broker: "127.0.0.1:18883".parse().unwrap(),
+                certs: "c".into(),
+                group: id("plant"),
+                edge_node: id("site-7"),
+                primary_host: id("ignition"),
+            })
+        );
+    }
+
+    #[test]
+    fn uplink_options_that_dont_make_sense_are_refused() {
+        let refused = |args: &[&str], why: &str| {
+            let e = options(args).err().unwrap();
+            assert!(e.contains(why), "{args:?}: {e}");
+        };
+        refused(&["--uplink", "mqtt"], "json or sparkplug");
+        refused(&["--uplink", "sparkplug"], "needs --certs");
+        refused(
+            &["--uplink", "sparkplug", "--certs", "c", "--upstream", "x:1"],
+            "--upstream goes with",
+        );
+        for flag in ["--broker", "--certs", "--group", "--primary-host"] {
+            let value = if flag == "--broker" {
+                "127.0.0.1:8883"
+            } else {
+                "x"
+            };
+            refused(&[flag, value], "go with --uplink sparkplug");
+        }
+        refused(
+            &[
+                "--uplink",
+                "sparkplug",
+                "--certs",
+                "c",
+                "--broker",
+                "localhost:8883",
+            ],
+            "an IP address and port",
+        );
+        for bad in ["", "a/b", "a+b", "a#b"] {
+            refused(
+                &["--uplink", "sparkplug", "--certs", "c", "--group", bad],
+                "--group",
+            );
+            refused(
+                &[
+                    "--uplink",
+                    "sparkplug",
+                    "--certs",
+                    "c",
+                    "--primary-host",
+                    bad,
+                ],
+                "--primary-host",
+            );
+            refused(
+                &["--uplink", "sparkplug", "--certs", "c", "--site", bad],
+                "--site",
+            );
+        }
+        // A site name Sparkplug can't take is still fine over JSON lines.
+        assert!(options(&["--site", "a/b"]).is_ok());
     }
 
     #[test]

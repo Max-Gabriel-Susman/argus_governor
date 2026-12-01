@@ -22,7 +22,7 @@ use crate::telemetry::Telemetry;
 const RETRY: Duration = Duration::from_secs(1);
 
 /// How long connecting, or one write, may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the host may leave records unacknowledged before the link counts
@@ -32,8 +32,8 @@ pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the link sends, and the most records each time: at most 500 a
 /// second, so a backlog after an outage doesn't flood the host.
-const SEND_PERIOD: Duration = Duration::from_millis(100);
-const SEND_BURST: usize = 50;
+pub const SEND_PERIOD: Duration = Duration::from_millis(100);
+pub const SEND_BURST: usize = 50;
 
 /// A lease, and when the link received it. Its duration counts from then,
 /// however long the control loop takes to get to it.
@@ -215,7 +215,7 @@ impl Link {
 /// samples and never reading a lease: the runtime only looks for new I/O
 /// when the task runs out of ready work, and with a sample ready after every
 /// write, it never did.
-async fn settle() {
+pub async fn settle() {
     tokio::task::yield_now().await;
 }
 
@@ -233,7 +233,7 @@ async fn send_within<W: AsyncWrite + Unpin>(write: &mut W, message: &FromSite) -
 
 /// Up to one more retry period, at random, so sites that lost the host
 /// together don't all come back at the same instant.
-fn jitter() -> Duration {
+pub fn jitter() -> Duration {
     let ms = getrandom::u32().unwrap_or(0) % 1000;
     Duration::from_millis(u64::from(ms))
 }

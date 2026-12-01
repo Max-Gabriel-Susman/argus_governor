@@ -8,6 +8,10 @@ publish.workspace = true
 [dependencies]
 governor_core = { workspace = true }
 governor_uplink = { workspace = true }
+# The Sparkplug B uplink (--uplink sparkplug): its rules, and MQTT over TLS.
+governor_sparkplug = { workspace = true }
+governor_mqtt = { workspace = true, features = ["tls"] }
+rustls = { workspace = true }
 getrandom = { workspace = true }
 libc = { workspace = true }
 rusqlite = { workspace = true }

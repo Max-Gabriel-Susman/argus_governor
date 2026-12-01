@@ -24,6 +24,20 @@ The drill checks both from the host's side: the output from the samples in the h
 | A line runs past 64 KiB | the receiver's limit | Ends the connection | `a_line_over_the_limit_ends_the_link` (uplink) |
 | Many sites come back at once | | Jitter spreads their reconnects over a second, and each sends its backlog at 500 records a second at most | the gateway's `link.rs` |
 
+## The Sparkplug uplink
+
+With `--uplink sparkplug`, the link above is replaced by MQTT over TLS through a broker, and the primary host's STATE takes the place of its acknowledgments as the sign it's there. Not drilled yet: the outage drill runs the JSON-lines link only.
+
+| Failure | Noticed by | What the gateway does | Shown by |
+| --- | --- | --- | --- |
+| The broker stops, or the connection to it drops | the MQTT session ends (the stream closes, or no PINGRESP within 2 s of a ping) | Connects again every 1 to 2 s, logs the outage once and keeps recording samples. The broker publishes the site's will, its NDEATH, if the connection ended uncleanly. With no renewals the lease lapses | the gateway's `sparkplug.rs`; the will in `the_will_goes_out_when_a_connection_drops_and_not_after_a_disconnect` (mqtt) |
+| The primary host goes offline: its STATE says so, or its own will says it for it | the host's STATE topic | Publishes its NDEATH, disconnects, connects again and waits, with records kept in the store, until the STATE says online; then a new NBIRTH, under the next bdSeq, and everything unacknowledged again, flagged `is_historical` | `when_the_host_goes_offline_the_site_dies_and_is_born_again_with_its_records_as_history` (gateway) |
+| The host hangs but its connection stays up, so its STATE still says online | nothing at the site | Keeps publishing; records stay in the store until acknowledged. The host stops renewing, so the lease lapses, which is the fail-safe behavior. There's no acknowledgment timeout as on the JSON-lines link | by design |
+| A lease or command before the site is born, or part of a lease | the session | Refuses it, and logs it | the session's tests (sparkplug) |
+| The certificates are missing or don't fit | reading them at the start | Doesn't start | `a_missing_file_is_named_in_the_error`, `a_key_that_isnt_the_certificates_is_refused` (mqtt) |
+| The broker's certificate isn't from our authority, or the site's isn't | the TLS handshake | Refuses that broker and tries again; the bench's broker refuses a site it doesn't trust | `a_broker_with_a_certificate_from_another_authority_is_refused`, `a_client_certificate_from_another_authority_is_refused` (mqtt) |
+| The gateway is stopped with Ctrl-C | the signal | Publishes its NDEATH and disconnects, for at most 2 s, so the host hears at once | `once_the_host_is_online_the_site_is_born_takes_a_lease_and_acks_empty_its_store` (gateway) covers the uplink's side; the signal path is unchecked |
+
 ## Leases
 
 | Failure | Noticed by | What the site does | Shown by |
