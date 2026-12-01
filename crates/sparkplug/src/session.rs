@@ -540,6 +540,77 @@ mod tests {
         assert!(session.is_born());
     }
 
+    /// The QoS and retain flag of every message published, by topic.
+    fn delivery(actions: &[Action]) -> Vec<(String, QoS, bool)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Publish(m) => Some((m.topic.clone(), m.qos, m.retain)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_nbirth_and_ndata_goes_at_qos_0_and_not_retained() {
+        // Sparkplug 3.0: tck-id-payloads-nbirth-qos, -nbirth-retain,
+        // -ndata-qos and -ndata-retain.
+        let birth = || {
+            vec![(
+                String::from("spBv1.0/bench/NBIRTH/site-1"),
+                QoS::AtMostOnce,
+                false,
+            )]
+        };
+        let data = || {
+            vec![(
+                String::from("spBv1.0/bench/NDATA/site-1"),
+                QoS::AtMostOnce,
+                false,
+            )]
+        };
+        // Without a primary host, born on the CONNACK.
+        let mut session = Session::new(config(false), 0);
+        session.handle(NOW, Event::Connect);
+        assert_eq!(delivery(&session.handle(NOW, Event::Connected)), birth());
+        // With one, born on its STATE.
+        let mut session = Session::new(config(true), 0);
+        session.handle(NOW, Event::Connect);
+        session.handle(NOW, Event::Connected);
+        let actions = receive(&mut session, STATE, &state(true, 1));
+        assert_eq!(delivery(&actions), birth());
+        // Born again on a rebirth.
+        let actions = receive(&mut session, NCMD, &rebirth());
+        assert_eq!(delivery(&actions), birth());
+        // And each record, a replay among them.
+        let mut replayed = record(2);
+        replayed.replay = true;
+        for record in [record(1), replayed] {
+            let actions = session.handle(NOW, Event::Send(&record));
+            assert_eq!(delivery(&actions), data());
+        }
+    }
+
+    #[test]
+    fn every_ndeath_the_node_publishes_goes_at_qos_1_and_not_retained() {
+        // The same delivery as the will it stands in for.
+        let death = || {
+            vec![(
+                String::from("spBv1.0/bench/NDEATH/site-1"),
+                QoS::AtLeastOnce,
+                false,
+            )]
+        };
+        let mut session = born();
+        assert_eq!(delivery(&session.handle(NOW, Event::Shutdown)), death());
+        let mut session = Session::new(config(true), 0);
+        session.handle(NOW, Event::Connect);
+        session.handle(NOW, Event::Connected);
+        receive(&mut session, STATE, &state(true, 1));
+        let actions = receive(&mut session, STATE, &state(false, 2));
+        assert_eq!(delivery(&actions), death());
+    }
+
     #[test]
     fn each_ndata_is_one_seq_up_wrapping_after_255() {
         let mut session = born();

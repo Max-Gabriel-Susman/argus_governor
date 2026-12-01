@@ -10,7 +10,8 @@
 //!    on a connection; no NBIRTH while a configured primary host is offline;
 //!    a born node that leaves on its own publishes its NDEATH first; every
 //!    NBIRTH carries the boot nonce and the last lease the controller took;
-//!    and a lease is applied only from an NCMD that holds all of it.
+//!    a lease is applied only from an NCMD that holds all of it; and NBIRTH
+//!    and NDATA go at QoS 0, an NDEATH and the will at QoS 1, none retained.
 //! 3. The decoder adapter's node, as the primary host sees it: the host
 //!    takes exactly the steps a plain model takes from everything heard so
 //!    far, only from a born node and the latest birth's run, each run's in
@@ -24,7 +25,7 @@
 use governor_sparkplug::codec::{Metric, Payload, Value};
 use governor_sparkplug::input;
 use governor_sparkplug::metrics::{self, Lease, Telemetry};
-use governor_sparkplug::session::{Action, Config, Event, Session};
+use governor_sparkplug::session::{Action, Config, Event, QoS, Session};
 use governor_sparkplug::state::State;
 use governor_sparkplug::topic::{Id, Kind, Topic};
 use governor_uplink::Sample;
@@ -465,6 +466,7 @@ proptest! {
                         let expected = last_will.map_or(u64::from(first_bd_seq), |b| (b + 1) % 256);
                         prop_assert_eq!(will_bd_seq, expected);
                         prop_assert_eq!(kind(&will.topic), Kind::NDeath);
+                        prop_assert_eq!((will.qos, will.retain), (QoS::AtLeastOnce, false));
                         last_will = Some(will_bd_seq);
                         connection = Connection { will: Some(will_bd_seq), ..Connection::default() };
                     }
@@ -476,6 +478,10 @@ proptest! {
                             prop_assert_eq!(kind, Kind::NBirth, "first publish on a connection");
                         }
                         connection.published += 1;
+                        // NBIRTH and NDATA at QoS 0, an NDEATH at QoS 1 like
+                        // its will, and nothing retained.
+                        let qos = if kind == Kind::NDeath { QoS::AtLeastOnce } else { QoS::AtMostOnce };
+                        prop_assert_eq!((message.qos, message.retain), (qos, false), "{:?}", kind);
                         match kind {
                             Kind::NBirth => {
                                 // No NBIRTH while a primary host is offline:
