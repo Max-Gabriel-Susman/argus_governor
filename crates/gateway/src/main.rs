@@ -1,19 +1,25 @@
 //! governor_gateway: the Linux service at the site. It keeps the link to the
 //! primary host and the site's telemetry, and until milestone 5 moves site
 //! control onto the node, it is the site controller too: it runs the core's
-//! controller against a simulated battery.
+//! controller against a simulated battery: by default one inside the gateway,
+//! or with `--battery modbus` the battery simulator in `sim/battery`, over
+//! Modbus TCP.
 //!
 //!     cargo run -p governor_gateway -- [--upstream ADDRESS] [--site NAME] [--store PATH]
-//!         [--capacity SAMPLES]
+//!         [--capacity SAMPLES] [--battery internal|modbus] [--modbus ADDRESS]
+//!         [--profile PATH]
 
 mod battery;
 mod clock;
 mod link;
+mod modbus;
+mod profile;
 mod site;
 mod store;
 mod telemetry;
 
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +34,7 @@ use tracing::{info, warn};
 
 use crate::clock::Clock;
 use crate::link::{Link, Received};
-use crate::site::Site;
+use crate::site::{Report, Site};
 use crate::store::Store;
 use crate::telemetry::{Backlog, Behind, CAPACITY, Telemetry};
 
@@ -40,11 +46,19 @@ const PERIOD: Duration = Duration::from_millis(100);
 const REPORT: Duration = Duration::from_secs(1);
 
 const USAGE: &str = "usage: governor_gateway [--upstream ADDRESS] [--site NAME] [--store PATH]
-                        [--capacity SAMPLES]
+                        [--capacity SAMPLES] [--battery internal|modbus]
+                        [--modbus ADDRESS] [--profile PATH]
   --upstream  the primary host, or its stand-in (default 127.0.0.1:7420)
   --site      this site's name, sent in each birth (default bench-1)
   --store     the telemetry store, made if it isn't there (default telemetry.db)
-  --capacity  the most samples the store keeps, at least 2 (default 604800, a week)";
+  --capacity  the most samples the store keeps, at least 2 (default 604800, a week)
+  --battery   internal, a simulated battery inside the gateway (the default), or
+              modbus, a battery behind its own controller over Modbus TCP, such
+              as the battery simulator in sim/battery
+  --modbus    with --battery modbus, the battery's IP address and port
+              (default 127.0.0.1:1502)
+  --profile   with --battery modbus, its register map, a device profile
+              (default profiles/sunspec.json)";
 
 /// What the command line asks for.
 struct Options {
@@ -52,6 +66,14 @@ struct Options {
     site: String,
     store: PathBuf,
     capacity: usize,
+    /// The battery over Modbus, or None for the one inside the gateway.
+    modbus: Option<ModbusOptions>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ModbusOptions {
+    address: SocketAddr,
+    profile: PathBuf,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -120,7 +142,26 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut site = Site::new(boot_nonce, clock.now());
+    let mut site = match options.modbus {
+        None => Site::new(boot_nonce, clock.now()),
+        Some(ModbusOptions { address, profile }) => {
+            let parsed = std::fs::read_to_string(&profile)
+                .map_err(|e| e.to_string())
+                .and_then(|text| profile::parse(&text).map_err(|e| e.to_string()));
+            let map = match parsed {
+                Ok(map) => map,
+                Err(e) => {
+                    let path = profile.display();
+                    eprintln!("governor_gateway: can't use the device profile {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            info!(%address, profile = %map.name, unit = map.unit_id, "driving the battery over Modbus TCP");
+            let (battery, ends) = modbus::Battery::new();
+            tokio::spawn(modbus::run(address, map, clock, PERIOD, ends));
+            Site::with_modbus(boot_nonce, clock.now(), battery)
+        }
+    };
     let (lease_tx, mut lease_rx) = mpsc::channel(16);
     let (sequence_tx, sequence_rx) = watch::channel(None);
     // A minute of samples. If the link falls further behind than that, the
@@ -232,7 +273,8 @@ impl Reporter {
                 .map_or(0, |since| since.as_millis() as u64),
             output_w: (site.output_milliwatts() as f64 / 1000.0).round() as i32,
             output_var: (site.output_millivars() as f64 / 1000.0).round() as i32,
-            soc_permille: site.soc().permille(),
+            // 0 only for a battery over Modbus that hasn't been read yet.
+            soc_permille: site.soc().map_or(0, |soc| soc.permille()),
             lease_w: match status {
                 LeaseStatus::Valid { setpoint, .. } => Some(setpoint.0),
                 _ => None,
@@ -269,14 +311,26 @@ impl Reporter {
             }
         };
         let Backlog { waiting, lost } = *self.backlog.borrow();
-        let soc = f64::from(sample.soc_permille) / 10.0;
+        let soc = match site.soc() {
+            Some(soc) => format!("soc {:.1} %", f64::from(soc.permille()) / 10.0),
+            None => "soc unknown".to_string(),
+        };
+        let battery = match site.report(now) {
+            Report::Internal => String::new(),
+            Report::Fresh(m) => format!(
+                ", the battery reads {} W and {} var",
+                (m.output_mw as f64 / 1000.0).round() as i64,
+                (m.output_mvar as f64 / 1000.0).round() as i64
+            ),
+            Report::Silent => ", the battery isn't answering".to_string(),
+        };
         // Nothing to say about the steps until two have been taken.
         let steps = match self.widest_gap.take() {
             Some(gap) => format!(", steps at most {} ms apart", gap.as_millis()),
             None => String::new(),
         };
         info!(
-            "output {} W, {} var, soc {soc:.1} %, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
+            "output {} W, {} var, {soc}{battery}, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
             sample.output_w, sample.output_var
         );
     }
@@ -289,7 +343,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         site: String::from("bench-1"),
         store: PathBuf::from("telemetry.db"),
         capacity: CAPACITY,
+        modbus: None,
     };
+    let mut modbus = false;
+    let mut address = None;
+    let mut profile = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -299,6 +357,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--capacity" => {
                 options.capacity = value()?.parse().map_err(|e| format!("--capacity: {e}"))?
             }
+            "--battery" => {
+                modbus = match value()?.as_str() {
+                    "internal" => false,
+                    "modbus" => true,
+                    other => return Err(format!("--battery: internal or modbus, not {other}")),
+                }
+            }
+            "--modbus" => {
+                let text = value()?;
+                address = Some(
+                    text.parse::<SocketAddr>()
+                        .map_err(|e| format!("--modbus: {text}: {e} (an IP address and port)"))?,
+                )
+            }
+            "--profile" => profile = Some(PathBuf::from(value()?)),
             "--help" | "-h" => return Ok(None),
             _ => return Err(format!("unknown argument {flag}")),
         }
@@ -306,5 +379,66 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     if options.capacity < 2 {
         return Err("--capacity: at least 2 samples".into());
     }
+    if modbus {
+        options.modbus = Some(ModbusOptions {
+            address: address.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 1502))),
+            profile: profile.unwrap_or_else(|| PathBuf::from("profiles/sunspec.json")),
+        });
+    } else if address.is_some() || profile.is_some() {
+        return Err("--modbus and --profile go with --battery modbus".into());
+    }
     Ok(Some(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Result<Option<Options>, String> {
+        parse(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn the_battery_is_the_one_inside_the_gateway_unless_asked_for() {
+        let o = options(&[]).unwrap().unwrap();
+        assert_eq!(o.modbus, None);
+        let o = options(&["--battery", "internal"]).unwrap().unwrap();
+        assert_eq!(o.modbus, None);
+        let o = options(&["--battery", "modbus"]).unwrap().unwrap();
+        assert_eq!(
+            o.modbus,
+            Some(ModbusOptions {
+                address: "127.0.0.1:1502".parse().unwrap(),
+                profile: "profiles/sunspec.json".into(),
+            })
+        );
+        let o = options(&[
+            "--profile",
+            "profiles/vendor-awkward.json",
+            "--battery",
+            "modbus",
+            "--modbus",
+            "127.0.0.1:1600",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            o.modbus,
+            Some(ModbusOptions {
+                address: "127.0.0.1:1600".parse().unwrap(),
+                profile: "profiles/vendor-awkward.json".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn modbus_options_that_dont_make_sense_are_refused() {
+        assert!(options(&["--battery", "tesla"]).is_err());
+        assert!(options(&["--battery"]).is_err());
+        assert!(options(&["--battery", "modbus", "--modbus", "localhost:1502"]).is_err());
+        assert!(options(&["--battery", "modbus", "--modbus", "127.0.0.1"]).is_err());
+        let e = options(&["--modbus", "127.0.0.1:1502"]).err().unwrap();
+        assert!(e.contains("with --battery modbus"), "{e}");
+        assert!(options(&["--profile", "p.json"]).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 # The register map
 
-The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so moving the PLC from OpenPLC's runtime in Docker to the Arduino Opta changes no Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The gateway doesn't read it yet. **The PLC's trip, the one state machine at Level 1, is planned, and nothing in its part is built;** its addresses are assigned when its code exists (milestone 3b).
+The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so moving the PLC from OpenPLC's runtime in Docker to the Arduino Opta changes no Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The gateway drives either one with `--battery modbus` ([below](#what-the-gateway-writes-and-reads)). **The PLC's trip, the one state machine at Level 1, is planned, and nothing in its part is built;** its addresses are assigned when its code exists (milestone 3b).
 
 ## The battery
 
@@ -86,6 +86,22 @@ The simulator checks a write whole before applying any of it, so a refused write
 The master must change the heartbeat at least once every timeout (2000 ms by default, `--heartbeat-timeout-ms`, and readable at `HbTms`). From the moment it hasn't, the battery takes its setpoints as 0, ramps to 0 W and 0 var at its own ramp rate (2000 W a second by default), and clears both setpoints, so they read 0 and a master that comes back starts from 0 W. Until the first beat the heartbeat counts as lost. So once the beats stop at time t, the output's magnitude never rises after t plus the timeout, and it's 0 by t plus the timeout plus the output's magnitude then over the ramp rate. That's fail-safe behavior, simulated, and the simulator's tests check it on random runs.
 
 The battery also holds its output to its ratings (5000 W, 2200 var, set by options) and stops discharging when empty and charging when full. It reports the output in whole steps of the point's scale, rounded to the nearest, halves away from zero.
+
+### What the gateway writes and reads
+
+With `--battery modbus`, the gateway reads the same profile as the simulator (`crates/gateway/src/profile.rs`; the link is in `modbus.rs`). It needs the points `w`, `var` and `soc` to read, and `wset`, `varset`, `heartbeat` and `enable` to write; a profile without one of them, or with one of a type it can't read (int16, uint16, enum16, int32 and uint32 are what it takes), is refused before the gateway starts. Where a point sits at two addresses, as SunSpec's state of charge does in 713 and 802, it uses the first.
+
+| When | Writes and reads, in order | SunSpec | Awkward |
+| --- | --- | --- | --- |
+| On connecting | read each scale-factor register the points name | 40186, 40189, 40280, 40282, 40300 | none: its scale factors are fixed |
+| | write the enable, 1 | 40368 | 1011 |
+| | write the gates the map has: `WSetEna` 1, `WSetMod` 1 (watts), `VarSetEna` 1, `VarSetMod` 4 (vars) | 40247, 40248, 40260, 40261 | none |
+| | write the write enable, if the map has one | none | 1012, 0x55AA |
+| Every 100 ms | write the real power setpoint, then the reactive one | 40249, 40263 | 1014, 1016 |
+| | write the heartbeat: the control loop's step count, one up each step | 40367 | 1010 |
+| | read the output, the reactive output and the state of charge | 40080, 40082, 40296 | 1002, 1004, 1001 |
+
+Each point goes in a request of its own, with function code 16 for writes and 03 for reads, so 32-bit points are always written whole. A reading that is the type's "not implemented" value, and a scale factor outside -3 to 6 or not implemented, can't be used: the reading drops the connection, and the scale factor stops it from opening.
 
 ## The PLC's trip
 

@@ -9,6 +9,8 @@ use governor_core::time::Instant;
 use governor_core::units::{Soc, Watts};
 
 use crate::battery::SimBattery;
+use crate::modbus;
+use crate::profile::Measured;
 
 /// The primary host's issuer ID, the only one whose leases count.
 pub const HOST: IssuerId = IssuerId(1);
@@ -39,19 +41,53 @@ pub const START: Soc = Soc::from_permille(500);
 
 pub struct Site {
     controller: Controller,
-    battery: SimBattery,
+    battery: Battery,
     last: Instant,
 }
 
+/// What the battery reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    /// The battery in the gateway, which has nothing to report beyond the
+    /// output it's given.
+    Internal,
+    /// A battery over Modbus, with a fresh reading.
+    Fresh(Measured),
+    /// A battery over Modbus with no fresh reading.
+    Silent,
+}
+
+/// Which battery the site drives.
+enum Battery {
+    /// The simulated battery inside the gateway, the default.
+    Internal(SimBattery),
+    /// A battery behind its own controller, over Modbus TCP.
+    Modbus(modbus::Battery),
+}
+
 impl Site {
+    /// A site driving the simulated battery inside the gateway.
     pub fn new(boot_nonce: BootNonce, now: Instant) -> Self {
+        Self::with(
+            boot_nonce,
+            now,
+            Battery::Internal(SimBattery::new(CAPACITY_WH, START)),
+        )
+    }
+
+    /// A site driving a battery over Modbus TCP, through `battery`'s link.
+    pub fn with_modbus(boot_nonce: BootNonce, now: Instant, battery: modbus::Battery) -> Self {
+        Self::with(boot_nonce, now, Battery::Modbus(battery))
+    }
+
+    fn with(boot_nonce: BootNonce, now: Instant, battery: Battery) -> Self {
         let leases = LeaseConfig {
             issuer: HOST,
             max_duration: MAX_LEASE,
         };
         Self {
             controller: Controller::new(leases, LIMITS, boot_nonce, now),
-            battery: SimBattery::new(CAPACITY_WH, START),
+            battery,
             last: now,
         }
     }
@@ -63,13 +99,27 @@ impl Site {
 
     /// One pass of the control loop. The battery has run at the last output
     /// since the last pass; from its state of charge now, the controller sets
-    /// the next output.
+    /// the next output. A battery over Modbus is then asked for that output,
+    /// with the next heartbeat, and its state of charge is unknown, so the
+    /// output heads for 0, unless a reading is fresh.
     pub fn step(&mut self, now: Instant) -> Watts {
-        let elapsed = now.saturating_duration_since(self.last);
-        self.battery
-            .run(self.controller.output_milliwatts(), elapsed);
+        let soc = match &mut self.battery {
+            Battery::Internal(battery) => {
+                let elapsed = now.saturating_duration_since(self.last);
+                battery.run(self.controller.output_milliwatts(), elapsed);
+                Some(battery.soc())
+            }
+            Battery::Modbus(battery) => battery.soc(now),
+        };
         self.last = self.last.max(now);
-        self.controller.step(now, Some(self.battery.soc()))
+        let output = self.controller.step(now, soc);
+        if let Battery::Modbus(battery) = &mut self.battery {
+            battery.ask(
+                self.controller.output_milliwatts(),
+                self.controller.output_millivars(),
+            );
+        }
+        output
     }
 
     /// The output in milliwatts, which is what the battery runs at.
@@ -83,8 +133,24 @@ impl Site {
         self.controller.output_millivars()
     }
 
-    pub fn soc(&self) -> Soc {
-        self.battery.soc()
+    /// The state of charge: for a battery over Modbus, the last one read,
+    /// however old, and None before the first reading.
+    pub fn soc(&self) -> Option<Soc> {
+        match &self.battery {
+            Battery::Internal(battery) => Some(battery.soc()),
+            Battery::Modbus(battery) => battery.last_soc(),
+        }
+    }
+
+    /// What the battery reports at `now`.
+    pub fn report(&self, now: Instant) -> Report {
+        match &self.battery {
+            Battery::Internal(_) => Report::Internal,
+            Battery::Modbus(battery) => match battery.fresh(now) {
+                Some(measured) => Report::Fresh(measured),
+                None => Report::Silent,
+            },
+        }
     }
 
     pub fn lease_status(&self, now: Instant) -> LeaseStatus {
@@ -145,7 +211,87 @@ mod tests {
         let mut site = Site::new(NONCE, Instant::ZERO);
         run(&mut site, 100, 60_000);
         assert_eq!(site.output_milliwatts(), 0);
-        assert_eq!(site.soc(), START);
+        assert_eq!(site.soc(), Some(START));
+        assert_eq!(site.report(Instant::ZERO), Report::Internal);
+    }
+
+    /// A site on a Modbus battery, with the link's end for the test to play.
+    fn modbus_site() -> (Site, modbus::Ends) {
+        let (battery, ends) = modbus::Battery::new();
+        (Site::with_modbus(NONCE, Instant::ZERO, battery), ends)
+    }
+
+    fn reading(at_ms: u64, output_mw: i64) -> Option<modbus::Reading> {
+        Some(modbus::Reading {
+            measured: Measured {
+                output_mw,
+                output_mvar: 0,
+                soc: START,
+            },
+            at: Instant::from_millis(at_ms),
+        })
+    }
+
+    #[test]
+    fn a_modbus_battery_is_asked_for_the_output_with_a_new_heartbeat_each_step() {
+        let (mut site, ends) = modbus_site();
+        let lease = Lease {
+            reactive: Vars(-1500),
+            ..lease(1, 3000)
+        };
+        site.offer(&lease, Instant::ZERO).unwrap();
+        let mut beats = Vec::new();
+        for ms in (100..=1000).step_by(100) {
+            // The link reads the battery between steps.
+            ends.readings.send_replace(reading(ms - 50, 0));
+            site.step(Instant::from_millis(ms));
+            beats.push(ends.commands.borrow().beat);
+        }
+        assert_eq!(beats, (1..=10).collect::<Vec<u16>>());
+        let command = *ends.commands.borrow();
+        assert_eq!(command.output_mw, 1000 * W, "1 kW/s, for 1 s");
+        assert_eq!(command.output_mvar, -1000 * W);
+        assert_eq!(command.output_mw, site.output_milliwatts());
+    }
+
+    #[test]
+    fn a_modbus_battery_that_stops_answering_is_ramped_to_0() {
+        let (mut site, ends) = modbus_site();
+        site.offer(&lease(1, 3000), Instant::ZERO).unwrap();
+        for ms in (100..=2000).step_by(100) {
+            ends.readings.send_replace(reading(ms - 50, 0));
+            site.step(Instant::from_millis(ms));
+        }
+        assert_eq!(site.output_milliwatts(), 2000 * W);
+        // The last reading was at 1950 ms. It counts until 2450 ms, so the
+        // output goes on rising until then, and falls from the step after.
+        run(&mut site, 2100, 2400);
+        assert_eq!(site.output_milliwatts(), 2400 * W);
+        assert!(matches!(
+            site.report(Instant::from_millis(2450)),
+            Report::Fresh(_)
+        ));
+        site.step(Instant::from_millis(2500));
+        assert_eq!(site.output_milliwatts(), 2300 * W);
+        assert_eq!(site.report(Instant::from_millis(2500)), Report::Silent);
+        run(&mut site, 2600, 4800);
+        assert_eq!(site.output_milliwatts(), 0);
+        // Still asked, at 0 W, so the heartbeat keeps going.
+        assert_eq!(ends.commands.borrow().output_mw, 0);
+        assert_eq!(ends.commands.borrow().beat, 48);
+        // The last state of charge read is still there for telemetry.
+        assert_eq!(site.soc(), Some(START));
+    }
+
+    #[test]
+    fn a_modbus_battery_that_never_answered_stays_at_0() {
+        let (mut site, ends) = modbus_site();
+        site.offer(&lease(1, 3000), Instant::ZERO).unwrap();
+        run(&mut site, 100, 3000);
+        assert_eq!(site.output_milliwatts(), 0);
+        assert_eq!(ends.commands.borrow().output_mw, 0);
+        assert_eq!(site.soc(), None);
+        assert_eq!(site.report(Instant::from_millis(3000)), Report::Silent);
     }
 
     #[test]
@@ -159,7 +305,7 @@ mod tests {
         // The lease lapses at 6 s, and the output ramps back down by 9 s.
         run(&mut site, 6000, 9000);
         assert_eq!(site.output_milliwatts(), 0);
-        assert!(site.soc() < START, "the battery discharged");
+        assert!(site.soc().unwrap() < START, "the battery discharged");
     }
 
     #[test]

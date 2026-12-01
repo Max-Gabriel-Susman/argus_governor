@@ -9,9 +9,10 @@
 #      tests, the loader for UEFI with and without its qemu feature, and the
 #      kernel, the core and the decoder input's filter for bare metal;
 #   3. the tests, on the host: unit tests, the property tests for the core,
-#      the gateway's store, the stand-in host's setpoint stepping, the
-#      decoder input's filter and adapter, and the Sparkplug rules, and the
-#      Sparkplug codec against its payload vectors;
+#      the gateway's store and its register maps' scaling, the stand-in
+#      host's setpoint stepping, the decoder input's filter and adapter,
+#      and the Sparkplug rules, and the Sparkplug codec against its payload
+#      vectors;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus;
 #   5. both images, debug and release;

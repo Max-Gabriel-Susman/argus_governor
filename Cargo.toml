@@ -85,6 +85,10 @@ libc = "=0.2.191"
 # license, which deny.toml doesn't allow, for queries that are cheap to
 # prepare anyway. fallible_uint passes u64s in and out, range-checked.
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
+# The gateway's Modbus TCP client for a battery behind its own controller
+# (--battery modbus), until the core's own codec (milestone 3). TCP only:
+# without the default features, which add RTU over a serial port.
+tokio-modbus = { version = "=0.17.0", default-features = false, features = ["tcp"] }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
