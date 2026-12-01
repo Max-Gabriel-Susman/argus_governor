@@ -24,7 +24,8 @@
 #   8. the outage drill (scripts/outage-drill.sh): the stand-in host and the
 #      gateway through a stopped host, a frozen host, a gateway restarted
 #      while the host is down and a gateway killed, then the site's two
-#      promises checked from the host's side, for real and reactive power.
+#      promises checked from the host's side, for real and reactive power,
+#      and the link's bandwidth measured, steady and in a replay.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny and sqlite3. QEMU_TIMEOUT bounds the QEMU

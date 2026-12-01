@@ -129,15 +129,17 @@ pub enum FromHost {
     Ack { stream: u64, through: u64 },
 }
 
-/// Writes one message, as one line.
-pub async fn send<W, M>(writer: &mut W, message: &M) -> io::Result<()>
+/// Writes one message, as one line, and says how many bytes that took,
+/// newline included.
+pub async fn send<W, M>(writer: &mut W, message: &M) -> io::Result<usize>
 where
     W: AsyncWrite + Unpin,
     M: Serialize,
 {
     let mut line = serde_json::to_vec(message).map_err(io::Error::other)?;
     line.push(b'\n');
-    writer.write_all(&line).await
+    writer.write_all(&line).await?;
+    Ok(line.len())
 }
 
 /// Reads messages a line at a time.
@@ -147,6 +149,8 @@ where
 pub struct Receiver<R> {
     reader: R,
     line: Vec<u8>,
+    /// Every byte taken from the reader so far.
+    taken: u64,
 }
 
 impl<R: AsyncBufRead + Unpin> Receiver<R> {
@@ -154,7 +158,17 @@ impl<R: AsyncBufRead + Unpin> Receiver<R> {
         Self {
             reader,
             line: Vec::new(),
+            taken: 0,
         }
+    }
+
+    /// How many bytes the receiver has taken from its reader: every line it
+    /// has returned, as a message or as an error, newlines included, and
+    /// whatever it holds of a line not finished yet. So the bytes of one
+    /// line are what this grew by from the end of the line before it,
+    /// however many calls it took.
+    pub fn taken(&self) -> u64 {
+        self.taken
     }
 
     /// The next message, or `None` once the peer has closed the link. A line
@@ -181,6 +195,7 @@ impl<R: AsyncBufRead + Unpin> Receiver<R> {
             }
             self.line.extend_from_slice(&available[..take]);
             self.reader.consume(take);
+            self.taken += take as u64;
             if newline.is_some() {
                 let message = serde_json::from_slice(&self.line);
                 self.line.clear();
@@ -300,6 +315,56 @@ mod tests {
         assert_eq!(receiver.next().await.unwrap(), Some(lease(1)));
         assert_eq!(receiver.next().await.unwrap(), Some(lease(2)));
         assert_eq!(receiver.next::<FromHost>().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn sending_says_how_many_bytes_went_out() {
+        let mut wire = Vec::new();
+        let sent = send(&mut wire, &lease(1)).await.unwrap();
+        assert_eq!(sent, wire.len(), "every byte written, newline included");
+        let ack = FromHost::Ack {
+            stream: 9,
+            through: 42,
+        };
+        let more = send(&mut wire, &ack).await.unwrap();
+        assert_eq!(more, r#"{"type":"ack","stream":9,"through":42}"#.len() + 1);
+        assert_eq!(sent + more, wire.len());
+    }
+
+    #[tokio::test]
+    async fn the_receiver_counts_every_byte_it_takes() {
+        let mut wire = Vec::new();
+        let first = send(&mut wire, &lease(1)).await.unwrap() as u64;
+        wire.extend_from_slice(b"not json\n");
+        let second = send(&mut wire, &lease(2)).await.unwrap() as u64;
+        let mut receiver = Receiver::new(&wire[..]);
+        assert_eq!(receiver.taken(), 0);
+        receiver.next::<FromHost>().await.unwrap();
+        assert_eq!(receiver.taken(), first, "one line, newline included");
+        receiver.next::<FromHost>().await.unwrap_err();
+        assert_eq!(receiver.taken(), first + 9, "a bad line counts too");
+        receiver.next::<FromHost>().await.unwrap();
+        assert_eq!(receiver.taken(), first + 9 + second);
+        assert_eq!(receiver.next::<FromHost>().await.unwrap(), None);
+        assert_eq!(receiver.taken(), wire.len() as u64, "the whole wire");
+    }
+
+    #[tokio::test]
+    async fn a_line_taken_over_cancelled_reads_counts_once() {
+        let (mut write, read) = tokio::io::duplex(1024);
+        let mut receiver = Receiver::new(BufReader::new(read));
+        let mut line = serde_json::to_vec(&lease(1)).unwrap();
+        line.push(b'\n');
+        let (first, rest) = line.split_at(20);
+
+        write.write_all(first).await.unwrap();
+        let waited = tokio::time::timeout(Duration::from_millis(20), receiver.next::<FromHost>());
+        assert!(waited.await.is_err());
+        assert_eq!(receiver.taken(), 20, "half a line, held for the next call");
+
+        write.write_all(rest).await.unwrap();
+        assert_eq!(receiver.next().await.unwrap(), Some(lease(1)));
+        assert_eq!(receiver.taken(), line.len() as u64);
     }
 
     #[tokio::test]

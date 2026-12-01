@@ -12,6 +12,9 @@
 //! commands on a loopback address (see `commands`): each steps the setpoints
 //! it holds (see `setpoints`), and every site gets a fresh lease at once. It keeps each telemetry record once, by
 //! (site, stream, sequence), and acknowledges what it has kept once a second.
+//! Each second it also logs a summary of what arrived, with the bytes each
+//! connection carried each way since the last summary, by kind, counted as
+//! the lines are read and written: the outage drill's bandwidth figures.
 //!
 //! Without --record it keeps only its place in each stream, in memory, and
 //! forgets it when it stops. With it, each record goes into a file, one JSON
@@ -363,6 +366,10 @@ where
         lost,
         "birth"
     );
+    // The bytes this connection carries, by kind, are counted from here: the
+    // birth's, then each line's as it's read and each message's as it's sent.
+    let born = tokio::time::Instant::now();
+    let mut taken = receiver.taken();
     if lost > 0 {
         warn!(site, lost, "the site has lost samples");
     }
@@ -382,7 +389,10 @@ where
     // What this connection has acknowledged, and what arrived since the last
     // summary.
     let mut acked = None;
-    let mut counts = Counts::default();
+    let mut counts = Counts {
+        other_bytes: taken,
+        ..Counts::default()
+    };
     loop {
         tokio::select! {
             _ = renew.tick() => {
@@ -410,7 +420,7 @@ where
                     setpoint_var = offer.setpoint_var,
                     "sending a lease"
                 );
-                governor_uplink::send(&mut write, &lease).await?;
+                counts.lease_bytes += governor_uplink::send(&mut write, &lease).await? as u64;
                 sequence = sequence.checked_add(1).ok_or_else(exhausted)?;
             }
             // New setpoints: a fresh lease now, with the next renewal a third
@@ -432,43 +442,61 @@ where
                 if through > acked {
                     if let Some(through) = through {
                         let message = FromHost::Ack { stream: telemetry, through };
-                        governor_uplink::send(&mut write, &message).await?;
+                        counts.ack_bytes += governor_uplink::send(&mut write, &message).await? as u64;
                     }
                     acked = through;
                 }
-                counts.log(&site, through);
+                counts.log(&site, through, born.elapsed());
             }
-            message = receiver.next::<FromSite>() => match message {
-                Ok(Some(FromSite::Telemetry { stream, sequence, replay, lost, sample })) => {
-                    if stream != telemetry {
-                        warn!(site, stream, "skipped a record from another stream");
-                        continue;
-                    }
-                    if lost > lost_seen {
-                        warn!(site, lost, "the site has lost samples");
-                        lost_seen = lost;
-                    }
-                    let record = Record { site: site.clone(), stream, sequence, replay, lost, sample };
-                    let stored = streams.lock().unwrap_or_else(PoisonError::into_inner).store(&record)?;
-                    counts.replays += u32::from(replay);
-                    counts.lost = lost_seen;
-                    match stored {
-                        Stored::New => {
-                            counts.new += 1;
-                            counts.last = Some(sample);
+            message = receiver.next::<FromSite>() => {
+                // The line just read, whatever it turns out to be.
+                let bytes = receiver.taken() - taken;
+                taken = receiver.taken();
+                match message {
+                    Ok(Some(FromSite::Telemetry { stream, sequence, replay, lost, sample })) => {
+                        if stream != telemetry {
+                            counts.other_bytes += bytes;
+                            warn!(site, stream, "skipped a record from another stream");
+                            continue;
                         }
-                        Stored::Duplicate => counts.duplicates += 1,
-                        Stored::Gap => warn!(site, sequence, "dropped a record past a gap"),
+                        if replay {
+                            counts.replay_bytes += bytes;
+                        } else {
+                            counts.live += 1;
+                            counts.live_bytes += bytes;
+                        }
+                        if lost > lost_seen {
+                            warn!(site, lost, "the site has lost samples");
+                            lost_seen = lost;
+                        }
+                        let record = Record { site: site.clone(), stream, sequence, replay, lost, sample };
+                        let stored = streams.lock().unwrap_or_else(PoisonError::into_inner).store(&record)?;
+                        counts.replays += u32::from(replay);
+                        counts.lost = lost_seen;
+                        match stored {
+                            Stored::New => {
+                                counts.new += 1;
+                                counts.last = Some(sample);
+                            }
+                            Stored::Duplicate => counts.duplicates += 1,
+                            Stored::Gap => warn!(site, sequence, "dropped a record past a gap"),
+                        }
                     }
+                    Ok(Some(FromSite::Birth { .. })) => {
+                        counts.other_bytes += bytes;
+                        warn!(site, "skipped a second birth");
+                    }
+                    Ok(None) => {
+                        let through = streams.lock().unwrap_or_else(PoisonError::into_inner).through(&site, telemetry);
+                        counts.log(&site, through, born.elapsed());
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        counts.other_bytes += bytes;
+                        warn!(site, "skipped a line: {e}");
+                    }
+                    Err(e) => return Err(e),
                 }
-                Ok(Some(FromSite::Birth { .. })) => warn!(site, "skipped a second birth"),
-                Ok(None) => {
-                    let through = streams.lock().unwrap_or_else(PoisonError::into_inner).through(&site, telemetry);
-                    counts.log(&site, through);
-                    return Ok(());
-                }
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => warn!(site, "skipped a line: {e}"),
-                Err(e) => return Err(e),
             }
         }
     }
@@ -481,21 +509,36 @@ fn unix_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// What arrived on one connection since its last summary line.
+/// What arrived on one connection since its last summary line, and the bytes
+/// it carried each way in that time.
 #[derive(Default)]
 struct Counts {
     new: u32,
     replays: u32,
     duplicates: u32,
+    /// Records of the stream that weren't replays, kept or not.
+    live: u32,
     /// The stream's loss count, as of the latest record.
     lost: u64,
     /// The newest sample stored, if any arrived.
     last: Option<Sample>,
+    /// Bytes from the site: its records that weren't replays, its replays,
+    /// and everything else (the birth, records of another stream, lines
+    /// that weren't messages), each line with its newline.
+    live_bytes: u64,
+    replay_bytes: u64,
+    other_bytes: u64,
+    /// Bytes to the site: leases and acknowledgments.
+    lease_bytes: u64,
+    ack_bytes: u64,
 }
 
 impl Counts {
-    /// One line on what arrived, if anything did, and a fresh count.
-    fn log(&mut self, site: &str, stored_through: Option<u64>) {
+    /// One line on what arrived, if anything did, and a fresh count. The
+    /// bytes are those since the last line, which `connected` (the time
+    /// since the birth) lets a reader turn into a rate. With nothing new to
+    /// say, the bytes carry over to the next line, so none goes uncounted.
+    fn log(&mut self, site: &str, stored_through: Option<u64>, connected: Duration) {
         if self.new + self.duplicates == 0 {
             return;
         }
@@ -513,6 +556,13 @@ impl Counts {
             replays = self.replays,
             duplicates = self.duplicates,
             lost = self.lost,
+            live = self.live,
+            connected_ms = connected.as_millis() as u64,
+            live_bytes = self.live_bytes,
+            replay_bytes = self.replay_bytes,
+            other_bytes = self.other_bytes,
+            lease_bytes = self.lease_bytes,
+            ack_bytes = self.ack_bytes,
             "telemetry: {last}"
         );
         *self = Self {
@@ -928,6 +978,161 @@ mod tests {
             .unwrap();
         assert_eq!(reply, "held -1000 W, -550 var");
         assert_eq!(lease().await, (2, -1000, -550));
+    }
+
+    /// Where a test's log lines go, to be read back.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        /// The summary lines logged so far, the ones the drill reads.
+        fn summaries(&self) -> Vec<String> {
+            let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            log.lines()
+                .filter(|line| line.contains("telemetry: "))
+                .map(String::from)
+                .collect()
+        }
+    }
+
+    /// A number from a log line's `name=value` field.
+    fn field(line: &str, name: &str) -> u64 {
+        let at = line
+            .find(&format!(" {name}="))
+            .unwrap_or_else(|| panic!("no {name} in {line}"));
+        let value = &line[at + name.len() + 2..];
+        let end = value
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(value.len());
+        value[..end].parse().unwrap()
+    }
+
+    /// One telemetry line as the gateway sends it, and how long it is with
+    /// its newline.
+    async fn send_record<W: AsyncWrite + Unpin>(
+        write: &mut W,
+        stream: u64,
+        sequence: u64,
+        replay: bool,
+    ) -> u64 {
+        let message = FromSite::Telemetry {
+            stream,
+            sequence,
+            replay,
+            lost: 0,
+            sample: record("bench-1", stream, sequence).sample,
+        };
+        governor_uplink::send(write, &message).await.unwrap() as u64
+    }
+
+    /// Leases go out every 1.1 s (a 3.3 s duration) and summaries come once
+    /// a second, so no lease is sent at the same instant as a summary.
+    #[tokio::test(start_paused = true)]
+    async fn each_summary_counts_the_bytes_each_way_by_kind_since_the_last() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let streams = Mutex::new(Streams::default());
+        let fixed = watch::Sender::new(Offer {
+            setpoint_w: 3000,
+            setpoint_var: 1500,
+        });
+        let (host, site) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(host);
+        let host = serve(read, write, 3300, fixed.subscribe(), &streams);
+        let site = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut read, mut write) = tokio::io::split(site);
+            let birth = FromSite::Birth {
+                site: "bench-1".into(),
+                boot_nonce: 77,
+                last_lease_sequence: None,
+                stream: 9,
+                lost: 0,
+            };
+            let birth = governor_uplink::send(&mut write, &birth).await.unwrap() as u64;
+            // The host's timers both fire at once at the start: past that,
+            // so the first lease goes out and nothing is acknowledged yet.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let live_1 = send_record(&mut write, 9, 1, false).await;
+            let replay_1 = send_record(&mut write, 9, 1, true).await;
+            write.write_all(b"oops\n").await.unwrap();
+            let elsewhere = send_record(&mut write, 10, 1, false).await;
+            let live_2 = send_record(&mut write, 9, 2, false).await;
+            // The first summary comes at 1 s. The second, at 2 s, has
+            // nothing new to say, so it's skipped, and its bytes go in the
+            // third, at 3 s.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let live_3 = send_record(&mut write, 9, 3, false).await;
+            // At 3.1 s, after the third summary and before the next lease.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Closing the site's side ends the connection: the host sees
+            // the end of the stream, returns, and closes its side too.
+            write.shutdown().await.unwrap();
+
+            // Every byte the host sent, one message a line.
+            let mut sent = Vec::new();
+            read.read_to_end(&mut sent).await.unwrap();
+            let sent = String::from_utf8(sent).unwrap();
+            let lengths = |kind: &str| -> Vec<u64> {
+                sent.lines()
+                    .filter(|line| line.starts_with(&format!(r#"{{"type":"{kind}""#)))
+                    .map(|line| line.len() as u64 + 1)
+                    .collect()
+            };
+            let (leases, acks) = (lengths("lease"), lengths("ack"));
+            assert_eq!(
+                (leases.len(), acks.len()),
+                (3, 2),
+                "at 0, 1.1 and 2.2 s; at 1 and 3 s"
+            );
+            let summaries = log.summaries();
+            assert_eq!(summaries.len(), 2, "{summaries:#?}");
+
+            let first = &summaries[0];
+            assert_eq!(field(first, "connected_ms"), 1000);
+            assert_eq!(
+                field(first, "live"),
+                2,
+                "the other stream's record isn't counted"
+            );
+            assert_eq!(field(first, "live_bytes"), live_1 + live_2);
+            assert_eq!(field(first, "replay_bytes"), replay_1);
+            assert_eq!(field(first, "other_bytes"), birth + 5 + elsewhere);
+            assert_eq!(field(first, "lease_bytes"), leases[0]);
+            assert_eq!(field(first, "ack_bytes"), acks[0]);
+
+            let second = &summaries[1];
+            assert_eq!(field(second, "connected_ms"), 3000);
+            assert_eq!(field(second, "live"), 1);
+            assert_eq!(field(second, "live_bytes"), live_3);
+            assert_eq!(field(second, "replay_bytes"), 0, "counted afresh");
+            assert_eq!(field(second, "other_bytes"), 0);
+            assert_eq!(
+                field(second, "lease_bytes"),
+                leases[1] + leases[2],
+                "carried over"
+            );
+            assert_eq!(field(second, "ack_bytes"), acks[1]);
+        };
+        let (served, ()) = tokio::join!(host, site);
+        served.unwrap();
     }
 
     #[test]

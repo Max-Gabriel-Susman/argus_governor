@@ -223,7 +223,7 @@ async fn settle() {
 /// stopped reading fills the socket's buffers, and then writes block.
 async fn send_within<W: AsyncWrite + Unpin>(write: &mut W, message: &FromSite) -> io::Result<()> {
     match timeout(SEND_TIMEOUT, governor_uplink::send(write, message)).await {
-        Ok(sent) => sent,
+        Ok(sent) => sent.map(|_| ()),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "a write took over 2 s",

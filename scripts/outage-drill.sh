@@ -39,6 +39,12 @@
 #      missing; with what still waits in the gateway's store, it covers every
 #      number the gateway gave out; and the stream has lost nothing.
 #
+# It also measures the link's bandwidth, from the bytes the host counts at
+# its socket and logs once a second: in steady state, over 20 s at full
+# output before phase 1, and per replayed record, over every replay in the
+# drill. Those are figures, not checks: the drill fails on them only if it
+# couldn't measure them.
+#
 #     scripts/outage-drill.sh --slow-disk
 #
 # runs the gateway under strace instead, with every fsync and fdatasync held
@@ -84,6 +90,8 @@ sample_ms=1000
 # gateway counts the lease from when it arrived, a moment after the host sent
 # it, and acts on a lapse at its next 100 ms control step.
 grace_ms=250
+# How long the link's bytes are counted in steady state, before phase 1.
+steady_s=20
 bound_ms=$((duration_ms + setpoint_w * 1000 / ramp_w_per_s + sample_ms))
 var_bound_ms=$((duration_ms + setpoint_var * 1000 / ramp_w_per_s + sample_ms))
 
@@ -273,6 +281,15 @@ start_gateway
 await "$gateway_log" "$steady" 20 0
 stream=$(sed -nE 's/.*telemetry store open .*stream=([0-9]+).*/\1/p' "$gateway_log" | head -n 1)
 say "started: the gateway is at 3000 W, on stream $stream"
+
+# The link's bytes in steady state, as the host counted them at its socket:
+# its summary lines over a stretch with no outage, the first line's bytes
+# left out since they came before the stretch began.
+say "steady: counting the link's bytes for ${steady_s} s"
+m=$(mark "$host_log")
+sleep "$steady_s"
+steady_lines=$(tail -n "+$((m + 1))" "$host_log" | grep -F ' telemetry: ' || true)
+steady_reconnects=$(tail -n "+$((m + 1))" "$host_log" | grep -c 'site connected' || true)
 
 say "phase 1, host stopped: stopping the host"
 m=$(mark "$gateway_log")
@@ -511,6 +528,50 @@ if ((stored > 0 && covered && other == 0 && lost == 0 && lost_sent == 0)) && [[ 
 else
     say "check 2, every sample stored exactly once: the host kept $stored records ($other from another stream), $still, the gateway numbered up to $last, and the stream lost $lost: FAIL"
     [[ -z "$misplaced" ]] || sed 's/^/    /' <<<"$misplaced" >&2
+    passed=false
+fi
+
+# The bandwidth, measured rather than checked: it fails only if the drill
+# couldn't measure it. Each of the host's summary lines carries the bytes
+# since the line before, by kind, and the time since the site's birth.
+# Steady: the lines of the steady stretch after its first, over the time
+# they cover. A replay: every line of the drill, since every replayed record
+# is counted in one.
+fields='
+    function f(name,    i) {
+        for (i = 1; i <= NF; i++) if (index($i, name "=") == 1) return substr($i, length(name) + 2) + 0
+        return -1
+    }'
+read -r steady_ms steady_live steady_up steady_down steady_replayed < <(
+    awk "$fields"'
+        {
+            ms = f("connected_ms")
+            if (NR > 1) {
+                live += f("live")
+                up += f("live_bytes") + f("replay_bytes") + f("other_bytes")
+                down += f("lease_bytes") + f("ack_bytes")
+                replayed += f("replay_bytes")
+                span = ms - first
+            } else first = ms
+        }
+        END { printf "%d %d %d %d %d\n", span, live, up, down, replayed }
+    ' <<<"$steady_lines"
+)
+read -r replays replay_bytes < <(
+    grep -F ' telemetry: ' "$host_log" |
+        awk "$fields"'{ n += f("replays"); b += f("replay_bytes") } END { printf "%d %d\n", n, b }'
+)
+if ((steady_reconnects == 0 && steady_replayed == 0 && steady_live >= steady_s * 3 / 4 && steady_ms > 0 && replays > 0)); then
+    bandwidth=$(awk -v ms="$steady_ms" -v live="$steady_live" -v up="$steady_up" -v down="$steady_down" \
+        -v replays="$replays" -v replay_bytes="$replay_bytes" 'BEGIN {
+            day = 86400000 / ms
+            each = replay_bytes / replays
+            printf "steady over %.1f s, %d records, %.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", ms / 1000, live, up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
+            printf "%d replayed records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, each, each * 86400 / 1e6
+        }')
+    say "bandwidth, JSON lines, payload bytes counted by the host at its socket: $bandwidth"
+else
+    say "bandwidth: couldn't be measured ($steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records over $steady_ms ms; $replays replays in the drill): FAIL"
     passed=false
 fi
 
