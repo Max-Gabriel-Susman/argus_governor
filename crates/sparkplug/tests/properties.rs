@@ -22,11 +22,19 @@
 //!    on count up by one from the NBIRTH's seq, mod 256; an NDEATH passes
 //!    only with the bdSeq of the NBIRTH before it; and it asks a node for a
 //!    new NBIRTH at most once between births.
+//! 5. The decoder adapter's session, beside the site's model of the phases:
+//!    the same rules for bdSeq, seq, the will, the NBIRTH first, waiting for
+//!    the primary host and the NDEATH; each command fired goes out exactly
+//!    when the node is born, as the run's next sequence, and is dropped
+//!    otherwise; each NBIRTH says the last sequence sent; and the host's
+//!    `Steps`, handed everything published and the broker's wills, takes
+//!    every step sent, once, and agrees with the node on whether it's born.
 //!
 //! When a property fails, proptest shrinks the case, prints it, and saves its
 //! seed in `properties.proptest-regressions` next to this file. Commit that
 //! file: proptest runs the saved cases first, every time.
 
+use governor_sparkplug::adapter;
 use governor_sparkplug::codec::{Metric, Payload, Value};
 use governor_sparkplug::input;
 use governor_sparkplug::metrics::{self, Lease, Telemetry};
@@ -853,6 +861,222 @@ proptest! {
                 }
                 Host::Ignored(_) => {}
             }
+        }
+    }
+}
+
+// ---- The adapter's session ----
+
+const ADAPTER_NCMD: &str = "spBv1.0/bench/NCMD/argus-input";
+const ADAPTER_RUN: u64 = 0x0012_3456_789A_BCDE;
+
+#[derive(Clone, Debug)]
+enum AdapterStep {
+    Connect,
+    Connected,
+    Lost,
+    /// The primary host's STATE, with a timestamp that may go backwards.
+    State {
+        online: bool,
+        timestamp: u64,
+    },
+    Rebirth,
+    /// The filter fires: one of the four commands, or an empty name.
+    Fire(Option<&'static str>),
+    Shutdown,
+    /// A bad payload on the NCMD or STATE topic.
+    Junk {
+        on_state: bool,
+        bytes: Vec<u8>,
+    },
+}
+
+fn adapter_step() -> impl Strategy<Value = AdapterStep> {
+    prop_oneof![
+        3 => Just(AdapterStep::Connect),
+        3 => Just(AdapterStep::Connected),
+        1 => Just(AdapterStep::Lost),
+        4 => (any::<bool>(), 0u64..40)
+            .prop_map(|(online, timestamp)| AdapterStep::State { online, timestamp }),
+        1 => Just(AdapterStep::Rebirth),
+        8 => proptest::option::weighted(0.95, proptest::sample::select(&COMMANDS[..]))
+            .prop_map(AdapterStep::Fire),
+        1 => Just(AdapterStep::Shutdown),
+        1 => (any::<bool>(), proptest::collection::vec(any::<u8>(), 0..12))
+            .prop_map(|(on_state, bytes)| AdapterStep::Junk { on_state, bytes }),
+    ]
+}
+
+impl Model {
+    /// The adapter's phase after `step`, by the same rules as the site's.
+    fn adapter_step(&mut self, step: &AdapterStep) {
+        let as_site = match step {
+            AdapterStep::Connect => Step::Connect,
+            AdapterStep::Connected => Step::Connected,
+            AdapterStep::Lost => Step::Lost,
+            AdapterStep::Shutdown => Step::Shutdown,
+            AdapterStep::State { online, timestamp } => Step::State {
+                online: *online,
+                timestamp: *timestamp,
+            },
+            _ => return,
+        };
+        self.step(&as_site);
+    }
+}
+
+fn adapter_run(session: &mut adapter::Session, step: &AdapterStep) -> Vec<adapter::Action> {
+    let receive = |session: &mut adapter::Session, topic: &str, payload: &[u8]| {
+        session.handle(NOW, adapter::Event::Received { topic, payload })
+    };
+    match step {
+        AdapterStep::Connect => session.handle(NOW, adapter::Event::Connect),
+        AdapterStep::Connected => session.handle(NOW, adapter::Event::Connected),
+        AdapterStep::Lost => session.handle(NOW, adapter::Event::ConnectionLost),
+        AdapterStep::Shutdown => session.handle(NOW, adapter::Event::Shutdown),
+        AdapterStep::State { online, timestamp } => {
+            let state = State {
+                online: *online,
+                timestamp: *timestamp,
+            };
+            receive(session, STATE_TOPIC, &state.encode())
+        }
+        AdapterStep::Rebirth => {
+            receive(session, ADAPTER_NCMD, &metrics::rebirth_command().encode())
+        }
+        AdapterStep::Fire(command) => {
+            session.handle(NOW, adapter::Event::Fire(command.unwrap_or("")))
+        }
+        AdapterStep::Junk { on_state, bytes } => receive(
+            session,
+            if *on_state { STATE_TOPIC } else { ADAPTER_NCMD },
+            bytes,
+        ),
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// The adapter's session beside the site's model of the phases, and
+    /// everything it publishes, with the broker's will whenever a connection
+    /// drops, handed to the host's `Steps` as a lossless broker would.
+    #[test]
+    fn the_adapters_session_keeps_sparkplugs_rules_and_the_host_takes_every_step_it_sends(
+        primary in any::<bool>(),
+        steps in proptest::collection::vec(adapter_step(), 0..MAX_EVENTS),
+    ) {
+        let config = adapter::Config {
+            group: Id::new("bench").unwrap(),
+            edge_node: Id::new("argus-input").unwrap(),
+            primary_host: primary.then(|| Id::new("host-a").unwrap()),
+            run_nonce: ADAPTER_RUN,
+        };
+        let mut session = adapter::Session::new(config);
+        let mut model = Model { primary, phase: Phase::Down, newest_state: None };
+        let mut host = input::Steps::new();
+        let mut connection = Connection::default();
+        // Whether a connection is open, so a drop publishes its will.
+        let mut open = false;
+        let mut last_will: Option<u64> = None;
+        let mut sent: u64 = 0;
+        for step in &steps {
+            let born_before = model.phase == Phase::Born;
+            model.adapter_step(step);
+            // A connection that drops, or is replaced, leaves its will.
+            if matches!(step, AdapterStep::Lost | AdapterStep::Connect) && open {
+                host.death(connection.will.unwrap() as u8);
+                open = false;
+            }
+            let actions = adapter_run(&mut session, step);
+            prop_assert_eq!(session.is_born(), model.phase == Phase::Born, "after {:?}", step);
+
+            let mut published_steps = 0;
+            for (n, action) in actions.iter().enumerate() {
+                match action {
+                    adapter::Action::Connect { will } => {
+                        let will_bd_seq = bd_seq(&Payload::decode(&will.payload).unwrap());
+                        // From 0, each connection's bdSeq one up from the last.
+                        prop_assert_eq!(will_bd_seq, last_will.map_or(0, |b| (b + 1) % 256));
+                        prop_assert_eq!(kind(&will.topic), Kind::NDeath);
+                        prop_assert_eq!((will.qos, will.retain), (QoS::AtLeastOnce, false));
+                        last_will = Some(will_bd_seq);
+                        connection = Connection { will: Some(will_bd_seq), ..Connection::default() };
+                        open = true;
+                    }
+                    adapter::Action::Publish(message) => {
+                        let payload = Payload::decode(&message.payload).unwrap();
+                        let kind = kind(&message.topic);
+                        if connection.published == 0 {
+                            prop_assert_eq!(kind, Kind::NBirth, "first publish on a connection");
+                        }
+                        connection.published += 1;
+                        let qos = if kind == Kind::NDeath { QoS::AtLeastOnce } else { QoS::AtMostOnce };
+                        prop_assert_eq!((message.qos, message.retain), (qos, false), "{:?}", kind);
+                        match kind {
+                            Kind::NBirth => {
+                                if primary {
+                                    let online_state = matches!(step, AdapterStep::State { online: true, .. });
+                                    let rebirth = matches!(step, AdapterStep::Rebirth) && born_before;
+                                    prop_assert!(online_state || rebirth, "NBIRTH on {:?}", step);
+                                }
+                                prop_assert_eq!(Some(bd_seq(&payload)), connection.will);
+                                prop_assert_eq!(payload.seq, Some(0));
+                                // The run, and the last step sent before it.
+                                let birth = input::read_birth(&payload).expect("an NBIRTH the host can read");
+                                prop_assert_eq!(birth.run_nonce, ADAPTER_RUN);
+                                prop_assert_eq!(birth.last_sequence, (sent > 0).then_some(sent));
+                                connection.born = Some(bd_seq(&payload));
+                                connection.seq = Some(0);
+                                host.birth(bd_seq(&payload) as u8, &birth);
+                            }
+                            Kind::NData => {
+                                let last = connection.seq.expect("NDATA before NBIRTH");
+                                prop_assert_eq!(payload.seq, Some((last + 1) % 256));
+                                connection.seq = payload.seq;
+                                // Each step sent is the next of the run, and
+                                // the host takes it, once.
+                                let read = input::read_step(&payload).expect("a step the host can read");
+                                sent += 1;
+                                published_steps += 1;
+                                prop_assert_eq!(read.run_nonce, ADAPTER_RUN);
+                                prop_assert_eq!(read.sequence, sent);
+                                prop_assert_eq!(Some(read.command.as_str()), match step {
+                                    AdapterStep::Fire(command) => *command,
+                                    _ => None,
+                                });
+                                prop_assert_eq!(actions.get(n + 1), Some(&adapter::Action::Stepped { sequence: sent }));
+                                prop_assert_eq!(host.take(&read), Ok(()));
+                                prop_assert!(host.take(&read).is_err(), "taken twice");
+                            }
+                            Kind::NDeath => {
+                                prop_assert!(connection.born.is_some(), "NDEATH without NBIRTH");
+                                prop_assert_eq!(Some(bd_seq(&payload)), connection.born);
+                                prop_assert_eq!(payload.seq, None);
+                                prop_assert_eq!(actions.get(n + 1), Some(&adapter::Action::Disconnect));
+                                prop_assert!(host.death(bd_seq(&payload) as u8));
+                            }
+                            Kind::NCmd => prop_assert!(false, "the node published an NCMD"),
+                        }
+                    }
+                    adapter::Action::Disconnect => open = false,
+                    _ => {}
+                }
+            }
+            // A command fired goes out exactly when the node is born and the
+            // name is good, and is dropped otherwise, never kept.
+            if let AdapterStep::Fire(command) = step {
+                let expected = born_before && command.is_some();
+                prop_assert_eq!(published_steps, usize::from(expected), "{:?}", step);
+                if !expected {
+                    prop_assert!(matches!(actions[..], [adapter::Action::Dropped(_)]), "{:?}", actions);
+                }
+            } else {
+                prop_assert_eq!(published_steps, 0, "a step on {:?}", step);
+            }
+            prop_assert_eq!(session.last_sequence(), (sent > 0).then_some(sent));
+            // The host and the node agree on whether it's born.
+            prop_assert_eq!(host.is_born(), session.is_born(), "after {:?}", step);
         }
     }
 }

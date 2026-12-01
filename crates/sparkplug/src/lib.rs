@@ -20,10 +20,13 @@
 //! - [`input`]: the decoder adapter's own edge node: its metrics, its
 //!   NBIRTH and NDATA, and the primary host's check that takes each command
 //!   once.
+//! - [`adapter`]: the decoder adapter's session, the same rules as the
+//!   site's with commands for records, and nothing kept for later.
 //!
 //! The rules come from the Eclipse Sparkplug 3.0.0 specification, cited in
 //! `docs/references.md`.
 
+pub mod adapter;
 pub mod codec;
 pub mod host;
 pub mod input;
