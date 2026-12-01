@@ -28,7 +28,7 @@ The JSON-lines link, which the gateway runs with `--uplink json`.
 
 ## The Sparkplug uplink
 
-The gateway's default uplink. In place of the link above it runs MQTT over TLS through a broker, and the primary host's STATE takes the place of its acknowledgments as the sign it's there. "Drill over Sparkplug" means `scripts/outage-drill.sh --sparkplug`: phases 1 to 4 and checks 1 and 2 with both programs in their Sparkplug modes, plus check 4 (the host hears each NBIRTH before any data, and a killed gateway's will) and check 5 (replays flagged `is_historical`, with the times their samples were taken). `scripts/sparkplug-e2e.sh` runs the real gateway and the stand-in host together over it without failures, beyond each one leaving on Ctrl-C.
+The gateway's default uplink, whose rules are in [sparkplug.md](sparkplug.md). In place of the link above it runs MQTT over TLS through a broker, and the primary host's STATE takes the place of its acknowledgments as the sign it's there. "Drill over Sparkplug" means `scripts/outage-drill.sh --sparkplug`: phases 1 to 4 and checks 1 and 2 with both programs in their Sparkplug modes, plus check 4 (the host hears each NBIRTH before any data, and a killed gateway's will) and check 5 (replays flagged `is_historical`, with the times their samples were taken). `scripts/sparkplug-e2e.sh` runs the real gateway and the stand-in host together over it without failures, beyond each one leaving on Ctrl-C.
 
 | Failure | Noticed by | What the gateway does | Shown by |
 | --- | --- | --- | --- |
