@@ -28,7 +28,10 @@
 #      gateway through a stopped host, a frozen host, a gateway restarted
 #      while the host is down and a gateway killed, then the site's two
 #      promises checked from the host's side, for real and reactive power,
-#      and the link's bandwidth measured, steady and in a replay.
+#      and the link's bandwidth measured, steady and in a replay; then the
+#      gateway killed while it drives the battery simulator over Modbus,
+#      with each device profile, and the battery's own heartbeat timeout
+#      checked from the simulator's side.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, and python3 with its venv module

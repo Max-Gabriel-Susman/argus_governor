@@ -30,7 +30,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise and measures the link's [bytes per site per day](#bandwidth), steady and in a replay |
-| Battery simulator | The battery as a process of its own, over Modbus TCP, with two device profiles, driven by the gateway | Built, not yet drilled: the [simulator](#the-battery-simulator), labeled simulated, with its own heartbeat timeout, serving SunSpec's models or an awkward vendor map from a profile, with tests on a fake clock run by `scripts/ci.sh`; and the gateway [driving it](#the-battery-over-modbus) with `--battery modbus`, from either profile, with its heartbeat counting control steps |
+| Battery simulator | The battery as a process of its own, over Modbus TCP, with two device profiles, driven by the gateway | Done: the [simulator](#the-battery-simulator), labeled simulated, with its own heartbeat timeout, serving SunSpec's models or an awkward vendor map from a profile, with tests on a fake clock run by `scripts/ci.sh`; and the gateway [driving it](#the-battery-over-modbus) with `--battery modbus`, from either profile, with its heartbeat counting control steps; and a [drill phase](#the-outage-drill) for each profile that kills the gateway and checks from the simulator's own status lines that the battery reaches 0 W and 0 var by its heartbeat timeout |
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Started: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime, the site's metrics, the session as a state machine, and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node) with the host's check that takes each of its steps once, all with unit and property tests. Nothing uses it yet: the gateway still talks JSON lines |
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, and the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to. It needs the gateway's Sparkplug uplink, which isn't built yet |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
@@ -175,7 +175,7 @@ argus_governor/
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
-│   ├── outage-drill.sh         the host and the gateway through four failures, then both promises checked
+│   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked
 │   └── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 ├── profiles/                   device profiles: a battery's register map as data
 │   ├── sunspec.json            SunSpec models 1, 701, 704, 713 and 802, and the project's vendor model
@@ -461,32 +461,39 @@ It prints the host's reply, and exits 0 if the command was carried out and 1 if 
 
 ### The outage drill
 
-`scripts/outage-drill.sh` does all of that by itself, and checks the outcome. The host offers 3000 W and 1500 var with every lease. The drill runs the host and the gateway through four failures, each starting and ending at full output, real and reactive, with nothing left waiting:
+`scripts/outage-drill.sh` does all of that by itself, and checks the outcome. The host offers 3000 W and 1500 var with every lease. The drill runs the host and the gateway through five failures, each starting at full output, real and reactive, and the first four ending there too, with nothing left waiting:
 
 1. **Host stopped.** The host stops, the gateway's lease lapses and its output ramps to 0 W, then the host starts again on its record file and takes the backlog.
 2. **Host frozen.** The host is stopped with SIGSTOP, which keeps its connections open. The gateway gives up on it after 5 s without an acknowledgment, the lease lapses, and the host resumes.
 3. **Gateway restarted while the host is down.** The gateway restarts inside the last lease's duration, and the host comes back only after that lease would have run out.
 4. **Gateway killed.** With the host frozen and at least 8 samples waiting, the gateway gets `kill -9`, then starts again on the same store and sends them under the same stream.
+5. **Gateway killed, with the battery as a process of its own.** Once for each device profile, SunSpec and then the awkward one: the [battery simulator](#the-battery-simulator), with its status line ten times a second, and a gateway driving it with `--battery modbus`, under a host of its own (its log and records beside the others, so the first two checks see only phases 1 to 4). Once the simulator reads 3000 W and 1500 var, the gateway gets `kill -9`, and nothing is left to write the battery's heartbeat.
 
 Then it checks both promises from the host's side, so the gateway doesn't grade itself:
 
 - **Without a valid lease, the output only moves toward 0 W and 0 var.** The output comes from the host's record file, where samples taken during an outage arrive as replays with their original times. The leases come from the host's log: when each was sent, and the boot nonce it quoted. A gateway run that hasn't been sent a lease quoting its boot nonce must be at 0 W and 0 var, which covers the restart, while the old lease would still have held. After a lease's duration passes without a renewal, neither output's magnitude ever rises, and each is 0 from that duration plus its setpoint over the ramp rate plus one sample period on: 10 s after the host's last lease for the 3000 W, and 8.5 s for the 1500 var. The drill prints how far inside each bound the closest lapse came. Samples are a second apart, so a rise between two of them is left to the [property test](#property-tests).
 - **Every sample stored exactly once.** The host's records from sequence 1 on, with what still waits in the gateway's store, cover every sequence number the gateway gave out, each kept by the host once, and the stream's loss count is still 0. The store is read only after the gateway stops, since the gateway holds its lock exclusively.
 
+And phase 5's outcome from the battery's side, so the gateway that died isn't the witness:
+
+- **Once the heartbeat stops, the battery only moves toward 0 W and 0 var by itself.** Each of the simulator's status lines carries the time since the heartbeat last changed. From just before the kill on, neither output's magnitude ever rises, and each is 0 from the battery's heartbeat timeout plus its output over the battery's ramp rate on, counted from the last beat: 3.5 s for the 3000 W and 2.75 s for the 1500 var, with the simulator's 2 s timeout and 2 kW a second. The drill prints how long before each bound the last line above 0 came. The simulator works in whole milliseconds, so it reaches 0 right at the bound, and the margin is only how far the last status line before it fell short, under 100 ms.
+
 ```bash
 scripts/outage-drill.sh
 ```
 
-It takes a minute and a half and ends like this, with your own numbers:
+It takes a minute and a half to two minutes and ends like this, with your own numbers:
 
 ```text
 outage-drill: check 1, without a valid lease the output only moves toward 0 W and 0 var: 2 lapses lasted past the 10.0 s bound for W, each last above 0 W at least 1.0 s before it; 3 lapses lasted past the 8.5 s bound for var, each last above 0 var at least 1.2 s before it; after the restarts, 8 samples were 0 W and 0 var until a lease quoted the new boot nonce, 5 of them while the last lease before would still have held: PASS
 outage-drill: check 2, every sample stored exactly once: the host kept 1 to 78, the store still holds 79, the gateway numbered up to 79, and none was lost: PASS
+outage-drill: check 3, sunspec, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: over 44 status lines, the last above 0 W came 15 ms before the 3.50 s bound and the last above 0 var 70 ms before the 2.75 s bound, both counted from the last beat: PASS
+outage-drill: check 3, vendor-awkward, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: over 47 status lines, the last above 0 W came 16 ms before the 3.50 s bound and the last above 0 var 70 ms before the 2.75 s bound, both counted from the last beat: PASS
 outage-drill: bandwidth, JSON lines, payload bytes counted by the host at its socket: steady over 19.0 s, 19 records, 209 bytes a second up and 120 down, so 18.0 MB a day up and 10.4 MB down; 24 replayed records, 207 bytes each, so a day of samples replays as 17.9 MB
-outage-drill: PASS, in 77 s; the logs are in target/drill
+outage-drill: PASS, in 95 s; the logs are in target/drill
 ```
 
-Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, the output never drops below 3000 W, and the reactive output stays at exactly 1500 var. CI doesn't run that yet, since strace in CI's container is untested.
+Phase 5 needs the venv `.venv/` with pymodbus, which `scripts/ci.sh` makes, and `scripts/outage-drill.sh --battery` runs it, and its check, alone, in about 20 s. Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, the output never drops below 3000 W, and the reactive output stays at exactly 1500 var. CI doesn't run that yet, since strace in CI's container is untested.
 
 ### Bandwidth
 
@@ -501,7 +508,7 @@ The drill also measures how many bytes the link carries, so a site's data plan c
 
 So a site that was cut off sends its backlog at about the steady rate's cost per sample: an hour's outage is about 0.75 MB more to send when the link comes back, on top of the steady traffic. The link sends at most 500 records a second, so by that arithmetic (not measured) a day's backlog takes about 3 minutes at about 100 kB a second. The figures are the payload only: TCP and IP headers and the link's acknowledgments come on top, and how much they add depends on how the kernel groups the writes into segments, which the drill doesn't measure. The JSON-lines link has no TLS. The stream ID is random, up to 20 digits, so a record's size, and these figures, move by a byte or so from one drill to the next. A record is mostly field names and numbers, so the same telemetry over Sparkplug B, with metrics by alias, may well cost less, but nothing has measured it yet. That waits for the gateway's Sparkplug uplink, and these numbers will gain a Sparkplug column then.
 
-The drill can't see the output while the gateway is down, because the battery is simulated inside the gateway. The [battery simulator](#the-battery-simulator) runs as a process of its own, and the gateway can drive it with `--battery modbus`, but no drill phase watches the simulator's output when the gateway dies yet. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
+In phases 1 to 4 the drill can't see the output while the gateway is down, because the battery is simulated inside the gateway. Phase 5 can, since there the battery is the [battery simulator](#the-battery-simulator), a process of its own. [docs/failure-modes.md](docs/failure-modes.md) lists the failures the gateway handles, how it notices each, what it does and what shows it, and what isn't handled yet.
 
 ## The battery simulator
 
@@ -519,7 +526,7 @@ python3 -m venv .venv
 - **Writes** are checked whole before any part is applied: a register that isn't writable is an illegal address, and a 32-bit value written in half, a value the point doesn't take, or a guarded setpoint without the write enable is an illegal value. Each refusal changes nothing.
 - **Watching it.** Once a second it prints a status line: the time since it started, the output in W and var, the state of charge, the state (stopped, running or heartbeat_lost) and the heartbeat's age.
 
-The battery's logic has no I/O: every call takes the time, so the tests run on a fake clock and nothing in them waits. They cover the ramp, the ratings, the state of charge, each gate, the heartbeat timeout (with random runs that check the output only falls once the beats stop, and reaches 0 in time), both profiles' encodings and their checks, and the server over loopback with pymodbus's client. `scripts/ci.sh` sets up the venv and runs them. The gateway drives it with `--battery modbus` ([above](#the-battery-over-modbus)). A drill phase that kills the gateway and watches the simulator's output reach 0 W by its own heartbeat timeout is next.
+The battery's logic has no I/O: every call takes the time, so the tests run on a fake clock and nothing in them waits. They cover the ramp, the ratings, the state of charge, each gate, the heartbeat timeout (with random runs that check the output only falls once the beats stop, and reaches 0 in time), both profiles' encodings and their checks, and the server over loopback with pymodbus's client. `scripts/ci.sh` sets up the venv and runs them. The gateway drives it with `--battery modbus` ([above](#the-battery-over-modbus)), and the outage drill's [fifth phase](#the-outage-drill) kills the gateway and watches the simulator's output reach 0 W and 0 var by its own heartbeat timeout, with each profile.
 
 ## Sparkplug B
 

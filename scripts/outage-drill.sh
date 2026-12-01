@@ -39,6 +39,17 @@
 #      missing; with what still waits in the gateway's store, it covers every
 #      number the gateway gave out; and the stream has lost nothing.
 #
+# Then a fifth phase, with the battery as a process of its own: the battery
+# simulator (sim/battery, simulated) and a gateway driving it over Modbus TCP
+# with --battery modbus, once for each device profile in profiles/. With the
+# gateway at full output, it gets kill -9, and nothing is left to write the
+# battery's heartbeat. Check 3 reads the simulator's own status lines, ten a
+# second, each with the time since the heartbeat last changed: from then on
+# neither output's magnitude ever rises, and each is 0 from the battery's
+# heartbeat timeout plus the output over the battery's ramp rate on (3.5 s
+# for the watts and 2.75 s for the vars on the bench). It needs the venv
+# .venv/ with pymodbus, which scripts/ci.sh makes.
+#
 # It also measures the link's bandwidth, from the bytes the host counts at
 # its socket and logs once a second: in steady state, over 20 s at full
 # output before phase 1, and per replayed record, over every replay in the
@@ -56,7 +67,8 @@
 # Everything goes in target/drill, emptied first: the logs, the host's record
 # file and the gateway's store, left there to read afterwards. Needs sqlite3,
 # to read the store. DRILL_PORT is the host's port (default 7421, so a host
-# already running on 7420 isn't in the way).
+# already running on 7420 isn't in the way), and DRILL_MODBUS_PORT the
+# battery simulator's (default 1503, beside the simulator's own 1502).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -71,9 +83,12 @@ records="$dir/records.jsonl"
 store="$dir/telemetry.db"
 # When each gateway run started, by the wall clock, one per line.
 starts="$dir/starts.txt"
+modbus_port="${DRILL_MODBUS_PORT:-1503}"
+python=.venv/bin/python
 host_pid=
 gateway_pid=
 strace_pid=
+battery_pid=
 # The line the last await found.
 found=
 
@@ -94,6 +109,13 @@ grace_ms=250
 steady_s=20
 bound_ms=$((duration_ms + setpoint_w * 1000 / ramp_w_per_s + sample_ms))
 var_bound_ms=$((duration_ms + setpoint_var * 1000 / ramp_w_per_s + sample_ms))
+# The simulated battery's own numbers, passed to it below: its heartbeat
+# timeout and its ramp rate, in W a second and var a second. Check 3's bounds
+# are worked out from them, counted from the last beat.
+battery_timeout_ms=2000
+battery_ramp_w_per_s=2000
+battery_bound_ms=$((battery_timeout_ms + setpoint_w * 1000 / battery_ramp_w_per_s))
+battery_var_bound_ms=$((battery_timeout_ms + setpoint_var * 1000 / battery_ramp_w_per_s))
 
 # A status line at full output, real and reactive, with at most one sample
 # waiting: the one taken that second.
@@ -111,7 +133,7 @@ fail() {
 
 # However the drill ends, Ctrl-C included, nothing it started keeps running.
 cleanup() {
-    for pid in $host_pid $gateway_pid $strace_pid; do
+    for pid in $host_pid $gateway_pid $strace_pid $battery_pid; do
         kill -KILL "$pid" 2>/dev/null || true
     done
 }
@@ -174,13 +196,15 @@ last_lease() {
     sed -nE 's/.* sending a lease .* sent_ms=([0-9]+).*/\1/p' "$host_log" | tail -n 1
 }
 
+# Starts the host, logging to $1 and keeping records in $2 (by default the
+# drill's own).
 start_host() {
-    local before
-    before=$(mark "$host_log")
+    local log=${1:-$host_log} kept=${2:-$records} before
+    before=$(mark "$log")
     "$bin/governor_upstream" --listen "127.0.0.1:$port" --setpoint "$setpoint_w" \
-        --reactive "$setpoint_var" --duration "$duration_ms" --record "$records" >>"$host_log" 2>&1 &
+        --reactive "$setpoint_var" --duration "$duration_ms" --record "$kept" >>"$log" 2>&1 &
     host_pid=$!
-    await "$host_log" "waiting for sites" 10 "$before"
+    await "$log" "waiting for sites" 10 "$before"
 }
 
 start_gateway() {
@@ -258,6 +282,121 @@ slow_disk() {
     fi
 }
 
+# A span in milliseconds, as seconds to two decimal places.
+centiseconds() {
+    printf '%d.%02d' $(($1 / 1000)) $(($1 % 1000 / 10))
+}
+
+# A margin in milliseconds, before a bound or after it.
+before() {
+    if (($1 >= 0)); then
+        echo "$1 ms before"
+    else
+        echo "$((-$1)) ms after"
+    fi
+}
+
+# Check 3's results, one line per profile, and whether each passed.
+check3=
+check3_passed=true
+
+# Phase 5 for the device profile profiles/$1.json, with a host already
+# running: the battery simulator, a gateway driving it over Modbus TCP until
+# the battery reads full output, then kill -9 for the gateway. Check 3 is
+# judged on the simulator's status lines from just before the kill, by the
+# time since the heartbeat last changed, which they carry: from then on
+# neither output's magnitude rises, and each is 0 from its bound on.
+battery_phase() {
+    local name=$1
+    local battery_log="$dir/battery-$name.log" log="$dir/gateway-modbus-$name.log" m
+    : >"$battery_log"
+    : >"$log"
+    "$python" -I sim/battery/battery_sim.py --profile "profiles/$name.json" \
+        --listen "127.0.0.1:$modbus_port" --status-ms 100 \
+        --heartbeat-timeout-ms "$battery_timeout_ms" --ramp-w-per-s "$battery_ramp_w_per_s" \
+        >>"$battery_log" 2>&1 &
+    battery_pid=$!
+    await "$battery_log" "listening on" 15 0
+    "$bin/governor_gateway" --upstream "127.0.0.1:$port" --store "$dir/modbus-$name.db" \
+        --battery modbus --modbus "127.0.0.1:$modbus_port" --profile "profiles/$name.json" \
+        >>"$log" 2>&1 &
+    gateway_pid=$!
+    await "$log" "output $setpoint_w W, $setpoint_var var, .*the battery reads $setpoint_w W and $setpoint_var var, " 30 0
+    await "$battery_log" "output_w=$setpoint_w output_var=$setpoint_var .*state=running" 5 0
+    m=$(mark "$battery_log")
+    kill -KILL "$gateway_pid"
+    wait "$gateway_pid" 2>/dev/null || true
+    gateway_pid=
+    say "  $name: the simulator was at $setpoint_w W and $setpoint_var var; killed the gateway"
+    await "$battery_log" "output_w=0 output_var=0 .*state=heartbeat_lost" 15 "$m"
+    sleep 1
+    stop "$battery_pid"
+    battery_pid=
+    # Each status line since the mark as "heartbeat age, watts, vars".
+    tail -n "+$((m + 1))" "$battery_log" |
+        sed -nE 's/^battery t_ms=[0-9]+ output_w=(-?[0-9]+) output_var=(-?[0-9]+) .* heartbeat_age_ms=([0-9]+)$/\3 \1 \2/p' \
+            >"$dir/battery-$name.txt"
+    local wrong lines past margin var_past var_margin
+    read -r wrong lines past margin var_past var_margin < <(
+        awk -v bound="$battery_bound_ms" -v var_bound="$battery_var_bound_ms" '
+            function complain(what) {
+                wrong++
+                if (wrong <= 5) print "    " what > "/dev/stderr"
+            }
+            {
+                age = $1 + 0
+                w = $2 + 0
+                v = $3 + 0
+                size = w < 0 ? -w : w
+                var_size = v < 0 ? -v : v
+                if (NR > 1) {
+                    if (size > before || (w != 0 && (w < 0) != (was < 0)))
+                        complain(sprintf("rising, %d W to %d W, %d ms after the last beat", was, w, age))
+                    if (var_size > var_before || (v != 0 && (v < 0) != (var_was < 0)))
+                        complain(sprintf("rising, %d var to %d var, %d ms after the last beat", var_was, v, age))
+                }
+                if (age >= bound) {
+                    past++
+                    if (w != 0) complain(sprintf("still at %d W %d ms after the last beat", w, age))
+                }
+                if (age >= var_bound) {
+                    var_past++
+                    if (v != 0) complain(sprintf("still at %d var %d ms after the last beat", v, age))
+                }
+                if (w != 0) last_on = age
+                if (v != 0) var_last_on = age
+                was = w
+                before = size
+                var_was = v
+                var_before = var_size
+            }
+            END {
+                printf "%d %d %d %d %d %d\n", wrong + 0, NR, past + 0, bound - last_on, var_past + 0, var_bound - var_last_on
+            }
+        ' "$dir/battery-$name.txt"
+    )
+    [[ -n "${var_margin:-}" ]] || fail "check 3 couldn't be worked out for $name"
+    local summary="over $lines status lines, the last above 0 W came $(before "$margin") the $(centiseconds "$battery_bound_ms") s bound and the last above 0 var $(before "$var_margin") the $(centiseconds "$battery_var_bound_ms") s bound, both counted from the last beat"
+    if ((wrong == 0 && past >= 3 && var_past >= 3 && margin >= 0 && var_margin >= 0)); then
+        check3+="check 3, $name, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: $summary: PASS"$'\n'
+    else
+        check3+="check 3, $name, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: $summary, $wrong lines wrong, $past and $var_past past the bounds: FAIL"$'\n'
+        check3_passed=false
+    fi
+}
+
+# Phase 5 for both profiles, with a host of its own (its log and records
+# beside the others, so checks 1 and 2 see only the first four phases).
+battery_phases() {
+    [[ -x "$python" ]] || fail "phase 5 needs the venv $python with pymodbus: run scripts/ci.sh once, or python3 -m venv .venv && .venv/bin/pip install -r sim/battery/requirements.txt"
+    say "phase 5, gateway killed with the battery as a process of its own: once for each device profile"
+    : >"$dir/battery-host.log"
+    start_host "$dir/battery-host.log" "$dir/battery-records.jsonl"
+    battery_phase sunspec
+    battery_phase vendor-awkward
+    stop "$host_pid"
+}
+
 command -v sqlite3 >/dev/null || {
     echo "outage-drill: needs sqlite3, to read the gateway's store: sudo apt install sqlite3" >&2
     exit 2
@@ -269,8 +408,17 @@ case "${1:-}" in
         slow_disk
         exit 0
         ;;
+    --battery)
+        # Phase 5 and check 3 alone.
+        prepare
+        battery_phases
+        printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
+        [[ "$check3_passed" == true ]] || fail "check 3 failed"
+        say "PASS, in $SECONDS s; the logs are in $dir"
+        exit 0
+        ;;
     *)
-        echo "usage: scripts/outage-drill.sh [--slow-disk]" >&2
+        echo "usage: scripts/outage-drill.sh [--slow-disk | --battery]" >&2
         exit 2
         ;;
 esac
@@ -358,6 +506,8 @@ say "  it came back on stream $stream with $kept samples waiting, sent them, and
 
 stop "$gateway_pid"
 stop "$host_pid"
+
+battery_phases
 
 passed=true
 
@@ -530,6 +680,10 @@ else
     [[ -z "$misplaced" ]] || sed 's/^/    /' <<<"$misplaced" >&2
     passed=false
 fi
+
+# Check 3, worked out in phase 5.
+printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
+[[ "$check3_passed" == true ]] || passed=false
 
 # The bandwidth, measured rather than checked: it fails only if the drill
 # couldn't measure it. Each of the host's summary lines carries the bytes
