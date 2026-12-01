@@ -485,29 +485,33 @@ And phase 5's outcome from the battery's side, so the gateway that died isn't th
 scripts/outage-drill.sh
 ```
 
-It takes a minute and a half to two minutes and ends like this, with your own numbers:
+It takes a minute and a half to two minutes (this run, 96 s) and ends like this, with your own numbers:
 
 ```text
-outage-drill: check 1, without a valid lease the output only moves toward 0 W and 0 var: 2 lapses lasted past the 10.0 s bound for W, each last above 0 W at least 1.0 s before it; 3 lapses lasted past the 8.5 s bound for var, each last above 0 var at least 1.2 s before it; after the restarts, 8 samples were 0 W and 0 var until a lease quoted the new boot nonce, 5 of them while the last lease before would still have held: PASS
-outage-drill: check 2, every sample stored exactly once: the host kept 1 to 78, the store still holds 79, the gateway numbered up to 79, and none was lost: PASS
-outage-drill: check 3, sunspec, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: over 44 status lines, the last above 0 W came 15 ms before the 3.50 s bound and the last above 0 var 70 ms before the 2.75 s bound, both counted from the last beat: PASS
-outage-drill: check 3, vendor-awkward, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: over 47 status lines, the last above 0 W came 16 ms before the 3.50 s bound and the last above 0 var 70 ms before the 2.75 s bound, both counted from the last beat: PASS
-outage-drill: bandwidth, JSON lines, payload bytes counted by the host at its socket: steady over 19.0 s, 19 records, 209 bytes a second up and 120 down, so 18.0 MB a day up and 10.4 MB down; 24 replayed records, 207 bytes each, so a day of samples replays as 17.9 MB
-outage-drill: PASS, in 95 s; the logs are in target/drill
+outage-drill: check 1, without a valid lease the output only moves toward 0 W and 0 var: 2 lapses lasted past the 10.0 s bound for W, each last above 0 W at least 1.0 s before it; 3 lapses lasted past the 8.5 s bound for var, each last above 0 var at least 1.3 s before it; after the restarts, 9 samples were 0 W and 0 var until a lease quoted the new boot nonce, 5 of them while the last lease before would still have held: PASS
+outage-drill: check 2, every sample stored exactly once: the host kept 1 to 80, the store still holds 80, the gateway numbered up to 80, and none was lost: PASS
+outage-drill: check 3, sunspec, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: over 47 status lines, the last above 0 W came 7 ms before the 3.50 s bound and the last above 0 var 64 ms before the 2.75 s bound, both counted from the last beat: PASS
+outage-drill: check 3, vendor-awkward, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: over 45 status lines, the last above 0 W came 98 ms before the 3.50 s bound and the last above 0 var 56 ms before the 2.75 s bound, both counted from the last beat: PASS
+outage-drill: bandwidth, JSON lines, payload bytes counted by the host at its socket: steady over 19.0 s, 19 records of 208 bytes each up, and 10 leases of 128 bytes each and 19 acknowledgments of 57 bytes each down: 208 bytes a second up and 124 down, so 17.9 MB a day up and 10.7 MB down; 23 replayed records, 206 bytes each, so a day of samples replays as 17.8 MB
+outage-drill: PASS, in 96 s; the logs are in target/drill
 ```
 
-Phase 5 needs the venv `.venv/` with pymodbus, which `scripts/ci.sh` makes, and `scripts/outage-drill.sh --battery` runs it, and its check, alone, in about 20 s. Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, the output never drops below 3000 W, and the reactive output stays at exactly 1500 var. CI doesn't run that yet, since strace in CI's container is untested.
+Phase 5 needs the venv `.venv/` with pymodbus, which `scripts/ci.sh` makes, and `scripts/outage-drill.sh --battery` runs it, and its check, alone, in about 20 s. Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, every status line carries the widest gap between two control steps, no gap is over 150 ms, and the output is held at 3000 W and 1500 var, never below either and never above. CI doesn't run that yet, since strace in CI's container is untested.
 
 ### Bandwidth
 
-The drill also measures how many bytes the link carries, so a site's data plan can be sized. The stand-in host counts every line it reads from a site and every message it writes to one, newline included, as it goes through the socket, by kind: the site's live records, its replays and everything else (the birth, and lines that aren't messages), and the host's leases and acknowledgments. Once a second its summary line gives the bytes of each kind since the line before, and the time since the site's birth. The drill takes the steady figures from 20 s at full output before phase 1, and the replay figure from every replay in the drill. What it measured on the workstation, over the JSON-lines link, with a sample a second, a lease every 2 s and an acknowledgment a second:
+The drill also measures how many bytes the link carries, so a site's data plan can be sized. The stand-in host counts every line it reads from a site and every message it writes to one, newline included, as it goes through the socket, by kind: the site's live records, its replays and everything else (the birth, and lines that aren't messages), and the host's leases and acknowledgments. Once a second its summary line gives the bytes of each kind since the line before, and the time since the site's birth. The drill takes the steady figures from 20 s at full output before phase 1, and the replay figure from every replay in the drill. A measurement that's missing a field it needs, in any of the host's lines, fails rather than guessing. What it measured on the workstation, over the JSON-lines link, with a sample a second, a lease every 2 s and an acknowledgment a second, all from the run shown above:
 
 | | Bytes | Per site per day |
 | --- | --- | --- |
-| Up, steady: one record a second, 208 bytes each | 209 a second | 18.0 MB |
-| Down, steady: a lease every 2 s (132 bytes) and an acknowledgment a second (57 bytes) | 120 a second | 10.4 MB |
+| Up, steady: one record a second, 208 bytes each | 208 a second | 18.0 MB |
+| Down, steady: a lease every 2 s (128 bytes) and an acknowledgment a second (57 bytes) | 64 + 57 = 121 a second | 10.5 MB |
 | Steady, both ways | 329 a second | 28.4 MB |
-| A replay: each record sent again after an outage | 207 per record | 17.9 MB for a day of samples |
+| A replay: each record sent again after an outage | 206 per record | 17.8 MB for a day of samples |
+
+The table gives what the parts add up to. The drill's own figure for the down rate is over its window, 19 s of the host's summary lines, which holds 9 or 10 leases depending on where the window falls, so it reads 118 or 124 bytes a second (124 in the run above). The replayed records are a byte or two shorter than the live ones because they're different samples: many were taken during the outages, at lower outputs and without a lease, and `"replay":true` is a byte shorter than `false`.
+
+These are a floor. The window is in the first half minute after the birth, when sequence numbers have one or two digits. Over a day the record's sequence, the acknowledgment's and the lease's reach five digits, which adds about 3 bytes to each: about 3 bytes a second up and 4.5 down, or 0.26 MB a day up and 0.39 MB down. A stream keeps its sequence across restarts, so each further digit, after about 12 days and then after about four months, adds about another third of that.
 
 So a site that was cut off sends its backlog at about the steady rate's cost per sample: an hour's outage is about 0.75 MB more to send when the link comes back, on top of the steady traffic. The link sends at most 500 records a second, so by that arithmetic (not measured) a day's backlog takes about 3 minutes at about 100 kB a second. The figures are the payload only: TCP and IP headers and the link's acknowledgments come on top, and how much they add depends on how the kernel groups the writes into segments, which the drill doesn't measure. The JSON-lines link has no TLS. The stream ID is random, up to 20 digits, so a record's size, and these figures, move by a byte or so from one drill to the next. A record is mostly field names and numbers, so the same telemetry over Sparkplug B, with metrics by alias, may well cost less, but nothing has measured it yet. That waits for the gateway's Sparkplug uplink, and these numbers will gain a Sparkplug column then.
 

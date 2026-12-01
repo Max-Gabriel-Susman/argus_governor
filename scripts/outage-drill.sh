@@ -231,8 +231,8 @@ prepare() {
 
 # The gateway under strace, with every fsync and fdatasync held up 2 s, at
 # full output for 30 s. The control loop must keep its 10 Hz, and leases must
-# keep getting through: no status line below the real setpoint, and every one
-# at the reactive setpoint, neither below it nor above it.
+# keep getting through: every status line at both setpoints, neither below
+# them nor above them.
 slow_disk() {
     command -v strace >/dev/null || {
         echo "outage-drill: --slow-disk needs strace: sudo apt install strace" >&2
@@ -260,25 +260,41 @@ slow_disk() {
     wait "$strace_pid" 2>/dev/null || true
     stop "$host_pid"
 
-    local gaps lines widest delayed outputs lowest vars lowest_var highest_var
-    gaps=$(tail -n "+$((m + 1))" "$gateway_log" | sed -nE 's/.*steps at most ([0-9]+) ms apart.*/\1/p')
-    lines=$(grep -c . <<<"$gaps" || true)
+    # The status lines, and from each its widest step gap and its real and
+    # reactive output, so the count, the gaps and the outputs all describe
+    # the same lines. Each must carry a gap.
+    local status lines gaps gapped widest delayed outputs watts vars lowest highest lowest_var highest_var
+    status=$(tail -n "+$((m + 1))" "$gateway_log" | grep -E ' INFO output -?[0-9]+ W, -?[0-9]+ var, ' || true)
+    lines=$(grep -c . <<<"$status" || true)
+    gaps=$(sed -nE 's/.*steps at most ([0-9]+) ms apart.*/\1/p' <<<"$status")
+    gapped=$(grep -c . <<<"$gaps" || true)
     widest=$(sort -n <<<"$gaps" | tail -n 1)
     delayed=$(grep -c 'DELAY' "$dir/strace.log" || true)
     # Each status line's real and reactive output, as "watts vars".
-    outputs=$(tail -n "+$((m + 1))" "$gateway_log" |
-        sed -nE 's/.* INFO output (-?[0-9]+) W, (-?[0-9]+) var, .*/\1 \2/p')
-    lowest=$(cut -d ' ' -f 1 <<<"$outputs" | sort -n | head -n 1)
+    outputs=$(sed -nE 's/.* INFO output (-?[0-9]+) W, (-?[0-9]+) var, .*/\1 \2/p' <<<"$status")
+    watts=$(cut -d ' ' -f 1 <<<"$outputs" | sort -n)
+    lowest=$(head -n 1 <<<"$watts")
+    highest=$(tail -n 1 <<<"$watts")
     vars=$(cut -d ' ' -f 2 <<<"$outputs" | sort -n)
     lowest_var=$(head -n 1 <<<"$vars")
     highest_var=$(tail -n 1 <<<"$vars")
-    local summary="$delayed syncs held up 2 s each; over $lines status lines the widest gap between two control steps was ${widest:-?} ms, the output never went below ${lowest:-?} W, and the reactive output stayed between ${lowest_var:-?} and ${highest_var:-?} var"
-    if ((lines >= 20 && delayed >= 3)) && [[ -n "$widest" && -n "$lowest" && -n "$lowest_var" ]] &&
-        ((widest <= 150 && lowest == setpoint_w && lowest_var == setpoint_var && highest_var == setpoint_var)); then
+    local summary="$delayed syncs held up 2 s each; over $lines status lines ($gapped with a step gap) the widest gap between two control steps was ${widest:-?} ms, the output was $(held "$lowest" "$highest" W), and the reactive output $(held "$lowest_var" "$highest_var" var)"
+    if ((lines >= 20 && gapped == lines && delayed >= 3)) && [[ -n "$widest" && -n "$lowest" && -n "$lowest_var" ]] &&
+        ((widest <= 150 && lowest == setpoint_w && highest == setpoint_w && lowest_var == setpoint_var && highest_var == setpoint_var)); then
         say "slow disk: $summary: PASS"
     else
         say "slow disk: $summary: FAIL"
-        fail "the control loop didn't keep its 10 Hz (a gap over 150 ms), leases stopped getting through (the output fell or the reactive output moved), or the drill saw too little"
+        fail "the control loop didn't keep its 10 Hz (a gap over 150 ms, or a status line with no gap), leases stopped holding the output at its setpoints, or the drill saw too little"
+    fi
+}
+
+# "held at 3000 W" when the lowest ($1) and highest ($2) agree, and "between
+# 2900 and 3000 W" when they don't, in the unit $3.
+held() {
+    if [[ "$1" == "$2" ]]; then
+        echo "held at ${1:-?} $3"
+    else
+        echo "between ${1:-?} and ${2:-?} $3"
     fi
 }
 
@@ -690,42 +706,62 @@ printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
 # since the line before, by kind, and the time since the site's birth.
 # Steady: the lines of the steady stretch after its first, over the time
 # they cover. A replay: every line of the drill, since every replayed record
-# is counted in one.
+# is counted in one. A field missing from a line, or one that isn't a whole
+# number, is counted in `missing` and fails the measurement, rather than
+# being added in as some number.
 fields='
-    function f(name,    i) {
-        for (i = 1; i <= NF; i++) if (index($i, name "=") == 1) return substr($i, length(name) + 2) + 0
-        return -1
+    function f(name,    i, v) {
+        for (i = 1; i <= NF; i++) {
+            if (index($i, name "=") == 1) {
+                v = substr($i, length(name) + 2)
+                if (v ~ /^[0-9]+$/) return v + 0
+                break
+            }
+        }
+        missing++
+        return 0
     }'
-read -r steady_ms steady_live steady_up steady_down steady_replayed < <(
+read -r steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes steady_acks steady_ack_bytes steady_replayed steady_missing < <(
     awk "$fields"'
         {
             ms = f("connected_ms")
             if (NR > 1) {
                 live += f("live")
-                up += f("live_bytes") + f("replay_bytes") + f("other_bytes")
-                down += f("lease_bytes") + f("ack_bytes")
+                lb = f("live_bytes")
+                live_bytes += lb
+                up += lb + f("replay_bytes") + f("other_bytes")
+                b = f("lease_bytes")
+                if (b > 0) leases++
+                lease_bytes += b
+                b = f("ack_bytes")
+                if (b > 0) acks++
+                ack_bytes += b
                 replayed += f("replay_bytes")
                 span = ms - first
             } else first = ms
         }
-        END { printf "%d %d %d %d %d\n", span, live, up, down, replayed }
+        END { printf "%d %d %d %d %d %d %d %d %d %d\n", span, live, live_bytes, up, leases, lease_bytes, acks, ack_bytes, replayed, missing }
     ' <<<"$steady_lines"
 )
-read -r replays replay_bytes < <(
+read -r replays replay_bytes replay_missing < <(
     grep -F ' telemetry: ' "$host_log" |
-        awk "$fields"'{ n += f("replays"); b += f("replay_bytes") } END { printf "%d %d\n", n, b }'
+        awk "$fields"'{ n += f("replays"); b += f("replay_bytes") } END { printf "%d %d %d\n", n, b, missing }'
 )
-if ((steady_reconnects == 0 && steady_replayed == 0 && steady_live >= steady_s * 3 / 4 && steady_ms > 0 && replays > 0)); then
-    bandwidth=$(awk -v ms="$steady_ms" -v live="$steady_live" -v up="$steady_up" -v down="$steady_down" \
+if ((steady_missing == 0 && replay_missing == 0 && steady_reconnects == 0 && steady_replayed == 0 &&
+    steady_live >= steady_s * 3 / 4 && steady_ms > 0 && steady_leases > 0 && steady_acks > 0 && replays > 0)); then
+    bandwidth=$(awk -v ms="$steady_ms" -v live="$steady_live" -v live_bytes="$steady_live_bytes" -v up="$steady_up" \
+        -v leases="$steady_leases" -v lease_bytes="$steady_lease_bytes" -v acks="$steady_acks" -v ack_bytes="$steady_ack_bytes" \
         -v replays="$replays" -v replay_bytes="$replay_bytes" 'BEGIN {
             day = 86400000 / ms
+            down = lease_bytes + ack_bytes
             each = replay_bytes / replays
-            printf "steady over %.1f s, %d records, %.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", ms / 1000, live, up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
+            printf "steady over %.1f s, %d records of %.0f bytes each up, and %d leases of %.0f bytes each and %d acknowledgments of %.0f bytes each down: ", ms / 1000, live, live_bytes / live, leases, lease_bytes / leases, acks, ack_bytes / acks
+            printf "%.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
             printf "%d replayed records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, each, each * 86400 / 1e6
         }')
     say "bandwidth, JSON lines, payload bytes counted by the host at its socket: $bandwidth"
 else
-    say "bandwidth: couldn't be measured ($steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records over $steady_ms ms; $replays replays in the drill): FAIL"
+    say "bandwidth: couldn't be measured ($((steady_missing + replay_missing)) fields missing or not numbers in the host's summary lines; $steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records, $steady_leases leases and $steady_acks acknowledgments over $steady_ms ms; $replays replays in the drill): FAIL"
     passed=false
 fi
 
