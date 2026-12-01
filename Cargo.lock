@@ -427,8 +427,12 @@ dependencies = [
 name = "governor_upstream"
 version = "0.1.0"
 dependencies = [
+ "governor_core",
+ "governor_mqtt",
+ "governor_sparkplug",
  "governor_uplink",
  "proptest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

@@ -21,7 +21,8 @@
 #      against the bench's broker (scripts/broker.sh, with certificates
 #      from scripts/make-certs.sh in a temporary directory), and the
 #      gateway's Sparkplug uplink against that broker, with the test as
-#      the primary host;
+#      the primary host, and the stand-in host's Sparkplug mode, with the
+#      test as a site;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on

@@ -1,0 +1,997 @@
+//! The stand-in host's Sparkplug mode (`--uplink sparkplug`): the host as a
+//! Sparkplug B primary host, over MQTT and TLS to the broker, with the sites
+//! as edge nodes on the far side of it. Simulated, like the rest of the
+//! stand-in. `governor_sparkplug::host` says what each site's messages mean;
+//! this module does the I/O:
+//!
+//! - it connects to the broker with its STATE, offline and retained, as the
+//!   will; subscribes to its group's NBIRTH, NDATA and NDEATH; then
+//!   publishes its STATE online and retained, with the same timestamp as the
+//!   will, so a site that has seen one never takes the other for stale. It
+//!   connects again a second or two after each connection ends;
+//! - for each site born, it sends leases as NCMD, numbered from just above
+//!   the NBIRTH's `Site/last_lease_sequence`, on the same schedule as the
+//!   JSON-lines mode: three times per duration, and at once when a command
+//!   changes the setpoints. A site's NDEATH stops them;
+//! - it keeps each record from NDATA once, by (site, stream, sequence), as
+//!   the JSON-lines mode does, and writes `Telemetry/Ack` once a second with
+//!   the highest sequence kept, after syncing the record file;
+//! - it asks a site for a new NBIRTH when the site's messages come out of
+//!   order, or come from a site it hasn't seen born;
+//! - when it stops, it publishes its STATE offline and disconnects, so the
+//!   sites hear of it at once rather than when the broker notices.
+//!
+//! Each second it logs the same summary as the JSON-lines mode for each
+//! site. Over Sparkplug, its byte counts are each message's topic and
+//! payload, not the MQTT and TLS framing around them.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use governor_core::time::Instant;
+use governor_mqtt::client::{Config as MqttConfig, Event as MqttEvent};
+use governor_mqtt::connection::{self, Handle};
+use governor_mqtt::packet::{QoS, Will};
+use governor_mqtt::tls;
+use governor_sparkplug::host::{Heard, Ignored, Nodes};
+use governor_sparkplug::metrics::{self, Birth, Lease, Telemetry};
+use governor_sparkplug::state::State;
+use governor_sparkplug::topic::{Id, Kind, Topic};
+use rustls::ClientConfig;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{MissedTickBehavior, timeout};
+use tracing::{info, warn};
+
+use crate::{ACK_PERIOD, Counts, ISSUER, Offer, Record, Stored, Streams, unix_ms};
+
+/// How long to wait for the broker's TCP and TLS handshakes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait before connecting again.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The MQTT keepalive, and how long a PINGRESP may take: the broker
+/// publishes the will of a host that died without a word within about 8 s,
+/// as for the gateway.
+const KEEP_ALIVE_S: u16 = 5;
+const PINGRESP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a clean stop may take to publish the STATE and disconnect.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where the host meets the sites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub broker: SocketAddr,
+    pub group: Id,
+    /// The host's own ID: its STATE topic, and its certificate's name.
+    pub host_id: Id,
+}
+
+/// What the host is to do, and the ends it shares with the rest of it.
+pub struct Host {
+    pub options: Options,
+    pub tls: Arc<ClientConfig>,
+    pub duration_ms: u32,
+    pub offers: watch::Receiver<Offer>,
+    pub streams: Arc<Mutex<Streams>>,
+    /// Set when the host is stopping.
+    pub stop: watch::Receiver<bool>,
+}
+
+/// How one connection ended.
+enum Ended {
+    Down,
+    Stopped,
+}
+
+/// A site that is born, as far as this connection knows.
+struct Site {
+    /// The stream its records come from: the first one's after the birth.
+    stream: Option<u64>,
+    /// What this birth has acknowledged.
+    acked: Option<u64>,
+    lost_seen: u64,
+    counts: Counts,
+    born: tokio::time::Instant,
+    /// The bytes its leases carried since the last summary.
+    lease_bytes: Arc<AtomicU64>,
+    leases: JoinHandle<()>,
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.leases.abort();
+    }
+}
+
+/// The host's monotonic clock, for the MQTT task's timers.
+fn mqtt_clock() -> impl connection::Clock {
+    let start = std::time::Instant::now();
+    move || Instant::from_millis(start.elapsed().as_millis() as u64)
+}
+
+impl Host {
+    /// Keeps the host on the broker until it stops. Each outage is logged
+    /// once, not once per attempt.
+    pub async fn run(mut self) {
+        let mut outage_logged = false;
+        loop {
+            if *self.stop.borrow() {
+                return;
+            }
+            let address = self.options.broker;
+            let name = address.ip().to_string();
+            let connected = timeout(
+                CONNECT_TIMEOUT,
+                tls::connect(address, &name, self.tls.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connecting timed out",
+                ))
+            });
+            match connected {
+                Ok(stream) => {
+                    outage_logged = false;
+                    // The will and the online STATE carry the same
+                    // timestamp, so neither is older than the other.
+                    let timestamp = unix_ms();
+                    let mut config = MqttConfig::new(self.options.host_id.as_str());
+                    config.keep_alive_s = KEEP_ALIVE_S;
+                    config.pingresp_timeout = PINGRESP_TIMEOUT;
+                    config.will = Some(Will {
+                        topic: self.state_topic(),
+                        message: State {
+                            online: false,
+                            timestamp,
+                        }
+                        .encode(),
+                        qos: QoS::AtLeastOnce,
+                        retain: true,
+                    });
+                    match connection::spawn(config, stream, mqtt_clock()) {
+                        Ok((handle, events)) => {
+                            if let Ended::Stopped = self.connection(handle, events, timestamp).await
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => warn!("can't connect to the broker: {e:?}"),
+                    }
+                }
+                Err(e) if !outage_logged => {
+                    warn!(broker = %address, "can't reach the broker, trying every second: {e}");
+                    outage_logged = true;
+                }
+                Err(_) => {}
+            }
+            tokio::select! {
+                _ = self.stop.changed() => return,
+                _ = tokio::time::sleep(RETRY) => {}
+            }
+        }
+    }
+
+    fn state_topic(&self) -> String {
+        Topic::State {
+            host: self.options.host_id.clone(),
+        }
+        .to_string()
+    }
+
+    fn ncmd_topic(&self, site: &Id) -> String {
+        Topic::Node {
+            group: self.options.group.clone(),
+            kind: Kind::NCmd,
+            edge_node: site.clone(),
+        }
+        .to_string()
+    }
+
+    async fn state(&self, handle: &Handle, online: bool, timestamp: u64) {
+        let state = State { online, timestamp };
+        let _ = handle
+            .publish(&self.state_topic(), &state.encode(), QoS::AtLeastOnce, true)
+            .await;
+    }
+
+    /// One connection, from the CONNECT until it ends.
+    async fn connection(
+        &mut self,
+        handle: Handle,
+        mut events: mpsc::UnboundedReceiver<MqttEvent>,
+        timestamp: u64,
+    ) -> Ended {
+        let mut nodes = Nodes::new(self.options.group.clone());
+        let mut sites: HashMap<Id, Site> = HashMap::new();
+        let mut ack = tokio::time::interval(ACK_PERIOD);
+        ack.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.changed() => {
+                    sites.clear();
+                    self.state(&handle, false, timestamp).await;
+                    handle.disconnect().await;
+                    info!("offline, and left the broker");
+                    return Ended::Stopped;
+                }
+                event = events.recv() => match event {
+                    Some(MqttEvent::Connected) => {
+                        // Subscribed before the STATE goes online, so no
+                        // site's birth comes before the host is listening.
+                        let filters = nodes.subscriptions();
+                        let filters: Vec<_> =
+                            filters.iter().map(|f| (f.as_str(), QoS::AtLeastOnce)).collect();
+                        let _ = handle.subscribe(&filters).await;
+                        self.state(&handle, true, timestamp).await;
+                        info!(broker = %self.options.broker, host = %self.options.host_id, "connected to the broker, online");
+                    }
+                    Some(MqttEvent::Message(publish)) => {
+                        let bytes = (publish.topic.len() + publish.payload.len()) as u64;
+                        let heard = nodes.heard(&publish.topic, &publish.payload);
+                        self.heard(heard, bytes, &handle, &mut sites).await;
+                    }
+                    Some(MqttEvent::Subscribed { results, .. }) => {
+                        if results.contains(&None) {
+                            warn!("the broker refused a subscription: some sites won't be heard");
+                        }
+                    }
+                    Some(MqttEvent::Closed(why)) => {
+                        warn!(reason = ?why, "the connection to the broker ended");
+                        return Ended::Down;
+                    }
+                    Some(_) => {}
+                    None => return Ended::Down,
+                },
+                _ = ack.tick() => {
+                    for (id, site) in &mut sites {
+                        if let Err(e) = self.ack(id, site, &handle).await {
+                            warn!(site = %id, "can't sync the record file: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acts on one message from a site.
+    async fn heard(
+        &self,
+        heard: Heard,
+        bytes: u64,
+        handle: &Handle,
+        sites: &mut HashMap<Id, Site>,
+    ) {
+        match heard {
+            Heard::Birth {
+                node,
+                bd_seq,
+                birth,
+            } => {
+                info!(
+                    site = %node,
+                    bd_seq,
+                    boot_nonce = birth.boot_nonce,
+                    last_lease_sequence = ?birth.last_lease_sequence,
+                    acked = ?birth.acked,
+                    "birth"
+                );
+                // A rebirth or a new connection: the old birth's leases stop.
+                sites.remove(&node);
+                let site = self.born(&node, &birth, bytes, handle);
+                sites.insert(node, site);
+            }
+            Heard::Data { node, record } => {
+                if let Some(site) = sites.get_mut(&node) {
+                    self.record(&node, site, record, bytes);
+                }
+            }
+            Heard::Death { node, bd_seq } => {
+                info!(site = %node, bd_seq, "death");
+                if let Some(mut site) = sites.remove(&node) {
+                    site.leases.abort();
+                    let through = self.through(&node, &site);
+                    site.counts.lease_bytes += site.lease_bytes.swap(0, Ordering::Relaxed);
+                    site.counts.log(node.as_str(), through, site.born.elapsed());
+                }
+            }
+            Heard::Rebirth { node, why } => {
+                warn!(site = %node, ?why, "lost track of the site: asking for a new birth");
+                sites.remove(&node);
+                let _ = handle
+                    .publish(
+                        &self.ncmd_topic(&node),
+                        &metrics::rebirth_command().encode(),
+                        QoS::AtLeastOnce,
+                        false,
+                    )
+                    .await;
+            }
+            Heard::Ignored(Ignored::StillNotBorn(_)) => {}
+            Heard::Ignored(why) => warn!(?why, "skipped a message"),
+        }
+    }
+
+    /// A site just born: its leases start.
+    fn born(&self, node: &Id, birth: &Birth, bytes: u64, handle: &Handle) -> Site {
+        let lease_bytes = Arc::new(AtomicU64::new(0));
+        let leases = tokio::spawn(lease(
+            handle.clone(),
+            self.ncmd_topic(node),
+            node.to_string(),
+            *birth,
+            self.duration_ms,
+            self.offers.clone(),
+            Arc::clone(&lease_bytes),
+        ));
+        Site {
+            stream: None,
+            acked: None,
+            lost_seen: 0,
+            counts: Counts {
+                other_bytes: bytes,
+                ..Counts::default()
+            },
+            born: tokio::time::Instant::now(),
+            lease_bytes,
+            leases,
+        }
+    }
+
+    /// Keeps one record, if it's the next of the site's stream.
+    fn record(&self, node: &Id, site: &mut Site, record: Telemetry, bytes: u64) {
+        let counts = &mut site.counts;
+        let stream = *site.stream.get_or_insert(record.stream);
+        if record.stream != stream {
+            counts.other_bytes += bytes;
+            warn!(site = %node, stream = record.stream, "skipped a record from another stream");
+            return;
+        }
+        if record.replay {
+            counts.replay_bytes += bytes;
+        } else {
+            counts.live += 1;
+            counts.live_bytes += bytes;
+        }
+        if record.lost > site.lost_seen {
+            warn!(site = %node, lost = record.lost, "the site has lost samples");
+            site.lost_seen = record.lost;
+        }
+        let kept = Record {
+            site: node.to_string(),
+            stream,
+            sequence: record.sequence,
+            replay: record.replay,
+            lost: record.lost,
+            sample: record.sample,
+        };
+        let stored = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store(&kept);
+        counts.replays += u32::from(record.replay);
+        counts.lost = site.lost_seen;
+        match stored {
+            Ok(Stored::New) => {
+                counts.new += 1;
+                counts.last = Some(record.sample);
+            }
+            Ok(Stored::Duplicate) => counts.duplicates += 1,
+            Ok(Stored::Gap) => {
+                warn!(site = %node, sequence = record.sequence, "dropped a record past a gap")
+            }
+            Err(e) => warn!(site = %node, "can't keep a record: {e}"),
+        }
+    }
+
+    fn through(&self, node: &Id, site: &Site) -> Option<u64> {
+        let stream = site.stream?;
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .through(node.as_str(), stream)
+    }
+
+    /// Acknowledges what's kept of the site's stream, once it's on disk, and
+    /// logs the summary.
+    async fn ack(&self, node: &Id, site: &mut Site, handle: &Handle) -> io::Result<()> {
+        let through = self.through(node, site);
+        if through > site.acked
+            && let Some(through) = through
+        {
+            // On disk before it's acknowledged, as in the JSON-lines mode.
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sync()?;
+            let topic = self.ncmd_topic(node);
+            let payload = metrics::ack_command(through).encode();
+            if handle
+                .publish(&topic, &payload, QoS::AtLeastOnce, false)
+                .await
+                .is_ok()
+            {
+                site.counts.ack_bytes += (topic.len() + payload.len()) as u64;
+                site.acked = Some(through);
+            }
+        }
+        site.counts.lease_bytes += site.lease_bytes.swap(0, Ordering::Relaxed);
+        site.counts.log(node.as_str(), through, site.born.elapsed());
+        Ok(())
+    }
+}
+
+/// Leases one born site until its task is stopped: at once, then three
+/// times per duration, and at once again whenever the setpoints change.
+async fn lease(
+    handle: Handle,
+    topic: String,
+    site: String,
+    birth: Birth,
+    duration_ms: u32,
+    mut offers: watch::Receiver<Offer>,
+    bytes: Arc<AtomicU64>,
+) {
+    let mut sequence = match birth.last_lease_sequence {
+        Some(last) => match last.checked_add(1) {
+            Some(next) => next,
+            None => {
+                warn!(site, "lease sequence numbers ran out");
+                return;
+            }
+        },
+        None => 1,
+    };
+    let boot_nonce = birth.boot_nonce;
+    let mut renew = tokio::time::interval(Duration::from_millis(u64::from(duration_ms / 3)));
+    renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = renew.tick() => {
+                let offer = *offers.borrow_and_update();
+                let lease = Lease {
+                    issuer: ISSUER,
+                    boot_nonce,
+                    sequence,
+                    setpoint_w: offer.setpoint_w,
+                    setpoint_var: offer.setpoint_var,
+                    duration_ms,
+                };
+                // Logged before it's sent, as in the JSON-lines mode, for
+                // the outage drill.
+                let sent_ms = unix_ms();
+                info!(
+                    site,
+                    boot_nonce,
+                    sequence,
+                    sent_ms,
+                    setpoint_w = offer.setpoint_w,
+                    setpoint_var = offer.setpoint_var,
+                    "sending a lease"
+                );
+                let payload = metrics::lease_command(&lease).encode();
+                if handle.publish(&topic, &payload, QoS::AtLeastOnce, false).await.is_err() {
+                    // The connection has gone; its end is on its way.
+                    return;
+                }
+                bytes.fetch_add((topic.len() + payload.len()) as u64, Ordering::Relaxed);
+                let Some(next) = sequence.checked_add(1) else {
+                    warn!(site, "lease sequence numbers ran out");
+                    return;
+                };
+                sequence = next;
+            }
+            // New setpoints: a fresh lease now. If nothing can change them
+            // any more, this branch is off and renewals carry on.
+            Ok(()) = offers.changed() => renew.reset_immediately(),
+        }
+    }
+}
+
+/// Against the bench's broker: certificates from `scripts/make-certs.sh` in a
+/// temporary directory, and mosquitto run by `scripts/broker.sh` on a free
+/// loopback port, with the test playing a site through `governor_sparkplug`'s
+/// own session, as the gateway does. They need mosquitto and openssl, and
+/// say so if either is missing. Real time passes, as it must with a real
+/// broker, but nothing sleeps: each step waits for what the broker delivers,
+/// up to `NEVER`.
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::AtomicU32;
+
+    use governor_mqtt::client::Config as MqttConfig;
+    use governor_sparkplug::session::{Action, Config, Event, Message, QoS as SessionQoS, Session};
+    use governor_uplink::Sample;
+
+    use super::*;
+    use crate::commands::Desk;
+    use crate::setpoints::Held;
+
+    const NEVER: Duration = Duration::from_secs(10);
+    const NONCE: u64 = 77;
+    const STREAM: u64 = 9;
+
+    fn script(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts")
+            .join(name)
+    }
+
+    fn id(s: &str) -> Id {
+        Id::new(s).unwrap()
+    }
+
+    /// Certificates for the site and the host, and the broker, removed and
+    /// stopped when dropped.
+    struct Bench {
+        dir: PathBuf,
+        broker: Child,
+        address: SocketAddr,
+    }
+
+    impl Bench {
+        fn start() -> Self {
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "governor-upstream-sparkplug-{}-{}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let made = Command::new(script("make-certs.sh"))
+                .arg(&dir)
+                .output()
+                .expect("scripts/make-certs.sh wouldn't run");
+            assert!(
+                made.status.success(),
+                "make-certs.sh failed (it needs openssl: sudo apt install openssl): {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .unwrap()
+                .port();
+            let broker = Command::new(script("broker.sh"))
+                .arg(&dir)
+                .arg(port.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join("broker.log")).unwrap())
+                .spawn()
+                .expect("scripts/broker.sh wouldn't run");
+            let mut bench = Self {
+                dir,
+                broker,
+                address: SocketAddr::from(([127, 0, 0, 1], port)),
+            };
+            let started = std::time::Instant::now();
+            while std::net::TcpStream::connect(bench.address).is_err() {
+                if let Ok(Some(status)) = bench.broker.try_wait() {
+                    panic!(
+                        "the broker stopped ({status}); it needs mosquitto: sudo apt install \
+                         mosquitto, then sudo systemctl disable --now mosquitto\n{}",
+                        bench.log()
+                    );
+                }
+                assert!(started.elapsed() < NEVER, "no broker:\n{}", bench.log());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            bench
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("broker.log")).unwrap_or_default()
+        }
+
+        fn tls(&self, client: &str) -> Arc<ClientConfig> {
+            tls::client_config_from_files(
+                &self.dir.join("ca.crt"),
+                &self.dir.join(format!("{client}.crt")),
+                &self.dir.join(format!("{client}.key")),
+            )
+            .unwrap()
+        }
+
+        /// The host, leasing for `duration_ms` with the setpoints `offers`
+        /// gives, and the ends the test keeps: its record keeping and its
+        /// stop switch.
+        fn host(&self, duration_ms: u32, offers: watch::Receiver<Offer>) -> Running {
+            let streams = Arc::new(Mutex::new(Streams::default()));
+            let (stop, stopping) = watch::channel(false);
+            let host = Host {
+                options: Options {
+                    broker: self.address,
+                    group: id("bench"),
+                    host_id: id("host"),
+                },
+                tls: self.tls("host"),
+                duration_ms,
+                offers,
+                streams: Arc::clone(&streams),
+                stop: stopping,
+            };
+            Running {
+                streams,
+                stop,
+                task: tokio::spawn(host.run()),
+            }
+        }
+
+        /// A site, connected and born once the host's STATE says online.
+        async fn site(&self, last_lease_sequence: Option<u32>) -> TestSite {
+            let mut session = Session::new(
+                Config {
+                    group: id("bench"),
+                    edge_node: id("bench-1"),
+                    primary_host: Some(id("host")),
+                    boot_nonce: NONCE,
+                },
+                0,
+            );
+            session.set_last_lease_sequence(last_lease_sequence);
+            let will = session
+                .handle(unix_ms(), Event::Connect)
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::Connect { will } => Some(will),
+                    _ => None,
+                })
+                .unwrap();
+            let stream = tls::connect(self.address, "127.0.0.1", self.tls("bench-1"))
+                .await
+                .unwrap();
+            let mut config = MqttConfig::new("bench-bench-1");
+            config.will = Some(Will {
+                topic: will.topic,
+                message: will.payload,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+            });
+            let (handle, events) = connection::spawn(config, stream, mqtt_clock()).unwrap();
+            let mut site = TestSite {
+                session,
+                handle,
+                events,
+            };
+            while !site.session.is_born() {
+                site.pump().await;
+            }
+            site
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = self.broker.kill();
+            let _ = self.broker.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct Running {
+        streams: Arc<Mutex<Streams>>,
+        stop: watch::Sender<bool>,
+        task: JoinHandle<()>,
+    }
+
+    /// A site played through the session, as the gateway's uplink plays it.
+    struct TestSite {
+        session: Session,
+        handle: Handle,
+        events: mpsc::UnboundedReceiver<MqttEvent>,
+    }
+
+    impl TestSite {
+        /// Hands the session the next thing from the broker, does the
+        /// subscriptions, publishes and disconnects it asks for, and returns
+        /// the rest of its actions.
+        async fn pump(&mut self) -> Vec<Action> {
+            let event = tokio::time::timeout(NEVER, self.events.recv())
+                .await
+                .expect("nothing from the broker in time")
+                .expect("the site's connection ended");
+            let actions = match event {
+                MqttEvent::Connected => self.session.handle(unix_ms(), Event::Connected),
+                MqttEvent::Message(publish) => self.session.handle(
+                    unix_ms(),
+                    Event::Received {
+                        topic: &publish.topic,
+                        payload: &publish.payload,
+                    },
+                ),
+                MqttEvent::Closed(why) => panic!("the site's connection closed: {why:?}"),
+                _ => Vec::new(),
+            };
+            self.act(actions).await
+        }
+
+        async fn act(&mut self, actions: Vec<Action>) -> Vec<Action> {
+            let mut rest = Vec::new();
+            for action in actions {
+                match action {
+                    Action::Subscribe { topic, qos } => {
+                        let qos = match qos {
+                            SessionQoS::AtMostOnce => QoS::AtMostOnce,
+                            SessionQoS::AtLeastOnce => QoS::AtLeastOnce,
+                        };
+                        self.handle.subscribe(&[(&topic, qos)]).await.unwrap();
+                    }
+                    Action::Publish(Message {
+                        topic,
+                        payload,
+                        retain,
+                        ..
+                    }) => {
+                        self.handle
+                            .publish(&topic, &payload, QoS::AtMostOnce, retain)
+                            .await
+                            .unwrap();
+                    }
+                    Action::Disconnect => self.handle.disconnect().await,
+                    other => rest.push(other),
+                }
+            }
+            rest
+        }
+
+        /// The next lease the host sends.
+        async fn lease(&mut self) -> metrics::Lease {
+            loop {
+                for action in self.pump().await {
+                    if let Action::Lease(lease) = action {
+                        return lease;
+                    }
+                }
+            }
+        }
+
+        /// Waits for the next of the session's own actions that `want`
+        /// picks out, doing the ones it asks of the connection on the way.
+        async fn until<T>(&mut self, want: impl Fn(&Action) -> Option<T>) -> T {
+            loop {
+                for action in self.pump().await {
+                    if let Some(found) = want(&action) {
+                        return found;
+                    }
+                }
+            }
+        }
+
+        async fn send(&mut self, sequence: u64, replay: bool) {
+            let record = Telemetry {
+                stream: STREAM,
+                sequence,
+                replay,
+                lost: 0,
+                sample: sample(sequence),
+            };
+            let actions = self.session.handle(unix_ms(), Event::Send(&record));
+            self.act(actions).await;
+        }
+    }
+
+    fn sample(sequence: u64) -> Sample {
+        Sample {
+            time_ms: 1_764_500_000_000 + sequence,
+            output_w: 3000,
+            output_var: 1500,
+            soc_permille: 500,
+            lease_w: Some(3000),
+            lease_var: Some(1500),
+        }
+    }
+
+    fn fixed(setpoint_w: i32, setpoint_var: i32) -> watch::Sender<Offer> {
+        watch::Sender::new(Offer {
+            setpoint_w,
+            setpoint_var,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_born_site_is_leased_from_above_its_last_lease_and_its_records_are_kept_and_acknowledged()
+     {
+        let bench = Bench::start();
+        let offers = fixed(3000, -1500);
+        let host = bench.host(3000, offers.subscribe());
+        let mut site = bench.site(Some(4)).await;
+
+        let lease = site.lease().await;
+        assert_eq!(
+            lease,
+            metrics::Lease {
+                issuer: ISSUER,
+                boot_nonce: NONCE,
+                sequence: 5,
+                setpoint_w: 3000,
+                setpoint_var: -1500,
+                duration_ms: 3000,
+            },
+            "above the birth's 4"
+        );
+        // Renewed a third of the duration on, under the next number.
+        assert_eq!(site.lease().await.sequence, 6);
+
+        // Records go up, one twice; each is kept once, and the ack covers
+        // them all.
+        site.send(1, false).await;
+        site.send(2, false).await;
+        site.send(2, true).await;
+        let through = site
+            .until(|action| match action {
+                Action::Ack { through } => Some(*through),
+                _ => None,
+            })
+            .await;
+        assert!(through <= 2, "acked {through}");
+        let through = if through == 2 {
+            through
+        } else {
+            site.until(|action| match action {
+                Action::Ack { through } => Some(*through),
+                _ => None,
+            })
+            .await
+        };
+        assert_eq!(through, 2);
+        let streams = host.streams.lock().unwrap();
+        assert_eq!(streams.through("bench-1", STREAM), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_command_changes_the_next_lease_at_once() {
+        let bench = Bench::start();
+        let desk = Desk::new(Held::new(3000, 0).unwrap());
+        // Leases last a minute, so the next renewal is 20 s away, and a
+        // lease that comes within `NEVER` is the fresh one.
+        let _host = bench.host(60_000, desk.watch());
+        let mut site = bench.site(None).await;
+        let first = site.lease().await;
+        assert_eq!((first.sequence, first.setpoint_w), (1, 3000));
+
+        assert_eq!(desk.apply("real-down"), "held 2500 W, 0 var");
+        let fresh = site.lease().await;
+        assert_eq!(
+            (fresh.sequence, fresh.setpoint_w, fresh.setpoint_var),
+            (2, 2500, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_site_whose_messages_come_out_of_order_is_asked_to_be_born_again() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(Some(10)).await;
+        assert_eq!(site.lease().await.sequence, 11);
+
+        // An NDATA that skips a seq, published past the session.
+        let mut skipped = metrics::data(
+            unix_ms(),
+            5,
+            &Telemetry {
+                stream: STREAM,
+                sequence: 1,
+                replay: false,
+                lost: 0,
+                sample: sample(1),
+            },
+        );
+        skipped.seq = Some(5);
+        site.handle
+            .publish(
+                "spBv1.0/bench/NDATA/bench-1",
+                &skipped.encode(),
+                QoS::AtMostOnce,
+                false,
+            )
+            .await
+            .unwrap();
+        // The host asks for a rebirth, and the session gives one: the
+        // replay it asks for comes with the new NBIRTH, and the host leases
+        // the new birth afresh.
+        site.until(|action| matches!(action, Action::ResendUnacknowledged).then_some(()))
+            .await;
+        let lease = site.lease().await;
+        assert_eq!(lease.sequence, 11, "numbered again from the new birth");
+        // Nothing from the skipped NDATA was kept.
+        assert_eq!(
+            host.streams.lock().unwrap().through("bench-1", STREAM),
+            None
+        );
+    }
+
+    /// A watcher of the host's STATE: its retained value, then each change.
+    async fn watch_state(bench: &Bench) -> (Handle, mpsc::UnboundedReceiver<MqttEvent>) {
+        let stream = tls::connect(bench.address, "127.0.0.1", bench.tls("bench-1"))
+            .await
+            .unwrap();
+        let (handle, mut events) =
+            connection::spawn(MqttConfig::new("watcher"), stream, mqtt_clock()).unwrap();
+        assert!(matches!(events.recv().await, Some(MqttEvent::Connected)));
+        handle
+            .subscribe(&[("spBv1.0/STATE/host", QoS::AtLeastOnce)])
+            .await
+            .unwrap();
+        (handle, events)
+    }
+
+    async fn next_state(events: &mut mpsc::UnboundedReceiver<MqttEvent>) -> State {
+        loop {
+            let event = tokio::time::timeout(NEVER, events.recv())
+                .await
+                .expect("no STATE in time")
+                .expect("the watcher's connection ended");
+            if let MqttEvent::Message(publish) = event {
+                return State::decode(&publish.payload).expect("a STATE payload");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_host_says_it_is_offline_and_its_sites_die() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        let (_watcher, mut states) = watch_state(&bench).await;
+        let online = next_state(&mut states).await;
+        assert!(online.online, "retained, and online");
+
+        host.stop.send_replace(true);
+        let offline = next_state(&mut states).await;
+        assert_eq!(
+            offline,
+            State {
+                online: false,
+                timestamp: online.timestamp
+            }
+        );
+        tokio::time::timeout(NEVER, host.task)
+            .await
+            .expect("the host didn't stop")
+            .unwrap();
+        // The site takes it, publishes its NDEATH and disconnects.
+        while site.session.is_born() {
+            site.pump().await;
+        }
+        // Retained: whoever looks next sees offline.
+        let (_late, mut late) = watch_state(&bench).await;
+        assert!(!next_state(&mut late).await.online);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_dies_is_declared_offline_by_its_will_which_its_sites_take() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        // Gone without a word: no STATE, no DISCONNECT. The broker publishes
+        // the will, with the online STATE's timestamp, so the site doesn't
+        // take it for stale.
+        host.task.abort();
+        while site.session.is_born() {
+            let refused = site.pump().await;
+            assert!(
+                !refused.iter().any(|a| matches!(a, Action::Refused(_))),
+                "{refused:?}"
+            );
+        }
+        let (_watcher, mut states) = watch_state(&bench).await;
+        assert!(!next_state(&mut states).await.online);
+    }
+}

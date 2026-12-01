@@ -94,6 +94,8 @@ It isn't the product, but the drill leans on its behavior. It stores each record
 
 Its command port, when it's on, changes only what the host offers. A stray or repeated command moves one setpoint by one step, and the opposite command undoes it unless a limit cut it. A command past a limit or the rating is refused and sends no lease, and a line that isn't a command is refused the same way. The port listens only on a loopback address, and a line over 64 bytes ends the connection. However the setpoints move, the site still gets them only as leases, held to its own limits and ramp, and when the host stops, the last lease lapses as before. Shown by the stepping property and the tests in `setpoints.rs` and `commands.rs` (upstream), and by `a_command_changes_the_next_lease_at_once` (upstream).
 
+With `--uplink sparkplug` it does the same over the broker, as the sites' primary host, and leans on Sparkplug's own signals besides. Its will is its STATE, offline and retained, with the timestamp of the online STATE it publishes after subscribing, so a host that dies without a word is still declared offline and its sites don't take the will for stale; on Ctrl-C it publishes the offline STATE itself before leaving. A site's NDEATH stops its leases, but only the NDEATH with the bdSeq of the site's latest NBIRTH, so a late will from an older connection leaves a newer birth alone. An NDATA out of order, or from a site it hasn't seen born, is dropped, and the site is asked once for a new NBIRTH, after which it sends everything unacknowledged again. If the broker goes, it connects again every second, forgets every site, and leases each again from its next NBIRTH. Shown by the five tests in the host's `sparkplug.rs` and the property in `crates/sparkplug/tests/properties.rs`. Its Ctrl-C path in `main.rs` isn't tested.
+
 ## The decoder input's adapter
 
 `governor_input` only ever sends the host's four step commands, so whatever goes wrong here costs at most a step each time the filter fires, and the host's ranges, the site's limits and the leases hold as they always do.
@@ -127,6 +129,6 @@ Its command port, when it's on, changes only what the host offers. A stray or re
 ## Not handled yet
 
 - Downsampling before the store fills, the plan's policy for long outages; today, new samples are lost, and counted, once it's full.
-- A real host's side: its database, TLS, and Sparkplug B's STATE topic (milestone 4b).
+- A real host's side: its database. The stand-in host has TLS and Sparkplug B's STATE topic in its Sparkplug mode, but it isn't a real host.
 - A link that's slow or lossy rather than down: the drill only cuts it (netem profiles are planned).
 - Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC (milestone 3b) and the node (milestone 5).

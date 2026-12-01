@@ -2,16 +2,22 @@
 //! the outage drill. Simulated: it gives every site that connects the same
 //! lease, keeps their telemetry, and does nothing else.
 //!
-//!     cargo run -p governor_upstream -- [--listen ADDRESS] [--setpoint WATTS]
-//!         [--reactive VARS] [--duration MS] [--record PATH] [--commands ADDRESS]
+//!     cargo run -p governor_upstream -- [--uplink json|sparkplug] [--listen ADDRESS]
+//!         [--broker ADDRESS] [--certs DIR] [--group ID] [--host-id ID]
+//!         [--setpoint WATTS] [--reactive VARS] [--duration MS] [--record PATH]
+//!         [--commands ADDRESS]
 //!     cargo run -p governor_upstream -- send COMMAND --to ADDRESS
 //!
-//! It renews each lease three times per duration, so one lost renewal doesn't
-//! cost the site its power, and it numbers leases from just above the last one
-//! the site's birth says it accepted. With --commands it also takes operator
-//! commands on a loopback address (see `commands`): each steps the setpoints
-//! it holds (see `setpoints`), and every site gets a fresh lease at once. It keeps each telemetry record once, by
-//! (site, stream, sequence), and acknowledges what it has kept once a second.
+//! Sites reach it over JSON lines on TCP (the default), or with --uplink
+//! sparkplug as Sparkplug B edge nodes through an MQTT broker, with this host
+//! as their primary host (see `sparkplug`). Either way it renews each lease
+//! three times per duration, so one lost renewal doesn't cost the site its
+//! power, and it numbers leases from just above the last one the site's birth
+//! says it accepted. With --commands it also takes operator commands on a
+//! loopback address (see `commands`): each steps the setpoints it holds (see
+//! `setpoints`), and every site gets a fresh lease at once. It keeps each
+//! telemetry record once, by (site, stream, sequence), and acknowledges what
+//! it has kept once a second.
 //! Each second it also logs a summary of what arrived, with the bytes each
 //! connection carried each way since the last summary, by kind, counted as
 //! the lines are read and written: the outage drill's bandwidth figures.
@@ -25,6 +31,7 @@
 
 mod commands;
 mod setpoints;
+mod sparkplug;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -35,6 +42,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use governor_sparkplug::topic::Id;
 use governor_uplink::{FromHost, FromSite, Receiver, Sample};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -52,11 +60,23 @@ const ISSUER: u16 = 1;
 /// How often the host acknowledges what it has stored.
 const ACK_PERIOD: Duration = Duration::from_secs(1);
 
-const USAGE: &str =
-    "usage: governor_upstream [--listen ADDRESS] [--setpoint WATTS] [--reactive VARS]
-                         [--duration MS] [--record PATH] [--commands ADDRESS]
+const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--listen ADDRESS]
+                         [--broker ADDRESS] [--certs DIR] [--group ID] [--host-id ID]
+                         [--setpoint WATTS] [--reactive VARS] [--duration MS]
+                         [--record PATH] [--commands ADDRESS]
        governor_upstream send COMMAND --to ADDRESS
-  --listen    where to wait for sites (default 127.0.0.1:7420)
+  --uplink    json, sites connect with JSON lines over TCP (the default), or
+              sparkplug, sites are Sparkplug B edge nodes, reached through a
+              broker over MQTT and TLS, with this host as their primary host
+  --listen    with --uplink json, where to wait for sites (default 127.0.0.1:7420)
+  --broker    with --uplink sparkplug, the broker's IP address and port
+              (default 127.0.0.1:8883)
+  --certs     with --uplink sparkplug, the directory scripts/make-certs.sh
+              made: ca.crt, and the host's certificate and key, named for
+              its ID (required)
+  --group     with --uplink sparkplug, the Sparkplug group (default bench)
+  --host-id   with --uplink sparkplug, this host's ID, for its STATE topic and
+              its certificate (default host)
   --setpoint  watts to offer, positive to discharge (default 3000)
   --reactive  vars to offer with them, positive to inject (default 0)
   --duration  each lease's duration in milliseconds, at least 300 (default 6000)
@@ -82,12 +102,36 @@ enum Invocation {
 
 /// What the host is to do.
 struct Options {
-    listen: String,
+    uplink: Uplink,
     offer: Offer,
     duration_ms: u32,
     record: Option<PathBuf>,
     /// The command port, if any: a loopback address.
     commands: Option<SocketAddr>,
+}
+
+/// How sites reach the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Uplink {
+    /// JSON lines over TCP, on this address.
+    Json { listen: String },
+    /// Sparkplug B through a broker, with the certificates in `certs`.
+    Sparkplug {
+        options: sparkplug::Options,
+        certs: PathBuf,
+    },
+}
+
+/// Where the sites come from, set up.
+enum Sites {
+    Json {
+        listen: String,
+        listener: TcpListener,
+    },
+    Sparkplug {
+        options: sparkplug::Options,
+        tls: Arc<rustls::ClientConfig>,
+    },
 }
 
 /// The setpoints every site's lease carries.
@@ -259,12 +303,31 @@ async fn main() -> ExitCode {
             }
         },
     };
-    let (listen, offer, duration_ms) = (options.listen, options.offer, options.duration_ms);
-    let listener = match TcpListener::bind(&listen).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            eprintln!("governor_upstream: can't listen on {listen}: {e}");
-            return ExitCode::FAILURE;
+    let (offer, duration_ms) = (options.offer, options.duration_ms);
+    // Whichever way sites reach the host, set up before anything starts, so
+    // a mistake stops it at once.
+    let sites = match options.uplink {
+        Uplink::Json { listen } => match TcpListener::bind(&listen).await {
+            Ok(listener) => Sites::Json { listen, listener },
+            Err(e) => {
+                eprintln!("governor_upstream: can't listen on {listen}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Uplink::Sparkplug { options, certs } => {
+            let file = |name: &str| certs.join(name);
+            let host = format!("{}", options.host_id);
+            match governor_mqtt::tls::client_config_from_files(
+                &file("ca.crt"),
+                &file(&format!("{host}.crt")),
+                &file(&format!("{host}.key")),
+            ) {
+                Ok(tls) => Sites::Sparkplug { options, tls },
+                Err(e) => {
+                    eprintln!("governor_upstream: --certs: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     };
     // Where every site's connection learns the setpoints. Without a command
@@ -288,6 +351,45 @@ async fn main() -> ExitCode {
             (desk.watch(), Some(desk))
         }
     };
+    let streams = Arc::new(Mutex::new(streams));
+    let (listen, listener) = match sites {
+        Sites::Json { listen, listener } => (listen, listener),
+        Sites::Sparkplug { options, tls } => {
+            info!(
+                broker = %options.broker,
+                group = options.group.as_str(),
+                host = options.host_id.as_str(),
+                setpoint_w = offer.setpoint_w,
+                setpoint_var = offer.setpoint_var,
+                duration_ms,
+                commands = desk.is_some(),
+                "the sites are Sparkplug B edge nodes"
+            );
+            let (stop, stopping) = watch::channel(false);
+            let host = sparkplug::Host {
+                options,
+                tls,
+                duration_ms,
+                offers,
+                streams,
+                stop: stopping,
+            };
+            let mut task = tokio::spawn(host.run());
+            // On Ctrl-C the host publishes its STATE offline and leaves the
+            // broker, so the sites hear at once, for at most 2 s.
+            tokio::select! {
+                _ = &mut task => {}
+                _ = tokio::signal::ctrl_c() => {
+                    stop.send_replace(true);
+                    if tokio::time::timeout(sparkplug::STOP_TIMEOUT, task).await.is_err() {
+                        warn!("couldn't leave the broker cleanly in time");
+                    }
+                }
+            }
+            drop(fixed);
+            return ExitCode::SUCCESS;
+        }
+    };
     info!(
         %listen,
         setpoint_w = offer.setpoint_w,
@@ -296,7 +398,6 @@ async fn main() -> ExitCode {
         commands = desk.is_some(),
         "waiting for sites"
     );
-    let streams = Arc::new(Mutex::new(streams));
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
@@ -575,7 +676,9 @@ impl Counts {
 /// What the arguments ask for.
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     let mut options = Options {
-        listen: String::from("127.0.0.1:7420"),
+        uplink: Uplink::Json {
+            listen: String::from("127.0.0.1:7420"),
+        },
         offer: Offer {
             setpoint_w: 3000,
             setpoint_var: 0,
@@ -585,13 +688,37 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
         commands: None,
     };
     let mut first = true;
+    let mut sparkplug = false;
+    let mut listen = None;
+    let mut broker = None;
+    let mut certs = None;
+    let mut group = None;
+    let mut host_id = None;
+    let id = |flag: &str, text: String| Id::new(&text).map_err(|e| format!("{flag}: {e}"));
     while let Some(flag) = args.next() {
         if std::mem::take(&mut first) && flag == "send" {
             return parse_send(args);
         }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--listen" => options.listen = value()?,
+            "--uplink" => {
+                sparkplug = match value()?.as_str() {
+                    "json" => false,
+                    "sparkplug" => true,
+                    other => return Err(format!("--uplink: json or sparkplug, not {other}")),
+                }
+            }
+            "--listen" => listen = Some(value()?),
+            "--broker" => {
+                let text = value()?;
+                broker = Some(
+                    text.parse::<SocketAddr>()
+                        .map_err(|e| format!("--broker: {text}: {e} (an IP address and port)"))?,
+                )
+            }
+            "--certs" => certs = Some(PathBuf::from(value()?)),
+            "--group" => group = Some(id("--group", value()?)?),
+            "--host-id" => host_id = Some(id("--host-id", value()?)?),
             "--setpoint" => {
                 options.offer.setpoint_w =
                     value()?.parse().map_err(|e| format!("--setpoint: {e}"))?
@@ -614,6 +741,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     }
     if options.duration_ms < 300 {
         return Err("--duration: at least 300 ms".into());
+    }
+    if sparkplug {
+        if listen.is_some() {
+            return Err("--listen goes with --uplink json".into());
+        }
+        options.uplink = Uplink::Sparkplug {
+            options: sparkplug::Options {
+                broker: broker.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8883))),
+                group: group.unwrap_or_else(|| Id::new("bench").unwrap()),
+                host_id: host_id.unwrap_or_else(|| Id::new("host").unwrap()),
+            },
+            certs: certs.ok_or("--uplink sparkplug needs --certs DIR")?,
+        };
+    } else if broker.is_some() || certs.is_some() || group.is_some() || host_id.is_some() {
+        return Err("--broker, --certs, --group and --host-id go with --uplink sparkplug".into());
+    } else if let Some(listen) = listen {
+        options.uplink = Uplink::Json { listen };
     }
     // Commands step the setpoints within the ranges and the rating, so they
     // have to start inside them. Without commands, the host offers whatever
@@ -1133,6 +1277,100 @@ mod tests {
         };
         let (served, ()) = tokio::join!(host, site);
         served.unwrap();
+    }
+
+    #[test]
+    fn the_uplink_is_json_lines_unless_asked_for() {
+        let json = |listen: &str| Uplink::Json {
+            listen: listen.into(),
+        };
+        assert_eq!(parsed(&[]).uplink, json("127.0.0.1:7420"));
+        assert_eq!(
+            parsed(&["--listen", "127.0.0.1:9000"]).uplink,
+            json("127.0.0.1:9000")
+        );
+        assert_eq!(
+            parsed(&["--uplink", "json", "--listen", "127.0.0.1:9000"]).uplink,
+            json("127.0.0.1:9000")
+        );
+    }
+
+    #[test]
+    fn sparkplug_takes_a_broker_certificates_a_group_and_a_host_id() {
+        let id = |s: &str| Id::new(s).unwrap();
+        assert_eq!(
+            parsed(&["--uplink", "sparkplug", "--certs", "/tmp/certs"]).uplink,
+            Uplink::Sparkplug {
+                options: sparkplug::Options {
+                    broker: "127.0.0.1:8883".parse().unwrap(),
+                    group: id("bench"),
+                    host_id: id("host"),
+                },
+                certs: "/tmp/certs".into(),
+            }
+        );
+        let options = parsed(&[
+            "--uplink",
+            "sparkplug",
+            "--broker",
+            "127.0.0.1:18883",
+            "--certs",
+            "/tmp/c",
+            "--group",
+            "plant",
+            "--host-id",
+            "scada-a",
+            "--commands",
+            "127.0.0.1:7422",
+        ]);
+        assert_eq!(
+            options.uplink,
+            Uplink::Sparkplug {
+                options: sparkplug::Options {
+                    broker: "127.0.0.1:18883".parse().unwrap(),
+                    group: id("plant"),
+                    host_id: id("scada-a"),
+                },
+                certs: "/tmp/c".into(),
+            }
+        );
+        // The command port works in both modes.
+        assert!(options.commands.is_some());
+    }
+
+    #[test]
+    fn uplink_options_that_dont_make_sense_are_refused() {
+        for bad in [
+            &["--uplink", "mqtt"][..],
+            &["--uplink", "sparkplug"],
+            &[
+                "--uplink",
+                "sparkplug",
+                "--certs",
+                "c",
+                "--listen",
+                "127.0.0.1:1",
+            ],
+            &["--certs", "c"],
+            &["--broker", "127.0.0.1:1"],
+            &["--group", "g"],
+            &["--host-id", "h"],
+            &["--uplink", "json", "--certs", "c"],
+            &[
+                "--uplink",
+                "sparkplug",
+                "--certs",
+                "c",
+                "--broker",
+                "localhost:8883",
+            ],
+            &["--uplink", "sparkplug", "--certs", "c", "--group", "a/b"],
+            &["--uplink", "sparkplug", "--certs", "c", "--group", ""],
+            &["--uplink", "sparkplug", "--certs", "c", "--host-id", "h+"],
+            &["--uplink", "sparkplug", "--certs", "c", "--host-id", "#"],
+        ] {
+            assert!(parse_args(bad).is_err(), "{bad:?} was taken");
+        }
     }
 
     #[test]
