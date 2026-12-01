@@ -17,9 +17,10 @@
 # what its birth declares.
 #
 # The class and its results are plain Python, checked outside Ignition by
-# test_steps.py. The functions below it call Ignition (system.tag, system.util)
-# and are what the buttons and the tag change scripts call: docs/ignition.md
-# says which.
+# test_scripts.py. The functions below it call Ignition (system.tag,
+# system.util) and are what the buttons and the tag change scripts call:
+# docs/ignition.md says which. test_scripts.py checks those too, against a
+# stand-in for Ignition's system module.
 
 import threading
 

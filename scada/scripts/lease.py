@@ -11,7 +11,7 @@
 # runs out on its own and the site's output ramps to 0 W and 0 var: that's
 # the site's fail-safe behavior, not something this script does.
 #
-# next_lease is plain Python, checked outside Ignition by test_lease.py. tick
+# next_lease is plain Python, checked outside Ignition by test_scripts.py. tick
 # reads and writes Ignition's tags, and runs from a gateway timer event
 # script every 500 ms (docs/ignition.md).
 
@@ -102,6 +102,10 @@ def _site(online, boot_nonce, last_accepted):
     last = None
     if last_accepted.quality.isGood() and last_accepted.value is not None:
         last = int(last_accepted.value)
+    # The gateway draws its boot nonce below 2^53 (BootNonce::from_random in
+    # crates/core/src/lease.rs), so MQTT Engine's signed 64-bit tag holds it
+    # unchanged and int() gives back exactly the nonce the site sent, never
+    # a negative one.
     return int(boot_nonce.value), last
 
 
