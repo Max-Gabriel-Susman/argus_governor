@@ -23,16 +23,20 @@ crossings, then their 96 mean-square spike-band powers, as 32-bit floats.
 The frame carries power as mean-square already, which is what save_model
 fits on.
 
-Bins: the frame's `sample` is the board's sample index when its bin closed,
-and argus_sim's fabric closes a bin every 1500 samples (50 ms), so
-consecutive frames are 1500 apart. A larger step that stays on that grid
-means frames were lost on the way (the topic is best effort), and each lost
-bin is written as `missed`, so the filter counts bins as the board made
-them. A repeated sample is dropped. A step off the grid, or back, or more
-than --max-gap-bins bins long (a restarted board or replay) is written as
---max-gap-bins missed bins: enough to make the input stale and to see out
-any waiting period. A frame with no channels, or with fewer or more than the
-model's, is a missed bin too, never a guess.
+Bins: the frame's `sample` is the bin's number. The Arty firmware's main
+loop sends each frame with argus_send_frame(bin, ...), and its comment says
+the sample on the wire is the bin number and t the bin's time at the sweep
+rate. So by default consecutive frames are 1 apart (--bin-samples 1); a
+source that numbers frames by the board's sample index instead, 1500 a bin
+in argus_sim's fabric, needs --bin-samples 1500. A larger step that stays on
+that grid means frames were lost on the way (the topic is best effort), and
+each lost bin is written as `missed`, so the filter counts bins as the board
+made them. A repeated sample is dropped. A step off the grid, or back, or
+more than --max-gap-bins bins long (a restarted board or replay) is written
+as --max-gap-bins missed bins: enough to make the input stale and to see out
+any waiting period. With the default step every step is on the grid, so a
+step back counts as a long gap, not a jump. A frame with no channels, or
+with fewer or more than the model's, is a missed bin too, never a guess.
 
 The front end has no clock of its own. If frames stop altogether it writes
 nothing, so nothing fires, and the host holds its last setpoints.
@@ -57,7 +61,7 @@ CLASSES = (0, 1, 2, 3)
 CHANNELS = 96
 WIDTH = 192
 FIELDS = {'counts': 'channels', 'power': 'power'}
-BIN_SAMPLES = 1500
+BIN_SAMPLES = 1
 MAX_GAP_BINS = 1200
 SAMPLE_WRAP = 1 << 32
 WARN_JUMPS = 5
@@ -244,7 +248,9 @@ def parse_args(argv=None):
                    help="decode_test's --save-model pickle (load only one you made)")
     p.add_argument('--topic', default=TOPIC, help=f'the frames topic (default {TOPIC})')
     p.add_argument('--bin-samples', type=int, default=BIN_SAMPLES,
-                   help=f'board samples per bin (default {BIN_SAMPLES})')
+                   help='the step in `sample` from one bin to the next (default '
+                        f'{BIN_SAMPLES}: the firmware numbers bins; 1500 if it '
+                        "carries the board's sample index)")
     p.add_argument('--max-gap-bins', type=int, default=MAX_GAP_BINS,
                    help='the most missed bins written for one gap, and the count '
                         f'written for a jump off the grid (default {MAX_GAP_BINS})')

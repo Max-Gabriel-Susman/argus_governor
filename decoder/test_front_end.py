@@ -62,6 +62,12 @@ def leaning(cls):
 
 
 def front(pipeline=None, bin_samples=1500, max_gap_bins=1200, names=None):
+    """A front end on a 1500-sample grid, unless told otherwise.
+
+    Most grid tests use 1500, the --bin-samples for a source that carries
+    the board's sample index, since a step above 1 can be left off the grid.
+    The default step of 1 has tests of its own, in Default.
+    """
     pipeline = fitted() if pipeline is None else pipeline
     _, checked_names, priors = front_end.check_model(bundle(pipeline))
     return front_end.FrontEnd(pipeline, names or checked_names, priors,
@@ -189,7 +195,7 @@ class Features(unittest.TestCase):
         for i in range(0, n, 37):
             x = front_end.features(names, list(counts[i]), list(squares[i]))
             np.testing.assert_array_equal(x[0], X[i], f'bin {i}')
-            line = f.frame(1500 * i, 96, list(counts[i]), list(squares[i]))[-1]
+            line = f.frame(i, 96, list(counts[i]), list(squares[i]))[-1]
             got = [float(v) for v in line.split()[1:]]
             self.assertEqual(got, list(pipeline.predict_proba(X[i:i + 1])[0]), f'bin {i}')
         # And the model decodes them: well above chance on its own bins.
@@ -290,6 +296,65 @@ class Gaps(unittest.TestCase):
         for bin_samples, gap in ((0, 5), (1500, 0)):
             with self.assertRaises(ValueError):
                 front_end.Bins(bin_samples, gap)
+
+
+class Default(unittest.TestCase):
+    """The default grid: each frame's `sample` is its bin's number."""
+
+    def feed(self, f, samples, cls=1):
+        channels, power = leaning(cls)
+        return [f.frame(s, 96, channels, power) for s in samples]
+
+    def default_front(self):
+        pipeline = fitted()
+        _, names, priors = front_end.check_model(bundle(pipeline))
+        return front_end.FrontEnd(pipeline, names, priors, front_end.Bins())
+
+    def test_by_default_a_bin_is_one_step_in_the_frames_sample(self):
+        self.assertEqual(front_end.Bins().bin_samples, 1)
+        self.assertEqual(front_end.parse_args(['--model', 'm']).bin_samples, 1)
+
+    def test_by_default_consecutive_bin_numbers_are_consecutive_bins(self):
+        # argus_bringup's healthy log shows `sample=209 t=10.446`: bin 209.
+        f = self.default_front()
+        out = self.feed(f, [209, 210, 211, 212])
+        self.assertEqual([kinds(o) for o in out], [['frame']] * 4)
+        self.assertEqual((f.frames, f.missed, f.bins.jumps), (4, 0, 0))
+
+    def test_by_default_a_skipped_bin_number_is_a_missed_bin(self):
+        f = self.default_front()
+        out = self.feed(f, [209, 210, 213, 214])
+        self.assertEqual([kinds(o) for o in out],
+                         [['frame'], ['frame'], ['missed', 'missed', 'frame'], ['frame']])
+        self.assertEqual((f.frames, f.missed, f.bins.jumps), (4, 2, 0))
+
+    def test_by_default_a_repeated_bin_number_is_dropped(self):
+        f = self.default_front()
+        out = self.feed(f, [209, 210, 210, 211])
+        self.assertEqual([kinds(o) for o in out], [['frame'], ['frame'], [], ['frame']])
+        self.assertEqual(f.repeated, 1)
+
+    def test_by_default_a_restarted_board_writes_the_longest_gap(self):
+        # Every step is on a grid of 1, so the step back reads as a gap
+        # longer than the longest, and is written as the longest.
+        f = self.default_front()
+        out = self.feed(f, [5000, 5001, 3, 4])
+        self.assertEqual([kinds(o) for o in out],
+                         [['frame'], ['frame'], ['missed'] * 1200 + ['frame'], ['frame']])
+        self.assertEqual(f.missed, 1200)
+
+    def test_by_default_bin_numbers_wrap_at_32_bits_without_a_gap(self):
+        f = self.default_front()
+        out = self.feed(f, [(1 << 32) - 2, (1 << 32) - 1, 0, 1])
+        self.assertEqual([kinds(o) for o in out], [['frame']] * 4)
+        self.assertEqual((f.missed, f.bins.jumps), (0, 0))
+
+    def test_by_default_a_gap_is_written_whole_up_to_the_longest(self):
+        f = self.default_front()
+        out = self.feed(f, [0, 1200, 1201, 2403])
+        self.assertEqual([kinds(o) for o in out],
+                         [['frame'], ['missed'] * 1199 + ['frame'], ['frame'],
+                          ['missed'] * 1200 + ['frame']])
 
 
 class Adapter(unittest.TestCase):
