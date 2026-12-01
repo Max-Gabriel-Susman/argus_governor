@@ -1,4 +1,4 @@
-//! The Sparkplug B uplink (`--uplink sparkplug`): the gateway as an edge
+//! The Sparkplug B uplink, the gateway's default: the gateway as an edge
 //! node, over MQTT and TLS to a broker, with the primary host on the far
 //! side of it. `governor_sparkplug`'s session makes every decision; this
 //! module does the I/O it asks for:

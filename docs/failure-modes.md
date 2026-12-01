@@ -11,6 +11,8 @@ The drill checks both from the host's side: the output from the samples in the h
 
 ## The link
 
+The JSON-lines link, which the gateway runs with `--uplink json`.
+
 | Failure | Noticed by | What the gateway does | Shown by |
 | --- | --- | --- | --- |
 | The host stops, or the connection drops | the read ends, or connecting fails | Connects again every 1 to 2 s (1 s plus up to 1 s of jitter) and logs the outage once. Keeps recording samples. With no renewals the lease lapses within its duration, 6 s on the bench, and the output ramps to 0 W | drill, phase 1 |
@@ -26,7 +28,7 @@ The drill checks both from the host's side: the output from the samples in the h
 
 ## The Sparkplug uplink
 
-With `--uplink sparkplug`, the link above is replaced by MQTT over TLS through a broker, and the primary host's STATE takes the place of its acknowledgments as the sign it's there. "Drill over Sparkplug" means `scripts/outage-drill.sh --sparkplug`: phases 1 to 4 and checks 1 and 2 with both programs in their Sparkplug modes, plus check 4 (the host hears each NBIRTH before any data, and a killed gateway's will) and check 5 (replays flagged `is_historical`, with the times their samples were taken). `scripts/sparkplug-e2e.sh` runs the real gateway and the stand-in host together over it without failures, beyond each one leaving on Ctrl-C.
+The gateway's default uplink. In place of the link above it runs MQTT over TLS through a broker, and the primary host's STATE takes the place of its acknowledgments as the sign it's there. "Drill over Sparkplug" means `scripts/outage-drill.sh --sparkplug`: phases 1 to 4 and checks 1 and 2 with both programs in their Sparkplug modes, plus check 4 (the host hears each NBIRTH before any data, and a killed gateway's will) and check 5 (replays flagged `is_historical`, with the times their samples were taken). `scripts/sparkplug-e2e.sh` runs the real gateway and the stand-in host together over it without failures, beyond each one leaving on Ctrl-C.
 
 | Failure | Noticed by | What the gateway does | Shown by |
 | --- | --- | --- | --- |
@@ -35,6 +37,7 @@ With `--uplink sparkplug`, the link above is replaced by MQTT over TLS through a
 | The host hangs but its connection stays up, so its STATE still says online | nothing at the site | Keeps publishing; records stay in the store until acknowledged. The host stops renewing, so the lease lapses, which is the fail-safe behavior. There's no acknowledgment timeout as on the JSON-lines link. If the host's process is stopped, the broker gives up on it once it has been quiet for one and a half keepalives (7.5 s) and publishes its will, and the row above takes over | drill over Sparkplug, phase 2: the host frozen with SIGSTOP; on the bench the lease (6 s) runs out before the broker gives up on the host, and check 1 holds the output to its promise. A host that hangs while its MQTT task still answers pings isn't drilled |
 | The gateway is killed (`kill -9`) while it's born | the broker, as the connection closes | Nothing: the broker publishes the gateway's will, the NDEATH with the bdSeq of its NBIRTH. The restarted gateway is born again (bdSeq starts at 0 with each start) and sends what's left in the store as replays | drill over Sparkplug, phase 4, with checks 2, 4 and 5 |
 | A lease or command before the site is born, or part of a lease | the session | Refuses it, and logs it | the session's tests (sparkplug) |
+| No certificates named: `--certs` left out, as on a command line written when JSON lines were the default | reading the command line | Doesn't start, and says to add `--certs DIR` or `--uplink json`; `--upstream` without `--uplink json` is refused the same way, rather than quietly choosing a link | `a_command_line_from_before_sparkplug_was_the_default_is_refused_saying_why` (gateway) |
 | The certificates are missing or don't fit | reading them at the start | Doesn't start | `a_missing_file_is_named_in_the_error`, `a_key_that_isnt_the_certificates_is_refused` (mqtt) |
 | The broker's certificate isn't from our authority, or the site's isn't | the TLS handshake | Refuses that broker and tries again; the bench's broker refuses a site it doesn't trust | `a_broker_with_a_certificate_from_another_authority_is_refused`, `a_client_certificate_from_another_authority_is_refused` (mqtt) |
 | The gateway is stopped with Ctrl-C | the signal | Publishes its NDEATH and disconnects, for at most 2 s, so the host hears at once | `once_the_host_is_online_the_site_is_born_takes_a_lease_and_acks_empty_its_store` (gateway) covers the uplink's side; `scripts/sparkplug-e2e.sh` sends the real gateway SIGINT and checks that it exits 0, that the host hears the NDEATH, and that the broker logs a clean disconnect |

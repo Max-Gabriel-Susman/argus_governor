@@ -4,7 +4,7 @@ Planned. Nothing on this page has been run. The files are in `scada/`, written t
 
 Ignition Maker Edition takes the stand-in host's place as the primary host: it leases the site its setpoints as Sparkplug B NCMDs, takes the four step commands from buttons on a Perspective view and from the decoder adapter, and shows the site's telemetry with alarms. The site doesn't change: it still takes nothing but leases, and every protective limit stays in force at the site whatever Ignition sends.
 
-It also needs things that aren't in the repository yet. The gateway's Sparkplug uplink and the stand-in host's Sparkplug mode come with the next Sparkplug step (`scripts/make-certs.sh` and the plain broker's config are in already), and the decoder adapter's Sparkplug mode after that (the Status table in the README says where they stand). The steps below name each one where it's needed.
+The gateway's Sparkplug uplink, its default, is in, with `scripts/make-certs.sh` and the plain broker's config, and the stand-in host's Sparkplug mode, which plays the same part as Ignition in the tests and the drill. The decoder adapter's Sparkplug mode isn't in yet (the Status table in the README says where it stands). The steps below say where it's needed.
 
 ## What runs where
 
@@ -70,7 +70,13 @@ In the gateway's web interface, under MQTT Engine's settings:
 
 ### 5. The site
 
-In a terminal on the workstation, start the gateway as a Sparkplug edge node against the broker, with `bench` as its group, `bench-1` as its edge node and `ignition` as its primary host. (The gateway's `--uplink sparkplug` and its options come with the next Sparkplug step; the README will have the command.) Once it's born, MQTT Engine shows its metrics under `[MQTT Engine]Edge Nodes/bench/bench-1`: the `Site/` metrics from the NBIRTH, the `Lease/` metrics Ignition writes, and the `Telemetry/` metrics from each NDATA.
+In a terminal on the workstation, start the gateway as a Sparkplug edge node against the broker, with `bench` as its group, `bench-1` as its edge node and `ignition` as its primary host. The group and the edge node are its defaults, so only the primary host needs saying:
+
+```bash
+cargo run -p governor_gateway -- --certs ~/governor-certs --primary-host ignition
+```
+
+Once it's born, MQTT Engine shows its metrics under `[MQTT Engine]Edge Nodes/bench/bench-1`: the `Site/` metrics from the NBIRTH, the `Lease/` metrics Ignition writes, and the `Telemetry/` metrics from each NDATA.
 
 ### 6. The held setpoints
 

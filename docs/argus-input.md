@@ -186,10 +186,10 @@ Wait until it looks the way that README's "What healthy looks like" shows: the r
 cargo run -p governor_upstream -- --commands 127.0.0.1:7422 --setpoint 0
 ```
 
-**Terminal 3, the gateway,** with its store under `target/`:
+**Terminal 3, the gateway,** on the host's JSON-lines link, with its store under `target/`:
 
 ```bash
-cargo run -p governor_gateway -- --store target/bench-telemetry.db
+cargo run -p governor_gateway -- --uplink json --store target/bench-telemetry.db
 ```
 
 Its status line should show the lease, at 0 W and 0 var. The host and the gateway come before the adapter, since a command the host can't take is dropped, not kept.

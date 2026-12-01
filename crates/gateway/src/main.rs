@@ -3,9 +3,10 @@
 //! control onto the node, it is the site controller too: it runs the core's
 //! controller against a simulated battery: by default one inside the gateway,
 //! or with `--battery modbus` the battery simulator in `sim/battery`, over
-//! Modbus TCP.
+//! Modbus TCP. It reaches the primary host over Sparkplug B through a broker
+//! unless `--uplink json` asks for the JSON-lines link.
 //!
-//!     cargo run -p governor_gateway -- [--uplink json|sparkplug] [--upstream ADDRESS]
+//!     cargo run -p governor_gateway -- [--uplink sparkplug|json] [--upstream ADDRESS]
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
 //!         [--site NAME] [--store PATH] [--capacity SAMPLES]
 //!         [--battery internal|modbus] [--modbus ADDRESS] [--profile PATH]
@@ -49,22 +50,22 @@ const PERIOD: Duration = Duration::from_millis(100);
 /// stands.
 const REPORT: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "usage: governor_gateway [--uplink json|sparkplug] [--upstream ADDRESS]
+const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstream ADDRESS]
                         [--broker ADDRESS] [--certs DIR] [--group ID]
                         [--primary-host ID] [--site NAME] [--store PATH]
                         [--capacity SAMPLES] [--battery internal|modbus]
                         [--modbus ADDRESS] [--profile PATH]
-  --uplink    json, JSON lines over TCP to the host (the default), or
-              sparkplug, Sparkplug B over MQTT and TLS through a broker
+  --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
+              (the default), or json, JSON lines over TCP to the host
   --upstream  with --uplink json, the primary host, or its stand-in
               (default 127.0.0.1:7420)
-  --broker    with --uplink sparkplug, the broker's IP address and port
+  --broker    with Sparkplug, the broker's IP address and port
               (default 127.0.0.1:8883)
-  --certs     with --uplink sparkplug, the directory scripts/make-certs.sh
-              made: ca.crt, and the site's NAME.crt and NAME.key (required)
-  --group     with --uplink sparkplug, the Sparkplug group (default bench)
-  --primary-host  with --uplink sparkplug, the host whose STATE must say
-              online before the site is born and takes leases (default host)
+  --certs     with Sparkplug, the directory scripts/make-certs.sh made:
+              ca.crt, and the site's NAME.crt and NAME.key (required)
+  --group     with Sparkplug, the Sparkplug group (default bench)
+  --primary-host  with Sparkplug, the host whose STATE must say online
+              before the site is born and takes leases (default host)
   --site      this site's name, sent in each birth, and its Sparkplug edge
               node ID (default bench-1)
   --store     the telemetry store, made if it isn't there (default telemetry.db)
@@ -469,7 +470,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     let mut modbus = false;
     let mut address = None;
     let mut profile = None;
-    let mut sparkplug = false;
+    // Sparkplug unless `--uplink json` says otherwise. `--upstream` alone
+    // doesn't choose JSON lines: it's refused, so a command line written
+    // before Sparkplug was the default fails at once, saying what to add.
+    let mut sparkplug = true;
     let mut upstream = None;
     let mut broker = None;
     let mut certs = None;
@@ -538,18 +542,24 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     }
     if sparkplug {
         if upstream.is_some() {
-            return Err("--upstream goes with --uplink json".into());
+            return Err(
+                "--upstream goes with --uplink json (the uplink is Sparkplug unless --uplink json says otherwise)"
+                    .into(),
+            );
         }
         options.uplink = UplinkOptions::Sparkplug(SparkplugOptions {
             broker: broker.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8883))),
-            certs: certs.ok_or("--uplink sparkplug needs --certs DIR")?,
+            certs: certs.ok_or(
+                "the Sparkplug uplink, the default, needs --certs DIR (or --uplink json for JSON lines)",
+            )?,
             group: group.unwrap_or_else(|| Id::new("bench").unwrap()),
             edge_node: id("--site", options.site.clone())?,
             primary_host: primary_host.unwrap_or_else(|| Id::new("host").unwrap()),
         });
     } else if broker.is_some() || certs.is_some() || group.is_some() || primary_host.is_some() {
         return Err(
-            "--broker, --certs, --group and --primary-host go with --uplink sparkplug".into(),
+            "--broker, --certs, --group and --primary-host go with the Sparkplug uplink, not --uplink json"
+                .into(),
         );
     } else if let Some(upstream) = upstream {
         options.uplink = UplinkOptions::Json { upstream };
@@ -579,11 +589,13 @@ mod tests {
 
     #[test]
     fn the_battery_is_the_one_inside_the_gateway_unless_asked_for() {
-        let o = options(&[]).unwrap().unwrap();
+        let o = options(&["--certs", "c"]).unwrap().unwrap();
         assert_eq!(o.modbus, None);
-        let o = options(&["--battery", "internal"]).unwrap().unwrap();
-        assert_eq!(o.modbus, None);
-        let o = options(&["--battery", "modbus"]).unwrap().unwrap();
+        let o = options(&["--uplink", "json", "--battery", "internal"]);
+        assert_eq!(o.unwrap().unwrap().modbus, None);
+        let o = options(&["--uplink", "json", "--battery", "modbus"])
+            .unwrap()
+            .unwrap();
         assert_eq!(
             o.modbus,
             Some(ModbusOptions {
@@ -594,6 +606,8 @@ mod tests {
         let o = options(&[
             "--profile",
             "profiles/vendor-awkward.json",
+            "--certs",
+            "c",
             "--battery",
             "modbus",
             "--modbus",
@@ -611,34 +625,59 @@ mod tests {
     }
 
     #[test]
-    fn the_uplink_is_json_lines_unless_asked_for() {
+    fn the_uplink_is_sparkplug_unless_json_lines_are_asked_for() {
+        let id = |text: &str| Id::new(text).unwrap();
+        let sparkplug = UplinkOptions::Sparkplug(SparkplugOptions {
+            broker: "127.0.0.1:8883".parse().unwrap(),
+            certs: "/tmp/certs".into(),
+            group: id("bench"),
+            edge_node: id("bench-1"),
+            primary_host: id("host"),
+        });
+        let o = options(&["--certs", "/tmp/certs"]);
+        assert_eq!(o.unwrap().unwrap().uplink, sparkplug);
+        let o = options(&["--uplink", "sparkplug", "--certs", "/tmp/certs"]);
+        assert_eq!(o.unwrap().unwrap().uplink, sparkplug);
         let json = |upstream: &str| UplinkOptions::Json {
             upstream: upstream.into(),
         };
-        assert_eq!(
-            options(&[]).unwrap().unwrap().uplink,
-            json("127.0.0.1:7420")
-        );
+        let o = options(&["--uplink", "json"]);
+        assert_eq!(o.unwrap().unwrap().uplink, json("127.0.0.1:7420"));
         let o = options(&["--uplink", "json", "--upstream", "10.0.0.2:7000"]);
         assert_eq!(o.unwrap().unwrap().uplink, json("10.0.0.2:7000"));
-        let o = options(&["--upstream", "10.0.0.2:7000"]);
+        let o = options(&["--upstream", "10.0.0.2:7000", "--uplink", "json"]);
         assert_eq!(o.unwrap().unwrap().uplink, json("10.0.0.2:7000"));
+        // The last --uplink counts, as the last of any option does.
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--uplink",
+            "sparkplug",
+            "--certs",
+            "/tmp/certs",
+        ]);
+        assert_eq!(o.unwrap().unwrap().uplink, sparkplug);
+    }
+
+    #[test]
+    fn a_command_line_from_before_sparkplug_was_the_default_is_refused_saying_why() {
+        let e = options(&[]).err().unwrap();
+        assert!(
+            e.contains("needs --certs") && e.contains("--uplink json"),
+            "{e}"
+        );
+        let e = options(&["--store", "t.db"]).err().unwrap();
+        assert!(
+            e.contains("needs --certs") && e.contains("--uplink json"),
+            "{e}"
+        );
+        let e = options(&["--upstream", "127.0.0.1:7421"]).err().unwrap();
+        assert!(e.contains("--upstream goes with --uplink json"), "{e}");
     }
 
     #[test]
     fn sparkplug_takes_a_broker_certificates_a_group_and_a_primary_host() {
         let id = |text: &str| Id::new(text).unwrap();
-        let o = options(&["--uplink", "sparkplug", "--certs", "/tmp/certs"]);
-        assert_eq!(
-            o.unwrap().unwrap().uplink,
-            UplinkOptions::Sparkplug(SparkplugOptions {
-                broker: "127.0.0.1:8883".parse().unwrap(),
-                certs: "/tmp/certs".into(),
-                group: id("bench"),
-                edge_node: id("bench-1"),
-                primary_host: id("host"),
-            })
-        );
         let o = options(&[
             "--site",
             "site-7",
@@ -683,7 +722,10 @@ mod tests {
             } else {
                 "x"
             };
-            refused(&[flag, value], "go with --uplink sparkplug");
+            refused(
+                &["--uplink", "json", flag, value],
+                "go with the Sparkplug uplink",
+            );
         }
         refused(
             &[
@@ -718,7 +760,7 @@ mod tests {
             );
         }
         // A site name Sparkplug can't take is still fine over JSON lines.
-        assert!(options(&["--site", "a/b"]).is_ok());
+        assert!(options(&["--uplink", "json", "--site", "a/b"]).is_ok());
     }
 
     #[test]

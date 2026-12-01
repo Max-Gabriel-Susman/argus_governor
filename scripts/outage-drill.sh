@@ -136,7 +136,7 @@ found=
 # and what the gateway logs once the host has heard its birth: JSON lines
 # here, and Sparkplug's once start_broker has run.
 host_uplink=(--listen "127.0.0.1:$port")
-gateway_uplink=(--upstream "127.0.0.1:$port")
+gateway_uplink=(--uplink json --upstream "127.0.0.1:$port")
 host_ready="waiting for sites"
 born="connected, birth sent"
 
@@ -335,7 +335,7 @@ slow_disk() {
     # rest of it runs at full speed.
     strace -f --seccomp-bpf -qq -o "$dir/strace.log" -e trace=fsync,fdatasync \
         -e inject=fsync,fdatasync:delay_enter=2000000 \
-        "$bin/governor_gateway" --upstream "127.0.0.1:$port" --store "$store" >>"$gateway_log" 2>&1 &
+        "$bin/governor_gateway" --uplink json --upstream "127.0.0.1:$port" --store "$store" >>"$gateway_log" 2>&1 &
     strace_pid=$!
     await "$gateway_log" "telemetry store open" 30 0
     # The gateway is strace's child. Stopping strace would leave it running.
@@ -423,7 +423,7 @@ battery_phase() {
         >>"$battery_log" 2>&1 &
     battery_pid=$!
     await "$battery_log" "listening on" 15 0
-    "$bin/governor_gateway" --upstream "127.0.0.1:$port" --store "$dir/modbus-$name.db" \
+    "$bin/governor_gateway" --uplink json --upstream "127.0.0.1:$port" --store "$dir/modbus-$name.db" \
         --battery modbus --modbus "127.0.0.1:$modbus_port" --profile "profiles/$name.json" \
         >>"$log" 2>&1 &
     gateway_pid=$!
