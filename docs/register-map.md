@@ -114,7 +114,7 @@ The trip acts through wires, not Modbus writes. On the field bus the PLC is a sl
 | State | Relay 1, the contactor | Relay 2, the enable | Leaves on | To |
 | --- | --- | --- | --- | --- |
 | 0 TRIPPED, latched: the state at power-up and after any PLC reset | open | open | the reset input's rising edge, with the heartbeat healthy and the feedback open | STARTING |
-| 1 STARTING: waits for the contactor's feedback, then a settle time | closed | open | the feedback closed for 200 ms | RUNNING |
+| 1 STARTING: waits for the contactor's feedback, then a settle time | closed | open | the feedback closed for 200 ms without a break (the 200 ms starts over whenever the feedback opens) | RUNNING |
 | | | | a stale heartbeat, or a mismatch: no feedback within 500 ms | TRIPPED |
 | 2 RUNNING | closed | closed | a stale heartbeat, or a mismatch: the feedback open for 100 ms | STOPPING |
 | 3 STOPPING: waits for the current to fall | closed | open | a fresh current reading under the low threshold, or 2 s | TRIPPED |
@@ -151,7 +151,7 @@ Modbus has no authentication: anything on the field network can write these regi
 On the bench, the Opta drives a small panel on a DIN rail. The numbers below are from the Arduino Opta datasheet and user manual and the Mean Well GST60A specification, cited in [references.md](references.md):
 
 - **Power.** A Mean Well GST60A24-P1J, 24 V at 2.5 A, into the panel through a screw-terminal DC jack. At 105 to 150% of its rated load it goes into hiccup mode, which limits a short to a few amps, well under the Opta's 10 A contacts. The Opta's reverse-polarity protection covers its inputs, not its supply, so the jack's polarity is checked with a meter before the first power-up.
-- **Fuses.** 5×20 mm slow-blow fuses in fuse terminals in the +24 V lead, right after the jack: 1 A for the Opta's own feed and 2 A for the field circuit. The supply's hiccup mode acts before either fuse would, so they serve as disconnects and branch protection, and as the external fuse the Opta's datasheet asks for on its relay outputs, which have no short-circuit protection of their own. The 0 V side is a bus of jumpered terminal blocks, not connected to earth.
+- **Fuses.** 5×20 mm slow-blow fuses in fuse terminals in the +24 V lead, right after the jack: 1 A for the Opta's own feed and 2 A for the field circuit. The fuses protect the branches and the hiccup mode protects the supply: the hiccup mode starts only at 105 to 150% of the supply's 2.5 A, so an overload on one branch that stays under that (1.5 A on the Opta's 1 A feed, say) is the fuse's to clear, and the supply never sees it as a fault. The fuses also serve as disconnects, and as the external fuse the Opta's datasheet asks for on its relay outputs, which have no short-circuit protection of their own. The 0 V side is a bus of jumpered terminal blocks, not connected to earth.
 - **Relay 1, the contactor's stand-in:** a DPDT relay module with a 24 V DC coil (about 0.9 W) and an LED. Its second pole is the feedback contact. A 1N4007 goes across its coil, band to +, so the coil's turn-off spike doesn't arc the Opta's contact; it also slows the release by a few milliseconds, which shows in any timing read through the feedback.
 - **Relay 2, the enable:** a 22 mm pilot light (24 V, 20 mA, about 0.48 W), so a trip reads as the light going out, then the relay module clicking off.
 - **Minimum load.** Each relay output must switch at least 300 mW (and at least 5 V and 5 mA), the datasheet's minimum switching load. Both loads above clear it.
