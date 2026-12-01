@@ -1168,9 +1168,10 @@ mod tests {
         assert_eq!(lease().await, (2, -1000, -550));
     }
 
-    /// Where a test's log lines go, to be read back.
+    /// Where a test's log lines go, to be read back. The Sparkplug mode's
+    /// tests use it too.
     #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
 
     impl Write for Captured {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -1185,7 +1186,7 @@ mod tests {
 
     impl Captured {
         /// The summary lines logged so far, the ones the drill reads.
-        fn summaries(&self) -> Vec<String> {
+        pub(crate) fn summaries(&self) -> Vec<String> {
             let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
             log.lines()
                 .filter(|line| line.contains("telemetry: "))
@@ -1195,7 +1196,7 @@ mod tests {
     }
 
     /// A number from a log line's `name=value` field.
-    fn field(line: &str, name: &str) -> u64 {
+    pub(crate) fn field(line: &str, name: &str) -> u64 {
         let at = line
             .find(&format!(" {name}="))
             .unwrap_or_else(|| panic!("no {name} in {line}"));

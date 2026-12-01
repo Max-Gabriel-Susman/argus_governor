@@ -760,6 +760,9 @@ mod tests {
                 session,
                 handle,
                 events,
+                published: Vec::new(),
+                leases_heard: Vec::new(),
+                acks_heard: Vec::new(),
             };
             while !site.session.is_born() {
                 site.pump().await;
@@ -787,6 +790,12 @@ mod tests {
         session: Session,
         handle: Handle,
         events: mpsc::UnboundedReceiver<MqttEvent>,
+        /// Each message the site published, as its topic's and payload's
+        /// bytes together, the way the host counts them.
+        published: Vec<u64>,
+        /// The same for each lease and each acknowledgment the site heard.
+        leases_heard: Vec<u64>,
+        acks_heard: Vec<u64>,
     }
 
     impl TestSite {
@@ -800,13 +809,24 @@ mod tests {
                 .expect("the site's connection ended");
             let actions = match event {
                 MqttEvent::Connected => self.session.handle(unix_ms(), Event::Connected),
-                MqttEvent::Message(publish) => self.session.handle(
-                    unix_ms(),
-                    Event::Received {
-                        topic: &publish.topic,
-                        payload: &publish.payload,
-                    },
-                ),
+                MqttEvent::Message(publish) => {
+                    let bytes = (publish.topic.len() + publish.payload.len()) as u64;
+                    let actions = self.session.handle(
+                        unix_ms(),
+                        Event::Received {
+                            topic: &publish.topic,
+                            payload: &publish.payload,
+                        },
+                    );
+                    for action in &actions {
+                        match action {
+                            Action::Lease(_) => self.leases_heard.push(bytes),
+                            Action::Ack { .. } => self.acks_heard.push(bytes),
+                            _ => {}
+                        }
+                    }
+                    actions
+                }
                 MqttEvent::Closed(why) => panic!("the site's connection closed: {why:?}"),
                 _ => Vec::new(),
             };
@@ -834,6 +854,7 @@ mod tests {
                             .publish(&topic, &payload, QoS::AtMostOnce, retain)
                             .await
                             .unwrap();
+                        self.published.push((topic.len() + payload.len()) as u64);
                     }
                     Action::Disconnect => self.handle.disconnect().await,
                     other => rest.push(other),
@@ -866,15 +887,24 @@ mod tests {
         }
 
         async fn send(&mut self, sequence: u64, replay: bool) {
+            self.send_from(STREAM, sequence, replay).await;
+        }
+
+        /// Sends one record of `stream`, and returns the bytes the host
+        /// counts for it.
+        async fn send_from(&mut self, stream: u64, sequence: u64, replay: bool) -> u64 {
             let record = Telemetry {
-                stream: STREAM,
+                stream,
                 sequence,
                 replay,
                 lost: 0,
                 sample: sample(sequence),
             };
             let actions = self.session.handle(unix_ms(), Event::Send(&record));
+            let before = self.published.len();
             self.act(actions).await;
+            assert_eq!(self.published.len(), before + 1, "one NDATA a record");
+            self.published[before]
         }
     }
 
@@ -1225,6 +1255,64 @@ mod tests {
         assert_eq!(through, 2);
         let streams = host.streams.lock().unwrap();
         assert_eq!(streams.through("bench-1", STREAM), Some(2));
+    }
+
+    /// What the outage drill's bandwidth figures over Sparkplug come from:
+    /// each message's topic and payload, by kind, each way. Real time
+    /// passes, so where the host's once-a-second summaries fall among the
+    /// records isn't fixed; the test adds every field up over all of them.
+    #[tokio::test]
+    async fn the_summaries_count_each_messages_topic_and_payload_bytes_by_kind() {
+        use crate::tests::{Captured, field};
+
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let bench = Bench::start();
+        let offers = fixed(3000, 1500);
+        // One lease, at the birth: the next would be 20 s away.
+        let _host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        assert_eq!(site.published.len(), 1, "the NBIRTH alone");
+        let birth = site.published[0];
+        site.lease().await;
+
+        let live_1 = site.send_from(STREAM, 1, false).await;
+        let replay_1 = site.send_from(STREAM, 1, true).await;
+        let elsewhere = site.send_from(STREAM + 1, 1, false).await;
+        let live_2 = site.send_from(STREAM, 2, false).await;
+        // The summary that goes with an acknowledgment is logged before
+        // the acknowledgment can reach the site.
+        site.until(|action| match action {
+            Action::Ack { through: 2 } => Some(()),
+            _ => None,
+        })
+        .await;
+        // One more record, acknowledged at a later summary, so the counts
+        // must start afresh after each line, the lease's bytes included.
+        let live_3 = site.send_from(STREAM, 3, false).await;
+        site.until(|action| match action {
+            Action::Ack { through: 3 } => Some(()),
+            _ => None,
+        })
+        .await;
+
+        let summaries = log.summaries();
+        assert!(summaries.len() >= 2, "{summaries:#?}");
+        let total = |name: &str| -> u64 { summaries.iter().map(|line| field(line, name)).sum() };
+        assert_eq!(total("live"), 3, "the other stream's record isn't live");
+        assert_eq!(total("live_bytes"), live_1 + live_2 + live_3);
+        assert_eq!(total("replay_bytes"), replay_1);
+        assert_eq!(total("other_bytes"), birth + elsewhere);
+        assert_eq!(site.leases_heard.len(), 1);
+        assert_eq!(total("lease_bytes"), site.leases_heard[0]);
+        assert!(!site.acks_heard.is_empty());
+        assert_eq!(total("ack_bytes"), site.acks_heard.iter().sum::<u64>());
     }
 
     #[tokio::test]

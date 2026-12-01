@@ -54,7 +54,8 @@
 #      --sparkplug): the same four outages through the bench's broker, the
 #      same two promises, and from the host's side, each birth heard before
 #      any data, a killed gateway's will, and replays flagged is_historical
-#      with their original times.
+#      with their original times; and the link's bandwidth measured over
+#      Sparkplug too.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, mosquitto (with its system service

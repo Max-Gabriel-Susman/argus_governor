@@ -50,8 +50,8 @@
 # for the watts and 2.75 s for the vars on the bench). It needs the venv
 # .venv/ with pymodbus, which scripts/ci.sh makes.
 #
-# It also measures the link's bandwidth, from the bytes the host counts at
-# its socket and logs once a second: in steady state, over 20 s at full
+# It also measures the link's bandwidth, from the bytes the host counts as
+# they go through its socket and logs once a second: in steady state, over 20 s at full
 # output before phase 1, and per replayed record, over every replay in the
 # drill. Those are figures, not checks: the drill fails on them only if it
 # couldn't measure them.
@@ -87,7 +87,9 @@
 #      not when it was sent: in sequence order, each at least a quarter of a
 #      sample period after the one before. Replays go out at up to 500 a
 #      second, so one stamped as it went would be milliseconds from the next.
-# Phase 5, check 3 and the bandwidth figures belong to the JSON-lines run
+# It measures the bandwidth too, the same way, from the host's byte counts:
+# over Sparkplug they're each message's topic and payload, not the MQTT and
+# TLS framing around them. Phase 5 and check 3 belong to the JSON-lines run
 # alone. The run's files go in target/drill-sparkplug, and the broker's log
 # with them. DRILL_BROKER_PORT is the broker's port (default 18884, beside
 # the end-to-end run's 18883). It needs mosquitto and openssl too.
@@ -139,6 +141,10 @@ host_uplink=(--listen "127.0.0.1:$port")
 gateway_uplink=(--uplink json --upstream "127.0.0.1:$port")
 host_ready="waiting for sites"
 born="connected, birth sent"
+# What the host logs when a site arrives, and what its byte counts are: the
+# steady stretch must hold no arrival, and the bandwidth line says which.
+host_arrival="site connected"
+counted="JSON lines, payload bytes counted by the host at its socket"
 
 # The bench's numbers, which check 1's bound is worked out from: the lease the
 # host offers (passed to it below), the gateway's ramp limit (`max_ramp` in
@@ -300,6 +306,8 @@ start_broker() {
     gateway_uplink=(--uplink sparkplug --broker "127.0.0.1:$broker_port" --certs "$certs")
     host_ready="connected to the broker, online"
     born="born: sending everything unacknowledged again"
+    host_arrival=" INFO birth site="
+    counted="Sparkplug B, each message's topic and payload counted by the host"
     say "the broker is up on 127.0.0.1:$broker_port"
 }
 
@@ -540,17 +548,14 @@ await "$gateway_log" "$steady" 20 0
 stream=$(sed -nE 's/.*telemetry store open .*stream=([0-9]+).*/\1/p' "$gateway_log" | head -n 1)
 say "started: the gateway is at 3000 W, on stream $stream"
 
-# The link's bytes in steady state, as the host counted them at its socket:
-# its summary lines over a stretch with no outage, the first line's bytes
-# left out since they came before the stretch began. Over JSON lines only:
-# the Sparkplug figures are still to come.
-if [[ "$sparkplug" == false ]]; then
-    say "steady: counting the link's bytes for ${steady_s} s"
-    m=$(mark "$host_log")
-    sleep "$steady_s"
-    steady_lines=$(tail -n "+$((m + 1))" "$host_log" | grep -F ' telemetry: ' || true)
-    steady_reconnects=$(tail -n "+$((m + 1))" "$host_log" | grep -c 'site connected' || true)
-fi
+# The link's bytes in steady state, as the host counted them: its summary
+# lines over a stretch with no outage, the first line's bytes left out since
+# they came before the stretch began.
+say "steady: counting the link's bytes for ${steady_s} s"
+m=$(mark "$host_log")
+sleep "$steady_s"
+steady_lines=$(tail -n "+$((m + 1))" "$host_log" | grep -F ' telemetry: ' || true)
+steady_reconnects=$(tail -n "+$((m + 1))" "$host_log" | grep -c -F "$host_arrival" || true)
 
 say "phase 1, host stopped: stopping the host"
 m=$(mark "$gateway_log")
@@ -907,13 +912,7 @@ if [[ "$sparkplug" == true ]]; then
         say "check 5, replays come back flagged, with their original times: $summary, $near too close: FAIL"
         passed=false
     fi
-    finish
-    exit 0
 fi
-
-# Check 3, worked out in phase 5.
-printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
-[[ "$check3_passed" == true ]] || passed=false
 
 # The bandwidth, measured rather than checked: it fails only if the drill
 # couldn't measure it. Each of the host's summary lines carries the bytes
@@ -923,60 +922,75 @@ printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
 # is counted in one. A field missing from a line, or one that isn't a whole
 # number, is counted in `missing` and fails the measurement, rather than
 # being added in as some number.
-fields='
-    function f(name,    i, v) {
-        for (i = 1; i <= NF; i++) {
-            if (index($i, name "=") == 1) {
-                v = substr($i, length(name) + 2)
-                if (v ~ /^[0-9]+$/) return v + 0
-                break
+bandwidth() {
+    local fields steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes
+    local steady_acks steady_ack_bytes steady_replayed steady_missing replays replay_bytes replay_missing figures
+    fields='
+        function f(name,    i, v) {
+            for (i = 1; i <= NF; i++) {
+                if (index($i, name "=") == 1) {
+                    v = substr($i, length(name) + 2)
+                    if (v ~ /^[0-9]+$/) return v + 0
+                    break
+                }
             }
-        }
-        missing++
-        return 0
-    }'
-read -r steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes steady_acks steady_ack_bytes steady_replayed steady_missing < <(
-    awk "$fields"'
-        {
-            ms = f("connected_ms")
-            if (NR > 1) {
-                live += f("live")
-                lb = f("live_bytes")
-                live_bytes += lb
-                up += lb + f("replay_bytes") + f("other_bytes")
-                b = f("lease_bytes")
-                if (b > 0) leases++
-                lease_bytes += b
-                b = f("ack_bytes")
-                if (b > 0) acks++
-                ack_bytes += b
-                replayed += f("replay_bytes")
-                span = ms - first
-            } else first = ms
-        }
-        END { printf "%d %d %d %d %d %d %d %d %d %d\n", span, live, live_bytes, up, leases, lease_bytes, acks, ack_bytes, replayed, missing }
-    ' <<<"$steady_lines"
-)
-read -r replays replay_bytes replay_missing < <(
-    grep -F ' telemetry: ' "$host_log" |
-        awk "$fields"'{ n += f("replays"); b += f("replay_bytes") } END { printf "%d %d %d\n", n, b, missing }'
-)
-if ((steady_missing == 0 && replay_missing == 0 && steady_reconnects == 0 && steady_replayed == 0 &&
-    steady_live >= steady_s * 3 / 4 && steady_ms > 0 && steady_leases > 0 && steady_acks > 0 && replays > 0)); then
-    bandwidth=$(awk -v ms="$steady_ms" -v live="$steady_live" -v live_bytes="$steady_live_bytes" -v up="$steady_up" \
-        -v leases="$steady_leases" -v lease_bytes="$steady_lease_bytes" -v acks="$steady_acks" -v ack_bytes="$steady_ack_bytes" \
-        -v replays="$replays" -v replay_bytes="$replay_bytes" 'BEGIN {
-            day = 86400000 / ms
-            down = lease_bytes + ack_bytes
-            each = replay_bytes / replays
-            printf "steady over %.1f s, %d records of %.0f bytes each up, and %d leases of %.0f bytes each and %d acknowledgments of %.0f bytes each down: ", ms / 1000, live, live_bytes / live, leases, lease_bytes / leases, acks, ack_bytes / acks
-            printf "%.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
-            printf "%d replayed records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, each, each * 86400 / 1e6
-        }')
-    say "bandwidth, JSON lines, payload bytes counted by the host at its socket: $bandwidth"
-else
-    say "bandwidth: couldn't be measured ($((steady_missing + replay_missing)) fields missing or not numbers in the host's summary lines; $steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records, $steady_leases leases and $steady_acks acknowledgments over $steady_ms ms; $replays replays in the drill): FAIL"
-    passed=false
+            missing++
+            return 0
+        }'
+    read -r steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes steady_acks steady_ack_bytes steady_replayed steady_missing < <(
+        awk "$fields"'
+            {
+                ms = f("connected_ms")
+                if (NR > 1) {
+                    live += f("live")
+                    lb = f("live_bytes")
+                    live_bytes += lb
+                    up += lb + f("replay_bytes") + f("other_bytes")
+                    b = f("lease_bytes")
+                    if (b > 0) leases++
+                    lease_bytes += b
+                    b = f("ack_bytes")
+                    if (b > 0) acks++
+                    ack_bytes += b
+                    replayed += f("replay_bytes")
+                    span = ms - first
+                } else first = ms
+            }
+            END { printf "%d %d %d %d %d %d %d %d %d %d\n", span, live, live_bytes, up, leases, lease_bytes, acks, ack_bytes, replayed, missing }
+        ' <<<"$steady_lines"
+    )
+    read -r replays replay_bytes replay_missing < <(
+        grep -F ' telemetry: ' "$host_log" |
+            awk "$fields"'{ n += f("replays"); b += f("replay_bytes") } END { printf "%d %d %d\n", n, b, missing }'
+    )
+    if ((steady_missing == 0 && replay_missing == 0 && steady_reconnects == 0 && steady_replayed == 0 &&
+        steady_live >= steady_s * 3 / 4 && steady_ms > 0 && steady_leases > 0 && steady_acks > 0 && replays > 0)); then
+        figures=$(awk -v ms="$steady_ms" -v live="$steady_live" -v live_bytes="$steady_live_bytes" -v up="$steady_up" \
+            -v leases="$steady_leases" -v lease_bytes="$steady_lease_bytes" -v acks="$steady_acks" -v ack_bytes="$steady_ack_bytes" \
+            -v replays="$replays" -v replay_bytes="$replay_bytes" 'BEGIN {
+                day = 86400000 / ms
+                down = lease_bytes + ack_bytes
+                each = replay_bytes / replays
+                printf "steady over %.1f s, %d records of %.0f bytes each up, and %d leases of %.0f bytes each and %d acknowledgments of %.0f bytes each down: ", ms / 1000, live, live_bytes / live, leases, lease_bytes / leases, acks, ack_bytes / acks
+                printf "%.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
+                printf "%d replayed records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, each, each * 86400 / 1e6
+            }')
+        say "bandwidth, $counted: $figures"
+    else
+        say "bandwidth: couldn't be measured ($((steady_missing + replay_missing)) fields missing or not numbers in the host's summary lines; $steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records, $steady_leases leases and $steady_acks acknowledgments over $steady_ms ms; $replays replays in the drill): FAIL"
+        passed=false
+    fi
+}
+
+if [[ "$sparkplug" == true ]]; then
+    bandwidth
+    finish
+    exit 0
 fi
 
+# Check 3, worked out in phase 5.
+printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
+[[ "$check3_passed" == true ]] || passed=false
+
+bandwidth
 finish
