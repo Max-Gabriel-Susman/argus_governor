@@ -29,10 +29,32 @@
 //!   from an older connection, published late, leaves the newer birth alone.
 //! - An NBIRTH replaces whatever the host knew of the node, whether it's a
 //!   rebirth on the same connection or a birth on a new one.
+//!
+//! The decoder adapter's node, if the host is given its name
+//! ([`Nodes::with_input`]), follows the same rules for its births, seqs,
+//! deaths and rebirth requests, but its messages mean something else: its
+//! NBIRTH is read with [`input::read_birth`] and says `InputBirth`, and each
+//! NDATA in order is read with [`input::read_step`] and handed to
+//! [`input::Steps`], which takes each step once. A step taken says `Step`;
+//! one refused (a repeated or older sequence, or another run's) is ignored.
+//! An NDATA out of order asks for a rebirth and its step is dropped, never
+//! taken late: the step after a gap is still new, but a step that arrives
+//! late is worse than one that never arrives, and the adapter's next birth
+//! says how far it got.
+//!
+//! | The adapter's node | Heard | Says | Then |
+//! | --- | --- | --- | --- |
+//! | any | an NBIRTH with a bdSeq, a seq and a run nonce | `InputBirth` | born, `Steps` told of the run |
+//! | born | an NDATA with the next seq, holding a step `Steps` takes | `Step` | born, the step's sequence the last taken |
+//! | born | an NDATA with the next seq, holding a step `Steps` refuses | ignored (`StepRefused`) | born, the next seq one up |
+//! | born | an NDATA with another seq | `Rebirth` (out of order) | not born, a rebirth asked for, the step dropped |
+//!
+//! Its other rows are the table's above.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::codec::{DecodeError, Payload};
+use crate::input;
 use crate::metrics::{self, Birth, Telemetry};
 use crate::topic::{Id, Kind, Topic};
 
@@ -47,6 +69,15 @@ pub enum Heard {
     Death { node: Id, bd_seq: u8 },
     /// The host should ask the node for a new NBIRTH.
     Rebirth { node: Id, why: Lost },
+    /// The decoder adapter's node is born, as this run.
+    InputBirth {
+        node: Id,
+        bd_seq: u8,
+        birth: input::Birth,
+    },
+    /// A step from the decoder adapter's node, new, in order and from the
+    /// run it was born as: the host steps its setpoints, once.
+    Step { node: Id, step: input::Step },
     /// Nothing to act on.
     Ignored(Ignored),
 }
@@ -73,6 +104,16 @@ pub enum Ignored {
     NoSeq(Id),
     /// An NDATA in order that isn't a telemetry record. Its seq still counts.
     NotARecord(Id),
+    /// An NDATA in order from the adapter's node that isn't a step. Its seq
+    /// still counts.
+    NotAStep(Id),
+    /// A step in order from the adapter's node that [`input::Steps`]
+    /// refused: a repeated or older sequence, or another run's.
+    StepRefused {
+        node: Id,
+        step: input::Step,
+        why: input::Ignored,
+    },
     /// An NDATA from a node that isn't born, after a rebirth was asked for.
     StillNotBorn(Id),
     /// An NDEATH that doesn't end the node's birth: `born` is the bdSeq of
@@ -98,6 +139,9 @@ pub struct Nodes {
     born: HashMap<Id, Born>,
     /// Nodes that aren't born and have been asked for a new NBIRTH.
     asked: HashSet<Id>,
+    /// The decoder adapter's node, if the host takes its steps, and what it
+    /// has taken from it.
+    input: Option<(Id, input::Steps)>,
 }
 
 /// A seq from a payload, if it's there and fits Sparkplug's 0 to 255.
@@ -111,6 +155,23 @@ impl Nodes {
             group,
             born: HashMap::new(),
             asked: HashSet::new(),
+            input: None,
+        }
+    }
+
+    /// The same, taking steps from the decoder adapter's node, `input`.
+    pub fn with_input(group: Id, input: Id) -> Self {
+        Self {
+            input: Some((input, input::Steps::new())),
+            ..Self::new(group)
+        }
+    }
+
+    /// The adapter's steps, if `node` is the adapter's node.
+    fn steps(&mut self, node: &Id) -> Option<&mut input::Steps> {
+        match &mut self.input {
+            Some((input, steps)) if input == node => Some(steps),
+            _ => None,
         }
     }
 
@@ -132,8 +193,14 @@ impl Nodes {
     }
 
     /// Forgets every node, for a new connection to the broker: the host
-    /// learns of each again from its next NBIRTH.
+    /// learns of each again from its next NBIRTH. The adapter's steps keep
+    /// the last sequence taken, so a step from before can't be taken again.
     pub fn forget(&mut self) {
+        if let Some((input, steps)) = &mut self.input
+            && let Some(born) = self.born.get(input)
+        {
+            steps.death(born.bd_seq);
+        }
         self.born.clear();
         self.asked.clear();
     }
@@ -160,27 +227,38 @@ impl Nodes {
     }
 
     fn birth(&mut self, node: Id, payload: &Payload) -> Heard {
-        let read = (
-            metrics::read_bd_seq(payload),
-            seq(payload),
-            metrics::read_birth(payload),
-        );
-        let (Some(bd_seq), Some(seq), Some(birth)) = read else {
+        let (Some(bd_seq), Some(seq)) = (metrics::read_bd_seq(payload), seq(payload)) else {
             return Heard::Ignored(Ignored::BadBirth(node));
+        };
+        let heard = if let Some(steps) = self.steps(&node) {
+            let Some(birth) = input::read_birth(payload) else {
+                return Heard::Ignored(Ignored::BadBirth(node));
+            };
+            steps.birth(bd_seq, &birth);
+            Heard::InputBirth {
+                node: node.clone(),
+                bd_seq,
+                birth,
+            }
+        } else {
+            let Some(birth) = metrics::read_birth(payload) else {
+                return Heard::Ignored(Ignored::BadBirth(node));
+            };
+            Heard::Birth {
+                node: node.clone(),
+                bd_seq,
+                birth,
+            }
         };
         self.asked.remove(&node);
         self.born.insert(
-            node.clone(),
+            node,
             Born {
                 bd_seq,
                 next_seq: seq.wrapping_add(1),
             },
         );
-        Heard::Birth {
-            node,
-            bd_seq,
-            birth,
-        }
+        heard
     }
 
     fn data(&mut self, node: Id, payload: &Payload) -> Heard {
@@ -197,15 +275,31 @@ impl Nodes {
             return Heard::Ignored(Ignored::StillNotBorn(node));
         };
         if got != born.next_seq {
-            let expected = born.next_seq;
+            let Born {
+                bd_seq,
+                next_seq: expected,
+            } = *born;
             self.born.remove(&node);
             self.asked.insert(node.clone());
+            // The adapter's birth ends with it, so its step isn't taken.
+            if let Some(steps) = self.steps(&node) {
+                steps.death(bd_seq);
+            }
             return Heard::Rebirth {
                 node,
                 why: Lost::OutOfOrder { expected, got },
             };
         }
         born.next_seq = got.wrapping_add(1);
+        if let Some(steps) = self.steps(&node) {
+            let Some(step) = input::read_step(payload) else {
+                return Heard::Ignored(Ignored::NotAStep(node));
+            };
+            return match steps.take(&step) {
+                Ok(()) => Heard::Step { node, step },
+                Err(why) => Heard::Ignored(Ignored::StepRefused { node, step, why }),
+            };
+        }
         match metrics::read_data(payload) {
             Some(record) => Heard::Data { node, record },
             None => Heard::Ignored(Ignored::NotARecord(node)),
@@ -218,6 +312,9 @@ impl Nodes {
         match (bd_seq, born) {
             (Some(bd_seq), Some(born)) if bd_seq == born => {
                 self.born.remove(&node);
+                if let Some(steps) = self.steps(&node) {
+                    steps.death(bd_seq);
+                }
                 Heard::Death { node, bd_seq }
             }
             _ => Heard::Ignored(Ignored::StaleDeath { node, bd_seq, born }),
@@ -577,6 +674,291 @@ mod tests {
             Heard::Ignored(Ignored::Payload(_))
         ));
         assert!(!nodes.is_born(&id("bench-1")));
+    }
+
+    // ---- The decoder adapter's node ----
+
+    const RUN: u64 = 0x0012_3456_789A_BCDE;
+
+    fn with_input() -> Nodes {
+        Nodes::with_input(id("bench"), id("argus-input"))
+    }
+
+    fn input_birth(bd_seq: u8, seq: u8, last_sequence: Option<u64>) -> Vec<u8> {
+        let node = input::Birth {
+            run_nonce: RUN,
+            last_sequence,
+        };
+        input::birth(NOW, bd_seq, seq, &node).encode()
+    }
+
+    fn step(sequence: u64, command: &str) -> input::Step {
+        input::Step {
+            run_nonce: RUN,
+            sequence,
+            command: command.into(),
+        }
+    }
+
+    fn step_data(seq: u8, step: &input::Step) -> Vec<u8> {
+        input::data(NOW, seq, step).encode()
+    }
+
+    fn input_born(nodes: &mut Nodes, bd_seq: u8, seq: u8, last_sequence: Option<u64>) {
+        assert_eq!(
+            nodes.heard(
+                &topic("NBIRTH", "argus-input"),
+                &input_birth(bd_seq, seq, last_sequence)
+            ),
+            Heard::InputBirth {
+                node: id("argus-input"),
+                bd_seq,
+                birth: input::Birth {
+                    run_nonce: RUN,
+                    last_sequence
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn the_adapters_steps_are_taken_once_each_in_order() {
+        let mut nodes = with_input();
+        input_born(&mut nodes, 0, 0, None);
+        assert!(nodes.is_born(&id("argus-input")));
+        let first = step(1, "real-up");
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "argus-input"), &step_data(1, &first)),
+            Heard::Step {
+                node: id("argus-input"),
+                step: first.clone()
+            }
+        );
+        // The same step again, under the next seq: in order, but not new.
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "argus-input"), &step_data(2, &first)),
+            Heard::Ignored(Ignored::StepRefused {
+                node: id("argus-input"),
+                step: first,
+                why: input::Ignored::NotNew { last: 1, step: 1 }
+            })
+        );
+        // The refused one still counted its seq: 3 is next, and is taken.
+        let second = step(2, "reactive-down");
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "argus-input"), &step_data(3, &second)),
+            Heard::Step {
+                node: id("argus-input"),
+                step: second
+            }
+        );
+    }
+
+    #[test]
+    fn a_step_from_another_run_is_refused() {
+        let mut nodes = with_input();
+        input_born(&mut nodes, 0, 0, None);
+        let other = input::Step {
+            run_nonce: RUN + 1,
+            ..step(1, "real-up")
+        };
+        assert!(matches!(
+            nodes.heard(&topic("NDATA", "argus-input"), &step_data(1, &other)),
+            Heard::Ignored(Ignored::StepRefused {
+                why: input::Ignored::OtherRun { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_step_out_of_order_is_dropped_and_a_rebirth_asked_for() {
+        let mut nodes = with_input();
+        input_born(&mut nodes, 2, 0, None);
+        // seq 1 went missing: the step in seq 2 is new, but dropped.
+        assert_eq!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(2, &step(2, "real-up"))
+            ),
+            Heard::Rebirth {
+                node: id("argus-input"),
+                why: Lost::OutOfOrder {
+                    expected: 1,
+                    got: 2
+                }
+            }
+        );
+        assert!(!nodes.is_born(&id("argus-input")));
+        // Nothing is taken until the new birth, without asking again.
+        assert_eq!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(3, &step(3, "real-up"))
+            ),
+            Heard::Ignored(Ignored::StillNotBorn(id("argus-input")))
+        );
+        // The birth says step 3 was sent: it and everything before it are old.
+        input_born(&mut nodes, 2, 0, Some(3));
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(1, &step(3, "real-up"))
+            ),
+            Heard::Ignored(Ignored::StepRefused {
+                why: input::Ignored::NotNew { last: 3, step: 3 },
+                ..
+            })
+        ));
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(2, &step(4, "real-up"))
+            ),
+            Heard::Step { .. }
+        ));
+    }
+
+    #[test]
+    fn an_adapter_not_born_is_asked_for_a_rebirth_once() {
+        let mut nodes = with_input();
+        let data = step_data(5, &step(1, "real-up"));
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "argus-input"), &data),
+            Heard::Rebirth {
+                node: id("argus-input"),
+                why: Lost::NotBorn
+            }
+        );
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "argus-input"), &data),
+            Heard::Ignored(Ignored::StillNotBorn(id("argus-input")))
+        );
+    }
+
+    #[test]
+    fn the_adapters_death_ends_its_birth_and_its_steps() {
+        let mut nodes = with_input();
+        input_born(&mut nodes, 4, 0, None);
+        // An older connection's will changes nothing.
+        assert!(matches!(
+            nodes.heard(&topic("NDEATH", "argus-input"), &death(3)),
+            Heard::Ignored(Ignored::StaleDeath { .. })
+        ));
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(1, &step(1, "real-up"))
+            ),
+            Heard::Step { .. }
+        ));
+        assert_eq!(
+            nodes.heard(&topic("NDEATH", "argus-input"), &death(4)),
+            Heard::Death {
+                node: id("argus-input"),
+                bd_seq: 4
+            }
+        );
+        assert!(!nodes.is_born(&id("argus-input")));
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(2, &step(2, "real-up"))
+            ),
+            Heard::Rebirth {
+                why: Lost::NotBorn,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_adapters_birth_and_data_must_be_its_own() {
+        let mut nodes = with_input();
+        // A site's NBIRTH under the adapter's name has no run nonce.
+        assert_eq!(
+            nodes.heard(&topic("NBIRTH", "argus-input"), &birth(0, 0)),
+            Heard::Ignored(Ignored::BadBirth(id("argus-input")))
+        );
+        assert!(!nodes.is_born(&id("argus-input")));
+        input_born(&mut nodes, 0, 0, None);
+        // A telemetry record in order isn't a step, and its seq still counts.
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "argus-input"), &data(1, 1)),
+            Heard::Ignored(Ignored::NotAStep(id("argus-input")))
+        );
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(2, &step(1, "real-up"))
+            ),
+            Heard::Step { .. }
+        ));
+        // And the adapter's NBIRTH under a site's name isn't a site's.
+        assert_eq!(
+            nodes.heard(&topic("NBIRTH", "bench-1"), &input_birth(0, 0, None)),
+            Heard::Ignored(Ignored::BadBirth(id("bench-1")))
+        );
+    }
+
+    #[test]
+    fn without_the_adapters_name_its_node_is_read_as_a_site() {
+        let mut nodes = nodes();
+        assert_eq!(
+            nodes.heard(&topic("NBIRTH", "argus-input"), &input_birth(0, 0, None)),
+            Heard::Ignored(Ignored::BadBirth(id("argus-input")))
+        );
+    }
+
+    #[test]
+    fn sites_beside_the_adapter_are_read_as_before() {
+        let mut nodes = with_input();
+        input_born(&mut nodes, 0, 0, None);
+        born(&mut nodes, "bench-1", 0, 0);
+        assert_eq!(
+            nodes.heard(&topic("NDATA", "bench-1"), &data(1, 1)),
+            Heard::Data {
+                node: id("bench-1"),
+                record: record(1)
+            }
+        );
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(1, &step(1, "real-up"))
+            ),
+            Heard::Step { .. }
+        ));
+        nodes.heard(&topic("NDEATH", "bench-1"), &death(0));
+        assert!(nodes.is_born(&id("argus-input")));
+    }
+
+    #[test]
+    fn forgetting_the_nodes_keeps_the_adapters_last_step() {
+        let mut nodes = with_input();
+        input_born(&mut nodes, 0, 0, None);
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(1, &step(5, "real-up"))
+            ),
+            Heard::Step { .. }
+        ));
+        nodes.forget();
+        assert!(!nodes.is_born(&id("argus-input")));
+        // Born again on the new connection, saying (wrongly) nothing was
+        // sent: step 5 is still old.
+        input_born(&mut nodes, 1, 0, None);
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "argus-input"),
+                &step_data(1, &step(5, "real-up"))
+            ),
+            Heard::Ignored(Ignored::StepRefused {
+                why: input::Ignored::NotNew { last: 5, step: 5 },
+                ..
+            })
+        ));
     }
 
     #[test]

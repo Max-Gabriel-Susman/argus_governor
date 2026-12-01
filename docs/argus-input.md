@@ -220,6 +220,38 @@ To stop, press Ctrl-C in terminal 5: the front end and the adapter each print th
 
 Since the live model was fitted on the session the stack replays, what fires in this run isn't a measure of the filter or the decoder: the sweep's numbers above are. The run shows the pieces working together.
 
+### Over Sparkplug
+
+The same run can go through the broker instead, the way it will with Ignition as the primary host: the adapter as its own edge node, `argus-input`, and the host and the gateway in their Sparkplug modes. Only terminals 2, 3 and 5 change, and a terminal for the broker comes first. This hasn't been run on the bench either; the pieces are tested against the bench's broker (see the README's [stand-in host's Sparkplug mode](../README.md#the-stand-in-hosts-sparkplug-mode) and [the decoder adapter as an edge node](../README.md#the-decoder-adapter-as-an-edge-node)).
+
+**The broker,** with certificates for the site, the host and the adapter in a directory outside the repository:
+
+```bash
+scripts/make-certs.sh /tmp/governor-certs bench-1 host argus-input
+scripts/broker.sh /tmp/governor-certs
+```
+
+**Terminal 2, the host,** taking the adapter's steps:
+
+```bash
+cargo run -p governor_upstream -- --uplink sparkplug --certs /tmp/governor-certs --input-node argus-input --setpoint 0
+```
+
+**Terminal 3, the gateway,** on its default uplink:
+
+```bash
+cargo run -p governor_gateway -- --certs /tmp/governor-certs --store target/bench-telemetry.db
+```
+
+**Terminal 5, the front end and the adapter:**
+
+```bash
+cargo build --release -p governor_input
+python3 decoder/front_end.py --model ~/argus_model.pkl | target/release/governor_input --sparkplug --certs /tmp/governor-certs
+```
+
+The adapter waits for the host's STATE to say online, then publishes its NBIRTH. Each command it fires is logged on stderr as `sent as step N` while the node is born, or as not sent while it isn't, and the host logs `a step from the decoder adapter: held ...` and sends the gateway a fresh lease at once. A step the host has taken already, or one from another run of the adapter, is logged as skipped and changes nothing. If the host stops, the adapter publishes its NDEATH and drops every command until the host is back, rather than keeping them for later.
+
 ## The data
 
 J. E. O'Doherty, M. M. B. Cardoso, J. G. Makin and P. N. Sabes, "Nonhuman Primate Reaching with Multichannel Sensorimotor Cortex Electrophysiology", Zenodo, doi:10.5281/zenodo.583331 (CC-BY-4.0): session indy_20161005_06, whose cursor and target positions give the labels. Its broadband recording, from which the features are computed, is in the companion record doi:10.5281/zenodo.1419774. The data isn't in this repository. Both are listed in [references.md](references.md).

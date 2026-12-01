@@ -29,6 +29,10 @@
 //!    otherwise; each NBIRTH says the last sequence sent; and the host's
 //!    `Steps`, handed everything published and the broker's wills, takes
 //!    every step sent, once, and agrees with the node on whether it's born.
+//! 6. The primary host with the adapter's node named, beside a site: it
+//!    reads the site exactly as a host without the adapter's name does, and
+//!    takes from the adapter exactly the steps a plain model takes (born, in
+//!    order, the latest birth's run, above the last taken), never one twice.
 //!
 //! When a property fails, proptest shrinks the case, prints it, and saves its
 //! seed in `properties.proptest-regressions` next to this file. Commit that
@@ -859,7 +863,191 @@ proptest! {
                     // Data after a death needs a new birth.
                     since.0 = None;
                 }
+                Host::InputBirth { .. } | Host::Step { .. } => {
+                    prop_assert!(false, "an adapter's message from a host without one: {:?}", heard)
+                }
                 Host::Ignored(_) => {}
+            }
+        }
+    }
+}
+
+// ---- The primary host with the adapter's node beside a site ----
+
+/// A message from the site (node 0 of [`FromNode`]) or the adapter. The
+/// adapter's steps come from one of two runs, with small sequences so that
+/// repeats and older ones are common.
+#[derive(Clone, Debug)]
+enum Mixed {
+    Site(FromNode),
+    Birth {
+        bd_seq: u8,
+        seq: u8,
+        run: u64,
+        last: Option<u64>,
+    },
+    Data {
+        skip: u8,
+        run: u64,
+        sequence: u64,
+    },
+    Death {
+        bd_seq: u8,
+    },
+}
+
+fn mixed() -> impl Strategy<Value = Mixed> {
+    let skip = prop_oneof![20 => Just(0u8), 1 => Just(1u8), 1 => Just(255u8)];
+    prop_oneof![
+        6 => from_node().prop_map(|message| Mixed::Site(match message {
+            FromNode::Birth { bd_seq, seq, .. } => FromNode::Birth { node: 0, bd_seq, seq },
+            FromNode::Data { skip, .. } => FromNode::Data { node: 0, skip },
+            FromNode::Death { bd_seq, .. } => FromNode::Death { node: 0, bd_seq },
+        })),
+        1 => (0u8..3, any::<u8>(), 0u64..2, proptest::option::of(0u64..8))
+            .prop_map(|(bd_seq, seq, run, last)| Mixed::Birth { bd_seq, seq, run, last }),
+        8 => (skip, 0u64..2, 0u64..12)
+            .prop_map(|(skip, run, sequence)| Mixed::Data { skip, run, sequence }),
+        1 => (0u8..3).prop_map(|bd_seq| Mixed::Death { bd_seq }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// With the adapter's node named, the host reads the site exactly as it
+    /// does without it, and takes from the adapter exactly the steps a plain
+    /// model takes: only while born and in order, only from the latest
+    /// birth's run, each above the last taken from that run.
+    #[test]
+    fn the_host_takes_the_adapters_steps_and_reads_its_sites_as_before(
+        messages in proptest::collection::vec(mixed(), 0..MAX_EVENTS * 2),
+    ) {
+        use governor_sparkplug::host::{Heard as Host, Ignored, Lost, Nodes};
+        let group = Id::new("bench").unwrap();
+        let adapter = Id::new("argus-input").unwrap();
+        let mut nodes = Nodes::with_input(group.clone(), adapter.clone());
+        let mut sites_only = Nodes::new(group);
+        let birth_of = metrics::Birth { boot_nonce: 77, last_lease_sequence: None, acked: None };
+        let mut site_sending = 0u8;
+        let mut sent = 0u64;
+        // The model of the adapter: what the host knows of it, the run it
+        // was last born as and the last step taken from that run.
+        let mut known = Known::Unknown;
+        let mut run_model: Option<(u64, Option<u64>)> = None;
+        let mut adapter_sending = 0u8;
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        for message in &messages {
+            if let Mixed::Site(message) = message {
+                let (kind, payload) = match *message {
+                    FromNode::Birth { bd_seq, seq, .. } => {
+                        site_sending = seq.wrapping_add(1);
+                        ("NBIRTH", metrics::birth(NOW, bd_seq, seq, &birth_of))
+                    }
+                    FromNode::Data { skip, .. } => {
+                        let seq = site_sending.wrapping_add(skip);
+                        site_sending = seq.wrapping_add(1);
+                        sent += 1;
+                        ("NDATA", metrics::data(NOW, seq, &record(sent)))
+                    }
+                    FromNode::Death { bd_seq, .. } => ("NDEATH", metrics::death(bd_seq)),
+                };
+                let topic = format!("spBv1.0/bench/{kind}/site-1");
+                let payload = payload.encode();
+                prop_assert_eq!(nodes.heard(&topic, &payload), sites_only.heard(&topic, &payload));
+                continue;
+            }
+            let (kind, payload) = match *message {
+                Mixed::Birth { bd_seq, seq, run, last } => {
+                    adapter_sending = seq.wrapping_add(1);
+                    let birth = input::Birth { run_nonce: ADAPTER_RUN + run, last_sequence: last };
+                    ("NBIRTH", input::birth(NOW, bd_seq, seq, &birth))
+                }
+                Mixed::Data { skip, run, sequence } => {
+                    let seq = adapter_sending.wrapping_add(skip);
+                    adapter_sending = seq.wrapping_add(1);
+                    let step = input::Step { run_nonce: ADAPTER_RUN + run, sequence, command: "real-up".into() };
+                    ("NDATA", input::data(NOW, seq, &step))
+                }
+                Mixed::Death { bd_seq } => ("NDEATH", metrics::death(bd_seq)),
+                Mixed::Site(_) => unreachable!(),
+            };
+            let seq = payload.seq.map(|s| s as u8);
+            let heard = nodes.heard(&format!("spBv1.0/bench/{kind}/argus-input"), &payload.encode());
+            let node = adapter.clone();
+            let model = match (message, known) {
+                (Mixed::Birth { bd_seq, run, last, .. }, _) => {
+                    known = Known::Born { bd_seq: *bd_seq, next_seq: seq.unwrap().wrapping_add(1) };
+                    let nonce = ADAPTER_RUN + run;
+                    let kept = match run_model {
+                        Some((n, l)) if n == nonce => l.max(*last),
+                        _ => *last,
+                    };
+                    run_model = Some((nonce, kept));
+                    Host::InputBirth {
+                        node,
+                        bd_seq: *bd_seq,
+                        birth: input::Birth { run_nonce: nonce, last_sequence: *last },
+                    }
+                }
+                (Mixed::Data { run, sequence, .. }, Known::Born { bd_seq, next_seq }) if seq == Some(next_seq) => {
+                    known = Known::Born { bd_seq, next_seq: next_seq.wrapping_add(1) };
+                    let step = input::Step { run_nonce: ADAPTER_RUN + run, sequence: *sequence, command: "real-up".into() };
+                    let (born_run, last) = run_model.expect("born, so a run");
+                    if step.run_nonce != born_run {
+                        Host::Ignored(Ignored::StepRefused {
+                            node,
+                            why: input::Ignored::OtherRun { born: born_run, step: step.run_nonce },
+                            step,
+                        })
+                    } else if let Some(last) = last.filter(|last| *sequence <= *last) {
+                        Host::Ignored(Ignored::StepRefused {
+                            node,
+                            why: input::Ignored::NotNew { last, step: *sequence },
+                            step,
+                        })
+                    } else {
+                        run_model = Some((born_run, Some(*sequence)));
+                        Host::Step { node, step }
+                    }
+                }
+                (Mixed::Data { .. }, Known::Born { next_seq, .. }) => {
+                    known = Known::Asked;
+                    Host::Rebirth { node, why: Lost::OutOfOrder { expected: next_seq, got: seq.unwrap() } }
+                }
+                (Mixed::Data { .. }, Known::Unknown) => {
+                    known = Known::Asked;
+                    Host::Rebirth { node, why: Lost::NotBorn }
+                }
+                (Mixed::Data { .. }, Known::Asked) => Host::Ignored(Ignored::StillNotBorn(node)),
+                (Mixed::Death { bd_seq }, Known::Born { bd_seq: born, .. }) if *bd_seq == born => {
+                    known = Known::Unknown;
+                    Host::Death { node, bd_seq: *bd_seq }
+                }
+                (Mixed::Death { bd_seq }, k) => Host::Ignored(Ignored::StaleDeath {
+                    node,
+                    bd_seq: Some(*bd_seq),
+                    born: match k { Known::Born { bd_seq, .. } => Some(bd_seq), _ => None },
+                }),
+                (Mixed::Site(_), _) => unreachable!(),
+            };
+            prop_assert_eq!(&heard, &model, "{:?}", message);
+            prop_assert_eq!(nodes.is_born(&adapter), matches!(known, Known::Born { .. }));
+            // Without the model: while births keep to one run, no step is
+            // taken twice and the steps are taken in rising order. (A run
+            // born again after another one starts afresh, by design; a real
+            // adapter never draws the same run nonce twice.)
+            if let Host::InputBirth { birth, .. } = &heard
+                && taken.last().is_some_and(|&(run, _)| run != birth.run_nonce)
+            {
+                taken.clear();
+            }
+            if let Host::Step { step, .. } = &heard {
+                prop_assert!(
+                    taken.iter().all(|&(run, sequence)| run != step.run_nonce || sequence < step.sequence),
+                    "step {:?} after {:?}", step, taken
+                );
+                taken.push((step.run_nonce, step.sequence));
             }
         }
     }

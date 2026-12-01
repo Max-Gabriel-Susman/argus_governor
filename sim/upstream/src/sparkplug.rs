@@ -18,6 +18,11 @@
 //!   the highest sequence kept, after syncing the record file;
 //! - it asks a site for a new NBIRTH when the site's messages come out of
 //!   order, or come from a site it hasn't seen born;
+//! - with `--input-node`, it takes the decoder adapter's steps from that
+//!   node (`governor_input --sparkplug`): each step `host::Nodes` passes on
+//!   is one command to the desk, N1's stepping, the same as a line on the
+//!   command port, and every site gets a fresh lease at once. It asks that
+//!   node for a new NBIRTH by the same rules as a site;
 //! - when it stops, it publishes its STATE offline and disconnects, so the
 //!   sites hear of it at once rather than when the broker notices.
 //!
@@ -47,6 +52,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, timeout};
 use tracing::{info, warn};
 
+use crate::commands::Desk;
 use crate::{ACK_PERIOD, Counts, ISSUER, Offer, Record, Stored, Streams, unix_ms};
 
 /// How long to wait for the broker's TCP and TLS handshakes.
@@ -71,6 +77,8 @@ pub struct Options {
     pub group: Id,
     /// The host's own ID: its STATE topic, and its certificate's name.
     pub host_id: Id,
+    /// The decoder adapter's node, if the host takes its steps.
+    pub input_node: Option<Id>,
 }
 
 /// What the host is to do, and the ends it shares with the rest of it.
@@ -79,6 +87,9 @@ pub struct Host {
     pub tls: Arc<ClientConfig>,
     pub duration_ms: u32,
     pub offers: watch::Receiver<Offer>,
+    /// What the adapter's steps step. There is one whenever
+    /// `options.input_node` is set.
+    pub desk: Option<Arc<Desk>>,
     pub streams: Arc<Mutex<Streams>>,
     /// Set when the host is stopping.
     pub stop: watch::Receiver<bool>,
@@ -210,7 +221,11 @@ impl Host {
         mut events: mpsc::UnboundedReceiver<MqttEvent>,
         timestamp: u64,
     ) -> Ended {
-        let mut nodes = Nodes::new(self.options.group.clone());
+        let group = self.options.group.clone();
+        let mut nodes = match &self.options.input_node {
+            Some(input) => Nodes::with_input(group, input.clone()),
+            None => Nodes::new(group),
+        };
         let mut sites: HashMap<Id, Site> = HashMap::new();
         let mut ack = tokio::time::interval(ACK_PERIOD);
         ack.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -295,6 +310,44 @@ impl Host {
                     self.record(&node, site, record, bytes);
                 }
             }
+            Heard::InputBirth {
+                node,
+                bd_seq,
+                birth,
+            } => {
+                info!(
+                    input = node.as_str(),
+                    bd_seq,
+                    run_nonce = birth.run_nonce,
+                    last_sequence = ?birth.last_sequence,
+                    "the decoder adapter's birth"
+                );
+            }
+            Heard::Step { node, step } => match &self.desk {
+                Some(desk) => {
+                    let reply = desk.apply(&step.command);
+                    info!(
+                        input = node.as_str(),
+                        sequence = step.sequence,
+                        command = step.command,
+                        "a step from the decoder adapter: {reply}"
+                    );
+                }
+                // `Nodes` passes on steps only when it has the adapter's
+                // name, and the desk comes with it.
+                None => warn!(input = node.as_str(), "a step, and no desk to take it"),
+            },
+            Heard::Ignored(Ignored::StepRefused { node, step, why }) => {
+                info!(
+                    input = node.as_str(),
+                    sequence = step.sequence,
+                    command = step.command,
+                    "skipped a step: {why}"
+                );
+            }
+            Heard::Death { node, bd_seq } if self.options.input_node.as_ref() == Some(&node) => {
+                info!(input = node.as_str(), bd_seq, "the decoder adapter's death");
+            }
             Heard::Death { node, bd_seq } => {
                 info!(site = node.as_str(), bd_seq, "death");
                 if let Some(mut site) = sites.remove(&node) {
@@ -305,6 +358,9 @@ impl Host {
                 }
             }
             Heard::Rebirth { node, why } => {
+                // The drill's check 4 counts these lines by their wording.
+                // The adapter's node is asked the same way, and logged as a
+                // site here.
                 warn!(
                     site = node.as_str(),
                     ?why,
@@ -528,6 +584,9 @@ mod tests {
     use std::sync::atomic::AtomicU32;
 
     use governor_mqtt::client::Config as MqttConfig;
+    use governor_sparkplug::adapter;
+    use governor_sparkplug::codec::Payload;
+    use governor_sparkplug::input;
     use governor_sparkplug::session::{Action, Config, Event, Message, QoS as SessionQoS, Session};
     use governor_uplink::Sample;
 
@@ -538,6 +597,9 @@ mod tests {
     const NEVER: Duration = Duration::from_secs(10);
     const NONCE: u64 = 77;
     const STREAM: u64 = 9;
+    /// The decoder adapter's node, and the nonce of its run.
+    const INPUT: &str = "argus-input";
+    const RUN: u64 = 0x0012_3456_789A_BCDE;
 
     fn script(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -568,6 +630,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let made = Command::new(script("make-certs.sh"))
                 .arg(&dir)
+                .args(["bench-1", "host", INPUT])
                 .output()
                 .expect("scripts/make-certs.sh wouldn't run");
             assert!(
@@ -624,6 +687,21 @@ mod tests {
         /// gives, and the ends the test keeps: its record keeping and its
         /// stop switch.
         fn host(&self, duration_ms: u32, offers: watch::Receiver<Offer>) -> Running {
+            self.host_with(duration_ms, offers, None)
+        }
+
+        /// The host, taking the decoder adapter's steps onto `desk`, as
+        /// `--input-node argus-input` makes it.
+        fn host_with_input(&self, duration_ms: u32, desk: &Arc<Desk>) -> Running {
+            self.host_with(duration_ms, desk.watch(), Some(Arc::clone(desk)))
+        }
+
+        fn host_with(
+            &self,
+            duration_ms: u32,
+            offers: watch::Receiver<Offer>,
+            desk: Option<Arc<Desk>>,
+        ) -> Running {
             let streams = Arc::new(Mutex::new(Streams::default()));
             let (stop, stopping) = watch::channel(false);
             let host = Host {
@@ -631,10 +709,12 @@ mod tests {
                     broker: self.address,
                     group: id("bench"),
                     host_id: id("host"),
+                    input_node: desk.as_ref().map(|_| id(INPUT)),
                 },
                 tls: self.tls("host"),
                 duration_ms,
                 offers,
+                desk,
                 streams: Arc::clone(&streams),
                 stop: stopping,
             };
@@ -796,6 +876,287 @@ mod tests {
             let actions = self.session.handle(unix_ms(), Event::Send(&record));
             self.act(actions).await;
         }
+    }
+
+    /// The decoder adapter's node played through its session, as
+    /// `governor_input --sparkplug` plays it.
+    struct TestAdapter {
+        session: adapter::Session,
+        handle: Handle,
+        events: mpsc::UnboundedReceiver<MqttEvent>,
+    }
+
+    impl Bench {
+        /// The adapter, connected and born once the host's STATE says online.
+        async fn adapter(&self) -> TestAdapter {
+            let mut session = adapter::Session::new(adapter::Config {
+                group: id("bench"),
+                edge_node: id(INPUT),
+                primary_host: Some(id("host")),
+                run_nonce: RUN,
+            });
+            let will = session
+                .handle(unix_ms(), adapter::Event::Connect)
+                .into_iter()
+                .find_map(|action| match action {
+                    adapter::Action::Connect { will } => Some(will),
+                    _ => None,
+                })
+                .unwrap();
+            let stream = tls::connect(self.address, "127.0.0.1", self.tls(INPUT))
+                .await
+                .unwrap();
+            let mut config = MqttConfig::new("bench-argus-input");
+            config.will = Some(Will {
+                topic: will.topic,
+                message: will.payload,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+            });
+            let (handle, events) = connection::spawn(config, stream, mqtt_clock()).unwrap();
+            let mut node = TestAdapter {
+                session,
+                handle,
+                events,
+            };
+            while !node.session.is_born() {
+                node.pump().await;
+            }
+            node
+        }
+    }
+
+    impl TestAdapter {
+        /// Hands the session the next thing from the broker, and does what it
+        /// asks of the connection. Returns the rest of its actions.
+        async fn pump(&mut self) -> Vec<adapter::Action> {
+            let event = tokio::time::timeout(NEVER, self.events.recv())
+                .await
+                .expect("nothing from the broker in time")
+                .expect("the adapter's connection ended");
+            let actions = match event {
+                MqttEvent::Connected => self.session.handle(unix_ms(), adapter::Event::Connected),
+                MqttEvent::Message(publish) => self.session.handle(
+                    unix_ms(),
+                    adapter::Event::Received {
+                        topic: &publish.topic,
+                        payload: &publish.payload,
+                    },
+                ),
+                MqttEvent::Closed(why) => panic!("the adapter's connection closed: {why:?}"),
+                _ => Vec::new(),
+            };
+            self.act(actions).await
+        }
+
+        async fn act(&mut self, actions: Vec<adapter::Action>) -> Vec<adapter::Action> {
+            let mut rest = Vec::new();
+            for action in actions {
+                match action {
+                    adapter::Action::Subscribe { topic, .. } => {
+                        self.handle
+                            .subscribe(&[(&topic, QoS::AtLeastOnce)])
+                            .await
+                            .unwrap();
+                    }
+                    // Published, and passed on so a test can look at it.
+                    adapter::Action::Publish(message) => {
+                        let qos = match message.qos {
+                            SessionQoS::AtMostOnce => QoS::AtMostOnce,
+                            SessionQoS::AtLeastOnce => QoS::AtLeastOnce,
+                        };
+                        self.handle
+                            .publish(&message.topic, &message.payload, qos, message.retain)
+                            .await
+                            .unwrap();
+                        rest.push(adapter::Action::Publish(message));
+                    }
+                    adapter::Action::Disconnect => self.handle.disconnect().await,
+                    other => rest.push(other),
+                }
+            }
+            rest
+        }
+
+        /// Fires one command through the session, and returns the payload of
+        /// the NDATA it published.
+        async fn fire(&mut self, command: &str) -> Vec<u8> {
+            let actions = self
+                .session
+                .handle(unix_ms(), adapter::Event::Fire(command));
+            let published = self.act(actions).await;
+            match &published[..] {
+                [
+                    adapter::Action::Publish(Message { payload, .. }),
+                    adapter::Action::Stepped { .. },
+                ] => payload.clone(),
+                other => panic!("{command} wasn't sent: {other:?}"),
+            }
+        }
+    }
+
+    /// The host's setpoints now.
+    fn held(desk: &Desk) -> (i32, i32) {
+        let offer = *desk.watch().borrow();
+        (offer.setpoint_w, offer.setpoint_var)
+    }
+
+    #[tokio::test]
+    async fn a_step_from_the_decoder_adapter_changes_the_next_lease() {
+        let bench = Bench::start();
+        let desk = Arc::new(Desk::new(Held::new(3000, 0).unwrap()));
+        // Leases last a minute, so the next renewal is 20 s away, and a
+        // lease that comes within `NEVER` is the fresh one.
+        let _host = bench.host_with_input(60_000, &desk);
+        let mut site = bench.site(None).await;
+        let first = site.lease().await;
+        assert_eq!((first.sequence, first.setpoint_w), (1, 3000));
+
+        let mut node = bench.adapter().await;
+        node.fire("real-down").await;
+        let fresh = site.lease().await;
+        assert_eq!(
+            (fresh.sequence, fresh.setpoint_w, fresh.setpoint_var),
+            (2, 2500, 0)
+        );
+        node.fire("reactive-up").await;
+        let fresh = site.lease().await;
+        assert_eq!(
+            (fresh.sequence, fresh.setpoint_w, fresh.setpoint_var),
+            (3, 2500, 550)
+        );
+        assert_eq!(held(&desk), (2500, 550));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_step_sequence_changes_nothing() {
+        let bench = Bench::start();
+        let desk = Arc::new(Desk::new(Held::new(3000, 0).unwrap()));
+        let _host = bench.host_with_input(60_000, &desk);
+        let mut site = bench.site(None).await;
+        assert_eq!(site.lease().await.setpoint_w, 3000);
+        let mut node = bench.adapter().await;
+        node.fire("real-down").await;
+        assert_eq!(site.lease().await.setpoint_w, 2500);
+
+        // Published past the session, each with the next Sparkplug seq (the
+        // NBIRTH was 0 and step 1 was 1), so only the step's own sequence
+        // can stop them: step 1 again, then step 2.
+        let topic = format!("spBv1.0/bench/NDATA/{INPUT}");
+        for (seq, sequence) in [(2, 1), (3, 2)] {
+            let step = input::Step {
+                run_nonce: RUN,
+                sequence,
+                command: "real-down".into(),
+            };
+            let payload = input::data(unix_ms(), seq, &step).encode();
+            node.handle
+                .publish(&topic, &payload, QoS::AtMostOnce, false)
+                .await
+                .unwrap();
+        }
+        // Step 2 is taken, and the lease it brings is the next one: had
+        // the repeat been taken too, the host would hold 1500 W.
+        let fresh = site.lease().await;
+        assert_eq!((fresh.sequence, fresh.setpoint_w), (3, 2000));
+        assert_eq!(held(&desk), (2000, 0));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_ndata_asks_the_adapter_for_a_new_birth_and_changes_nothing() {
+        let bench = Bench::start();
+        let desk = Arc::new(Desk::new(Held::new(3000, 0).unwrap()));
+        let _host = bench.host_with_input(60_000, &desk);
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        let mut node = bench.adapter().await;
+        let step_1 = node.fire("real-down").await;
+        assert_eq!(site.lease().await.setpoint_w, 2500);
+
+        // The same NDATA again, as a broker might deliver it twice: its seq
+        // is out of order, so the host drops it and asks for a rebirth.
+        node.handle
+            .publish(
+                &format!("spBv1.0/bench/NDATA/{INPUT}"),
+                &step_1,
+                QoS::AtMostOnce,
+                false,
+            )
+            .await
+            .unwrap();
+        let birth = loop {
+            let published = node.pump().await;
+            let birth = published.iter().find_map(|action| match action {
+                adapter::Action::Publish(Message { topic, payload, .. })
+                    if topic.contains("/NBIRTH/") =>
+                {
+                    Some(payload.clone())
+                }
+                _ => None,
+            });
+            if let Some(birth) = birth {
+                break birth;
+            }
+        };
+        let birth = input::read_birth(&Payload::decode(&birth).unwrap()).unwrap();
+        assert_eq!(birth.last_sequence, Some(1));
+        // After the new birth, the next step is taken, once.
+        node.fire("real-down").await;
+        let fresh = site.lease().await;
+        assert_eq!((fresh.sequence, fresh.setpoint_w), (3, 2000));
+        assert_eq!(held(&desk), (2000, 0));
+    }
+
+    #[tokio::test]
+    async fn data_from_an_adapter_that_isnt_born_brings_a_rebirth_request() {
+        let bench = Bench::start();
+        let desk = Arc::new(Desk::new(Held::new(3000, 0).unwrap()));
+        let _host = bench.host_with_input(60_000, &desk);
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        // A step from a node the host never saw born, on a bare connection
+        // that listens to the node's NCMD.
+        let stream = tls::connect(bench.address, "127.0.0.1", bench.tls(INPUT))
+            .await
+            .unwrap();
+        let (handle, mut events) =
+            connection::spawn(MqttConfig::new("bare-argus-input"), stream, mqtt_clock()).unwrap();
+        assert!(matches!(events.recv().await, Some(MqttEvent::Connected)));
+        let ncmd = format!("spBv1.0/bench/NCMD/{INPUT}");
+        handle
+            .subscribe(&[(&ncmd, QoS::AtLeastOnce)])
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(MqttEvent::Subscribed { .. })
+        ));
+        let step = input::Step {
+            run_nonce: RUN,
+            sequence: 1,
+            command: "real-down".into(),
+        };
+        handle
+            .publish(
+                &format!("spBv1.0/bench/NDATA/{INPUT}"),
+                &input::data(unix_ms(), 1, &step).encode(),
+                QoS::AtMostOnce,
+                false,
+            )
+            .await
+            .unwrap();
+        let request = loop {
+            let event = tokio::time::timeout(NEVER, events.recv())
+                .await
+                .expect("no NCMD in time")
+                .expect("the connection ended");
+            if let MqttEvent::Message(publish) = event {
+                assert_eq!(publish.topic, ncmd);
+                break Payload::decode(&publish.payload).unwrap();
+            }
+        };
+        assert_eq!(request, metrics::rebirth_command());
+        assert_eq!(held(&desk), (3000, 0), "the step wasn't taken");
     }
 
     fn sample(sequence: u64) -> Sample {

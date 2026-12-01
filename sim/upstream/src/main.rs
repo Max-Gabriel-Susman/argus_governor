@@ -4,7 +4,7 @@
 //!
 //!     cargo run -p governor_upstream -- [--uplink json|sparkplug] [--listen ADDRESS]
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--host-id ID]
-//!         [--setpoint WATTS] [--reactive VARS] [--duration MS] [--record PATH]
+//!         [--input-node ID] [--setpoint WATTS] [--reactive VARS] [--duration MS] [--record PATH]
 //!         [--commands ADDRESS]
 //!     cargo run -p governor_upstream -- send COMMAND --to ADDRESS
 //!
@@ -15,7 +15,9 @@
 //! power, and it numbers leases from just above the last one the site's birth
 //! says it accepted. With --commands it also takes operator commands on a
 //! loopback address (see `commands`): each steps the setpoints it holds (see
-//! `setpoints`), and every site gets a fresh lease at once. It keeps each
+//! `setpoints`), and every site gets a fresh lease at once. With --uplink
+//! sparkplug and --input-node, the decoder adapter's steps over the broker
+//! are commands too, stepped the same way. It keeps each
 //! telemetry record once, by (site, stream, sequence), and acknowledges what
 //! it has kept once a second.
 //! Each second it also logs a summary of what arrived, with the bytes each
@@ -62,7 +64,7 @@ const ACK_PERIOD: Duration = Duration::from_secs(1);
 
 const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--listen ADDRESS]
                          [--broker ADDRESS] [--certs DIR] [--group ID] [--host-id ID]
-                         [--setpoint WATTS] [--reactive VARS] [--duration MS]
+                         [--input-node ID] [--setpoint WATTS] [--reactive VARS] [--duration MS]
                          [--record PATH] [--commands ADDRESS]
        governor_upstream send COMMAND --to ADDRESS
   --uplink    json, sites connect with JSON lines over TCP (the default), or
@@ -77,6 +79,12 @@ const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--liste
   --group     with --uplink sparkplug, the Sparkplug group (default bench)
   --host-id   with --uplink sparkplug, this host's ID, for its STATE topic and
               its certificate (default host)
+  --input-node
+              with --uplink sparkplug, the decoder adapter's edge node, such as
+              argus-input (governor_input --sparkplug): each step it sends is
+              one command, as on the command port (default: none, and no
+              steps taken). With it, --setpoint and --reactive must be within
+              the commands' ranges and the rating, as with --commands.
   --setpoint  watts to offer, positive to discharge (default 3000)
   --reactive  vars to offer with them, positive to inject (default 0)
   --duration  each lease's duration in milliseconds, at least 300 (default 6000)
@@ -108,6 +116,19 @@ struct Options {
     record: Option<PathBuf>,
     /// The command port, if any: a loopback address.
     commands: Option<SocketAddr>,
+}
+
+impl Options {
+    /// Whether anything can step the setpoints: the command port, or the
+    /// decoder adapter's node over Sparkplug. If so, the host holds them on
+    /// a desk.
+    fn takes_commands(&self) -> bool {
+        let input_node = match &self.uplink {
+            Uplink::Sparkplug { options, .. } => options.input_node.is_some(),
+            Uplink::Json { .. } => false,
+        };
+        self.commands.is_some() || input_node
+    }
 }
 
 /// How sites reach the host.
@@ -304,6 +325,7 @@ async fn main() -> ExitCode {
         },
     };
     let (offer, duration_ms) = (options.offer, options.duration_ms);
+    let takes_commands = options.takes_commands();
     // Whichever way sites reach the host, set up before anything starts, so
     // a mistake stops it at once.
     let sites = match options.uplink {
@@ -331,25 +353,28 @@ async fn main() -> ExitCode {
         }
     };
     // Where every site's connection learns the setpoints. Without a command
-    // port nothing ever changes them; with one, the desk does.
+    // port or the decoder adapter's node nothing ever changes them; with
+    // either, the desk does.
     let fixed = watch::Sender::new(offer);
-    let (offers, desk) = match options.commands {
-        None => (fixed.subscribe(), None),
-        Some(address) => {
-            let commands = match TcpListener::bind(address).await {
-                Ok(listener) => listener,
-                Err(e) => {
-                    eprintln!("governor_upstream: can't take commands on {address}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let held = Held::new(offer.setpoint_w, offer.setpoint_var)
-                .expect("checked when the options were read");
-            let desk = Arc::new(Desk::new(held));
-            info!(%address, "taking commands");
-            tokio::spawn(take_commands(commands, Arc::clone(&desk)));
-            (desk.watch(), Some(desk))
-        }
+    let desk = takes_commands.then(|| {
+        let held = Held::new(offer.setpoint_w, offer.setpoint_var)
+            .expect("checked when the options were read");
+        Arc::new(Desk::new(held))
+    });
+    if let (Some(address), Some(desk)) = (options.commands, &desk) {
+        let commands = match TcpListener::bind(address).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("governor_upstream: can't take commands on {address}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        info!(%address, "taking commands");
+        tokio::spawn(take_commands(commands, Arc::clone(desk)));
+    }
+    let offers = match &desk {
+        Some(desk) => desk.watch(),
+        None => fixed.subscribe(),
     };
     let streams = Arc::new(Mutex::new(streams));
     let (listen, listener) = match sites {
@@ -359,6 +384,7 @@ async fn main() -> ExitCode {
                 broker = %options.broker,
                 group = options.group.as_str(),
                 host = options.host_id.as_str(),
+                input = options.input_node.as_ref().map(Id::as_str),
                 setpoint_w = offer.setpoint_w,
                 setpoint_var = offer.setpoint_var,
                 duration_ms,
@@ -371,6 +397,7 @@ async fn main() -> ExitCode {
                 tls,
                 duration_ms,
                 offers,
+                desk,
                 streams,
                 stop: stopping,
             };
@@ -694,6 +721,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     let mut certs = None;
     let mut group = None;
     let mut host_id = None;
+    let mut input_node = None;
     let id = |flag: &str, text: String| Id::new(&text).map_err(|e| format!("{flag}: {e}"));
     while let Some(flag) = args.next() {
         if std::mem::take(&mut first) && flag == "send" {
@@ -719,6 +747,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
             "--certs" => certs = Some(PathBuf::from(value()?)),
             "--group" => group = Some(id("--group", value()?)?),
             "--host-id" => host_id = Some(id("--host-id", value()?)?),
+            "--input-node" => input_node = Some(id("--input-node", value()?)?),
             "--setpoint" => {
                 options.offer.setpoint_w =
                     value()?.parse().map_err(|e| format!("--setpoint: {e}"))?
@@ -751,20 +780,35 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
                 broker: broker.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8883))),
                 group: group.unwrap_or_else(|| Id::new("bench").unwrap()),
                 host_id: host_id.unwrap_or_else(|| Id::new("host").unwrap()),
+                input_node: input_node.clone(),
             },
             certs: certs.ok_or("--uplink sparkplug needs --certs DIR")?,
         };
-    } else if broker.is_some() || certs.is_some() || group.is_some() || host_id.is_some() {
-        return Err("--broker, --certs, --group and --host-id go with --uplink sparkplug".into());
+    } else if broker.is_some()
+        || certs.is_some()
+        || group.is_some()
+        || host_id.is_some()
+        || input_node.is_some()
+    {
+        return Err(
+            "--broker, --certs, --group, --host-id and --input-node go with --uplink sparkplug"
+                .into(),
+        );
     } else if let Some(listen) = listen {
         options.uplink = Uplink::Json { listen };
     }
     // Commands step the setpoints within the ranges and the rating, so they
     // have to start inside them. Without commands, the host offers whatever
-    // it's told, which is how a site's own limits get tested.
-    if options.commands.is_some() {
-        Held::new(options.offer.setpoint_w, options.offer.setpoint_var)
-            .map_err(|e| format!("with --commands, the starting setpoints: {e}"))?;
+    // it's told, which is how a site's own limits get tested. The decoder
+    // adapter's steps are commands too.
+    for (given, flag) in [
+        (options.commands.is_some(), "--commands"),
+        (input_node.is_some(), "--input-node"),
+    ] {
+        if given {
+            Held::new(options.offer.setpoint_w, options.offer.setpoint_var)
+                .map_err(|e| format!("with {flag}, the starting setpoints: {e}"))?;
+        }
     }
     Ok(Invocation::Run(options))
 }
@@ -1305,6 +1349,7 @@ mod tests {
                     broker: "127.0.0.1:8883".parse().unwrap(),
                     group: id("bench"),
                     host_id: id("host"),
+                    input_node: None,
                 },
                 certs: "/tmp/certs".into(),
             }
@@ -1322,6 +1367,8 @@ mod tests {
             "scada-a",
             "--commands",
             "127.0.0.1:7422",
+            "--input-node",
+            "decoder-2",
         ]);
         assert_eq!(
             options.uplink,
@@ -1330,12 +1377,59 @@ mod tests {
                     broker: "127.0.0.1:18883".parse().unwrap(),
                     group: id("plant"),
                     host_id: id("scada-a"),
+                    input_node: Some(id("decoder-2")),
                 },
                 certs: "/tmp/c".into(),
             }
         );
         // The command port works in both modes.
         assert!(options.commands.is_some());
+    }
+
+    #[test]
+    fn the_decoder_adapters_steps_need_setpoints_they_can_step() {
+        let sparkplug = ["--uplink", "sparkplug", "--certs", "c"];
+        let with = |rest: &[&str]| {
+            let mut args = sparkplug.to_vec();
+            args.extend_from_slice(rest);
+            parse_args(&args)
+        };
+        // Either the command port or the adapter's node puts the setpoints
+        // on a desk; neither leaves them fixed.
+        let takes = |args: &[&str]| parsed(args).takes_commands();
+        assert!(!takes(&[]));
+        assert!(!takes(&sparkplug));
+        assert!(takes(&["--commands", "127.0.0.1:7422"]));
+        assert!(takes(&[
+            "--uplink",
+            "sparkplug",
+            "--certs",
+            "c",
+            "--input-node",
+            "argus-input"
+        ]));
+        // Without the adapter's node, anything goes, for testing a site's
+        // own limits.
+        assert!(with(&["--setpoint", "6000"]).is_ok());
+        assert!(with(&["--input-node", "argus-input"]).is_ok());
+        assert!(with(&["--input-node", "argus-input", "--setpoint", "-5000"]).is_ok());
+        for bad in [
+            &["--input-node", "argus-input", "--setpoint", "6000"][..],
+            &["--input-node", "argus-input", "--reactive", "2750"],
+            &[
+                "--input-node",
+                "argus-input",
+                "--setpoint",
+                "5000",
+                "--reactive",
+                "550",
+            ],
+        ] {
+            let error = with(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was taken"));
+            assert!(error.starts_with("with --input-node,"), "{error}");
+        }
     }
 
     #[test]
@@ -1355,6 +1449,17 @@ mod tests {
             &["--broker", "127.0.0.1:1"],
             &["--group", "g"],
             &["--host-id", "h"],
+            &["--input-node", "argus-input"],
+            &["--uplink", "json", "--input-node", "argus-input"],
+            &[
+                "--uplink",
+                "sparkplug",
+                "--certs",
+                "c",
+                "--input-node",
+                "a/b",
+            ],
+            &["--uplink", "sparkplug", "--certs", "c", "--input-node"],
             &["--uplink", "json", "--certs", "c"],
             &[
                 "--uplink",

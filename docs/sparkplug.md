@@ -4,7 +4,7 @@ How the site talks to its primary host over Sparkplug B: the topics, birth and d
 
 The rules come from the Eclipse Sparkplug 3.0.0 specification, cited in [references.md](references.md). Where a rule is tied to one of the specification's conformance points, its ID is given beside it (`tck-id-...`), so it can be checked against the specification's text. Rules without an ID are from the specification too, but haven't been matched to a conformance point's ID yet, and are worth checking against it. The metrics, and what a lease and an acknowledgment mean, are the project's own design, built on Sparkplug's metrics and commands: nothing in the specification says what a lease is.
 
-The code is in `crates/sparkplug` (`governor_sparkplug`, no I/O), `crates/gateway/src/sparkplug.rs` (the site's I/O) and `sim/upstream/src/sparkplug.rs` (the stand-in host's I/O), over MQTT 3.1.1 from `crates/mqtt`.
+The code is in `crates/sparkplug` (`governor_sparkplug`, no I/O), `crates/gateway/src/sparkplug.rs` (the site's I/O), `sim/upstream/src/sparkplug.rs` (the stand-in host's I/O) and `crates/input/src/sparkplug.rs` (the decoder adapter's node, [below](#the-decoder-adapters-node)), over MQTT 3.1.1 from `crates/mqtt`.
 
 ## Topics
 
@@ -83,8 +83,24 @@ Only the primary host issues leases, and the site never renews one itself. A hos
 
 The host writes `Telemetry/Ack` with the highest record sequence it has stored, once a second on the stand-in host, after its record file is synced to disk. The site deletes every record through that sequence from its store, with the outbox's guards: an older acknowledgment changes nothing, and one past what was sent deletes only what was sent. The NBIRTH carries the last acknowledgment the site took. Records are kept by (site, stream, sequence) on the host, so a replay of a record it already has is dropped. Sparkplug sends NDATA at QoS 0, with no acknowledgment of its own, so without this metric a record lost between the site and the host would be gone; with it, a record stays in the site's store until the host has it.
 
+## The decoder adapter's node
+
+The decoder adapter (`governor_input --sparkplug`) is an edge node of its own in the same group, `argus-input` by default, so that its commands reach whichever host is primary, the way the site's messages do. Its rules for bdSeq, seq, the will, waiting for the primary host's STATE, rebirth and a clean shutdown are the site's above, with commands for records and nothing kept for later: a command fired while the node isn't born is dropped. Its metrics are its own, all aliased, and the host may write only the rebirth:
+
+| Metric | Alias | Datatype | Written by the host |
+| --- | --- | --- | --- |
+| `bdSeq` | none | Int64 | no |
+| `Node Control/Rebirth` | 1 | Boolean | yes: true asks for a new NBIRTH |
+| `Input/run_nonce` | 2 | UInt64 | no: drawn fresh at each start of the adapter |
+| `Input/command` | 3 | String | no: the command's name, null in the NBIRTH |
+| `Input/sequence` | 4 | UInt64 | no: the command's number in this run; in the NBIRTH, the last one sent, null before the first |
+
+Each command is one NDATA with the three `Input/` metrics. The table heads `crates/sparkplug/src/input.rs`, and the session is `crates/sparkplug/src/adapter.rs`, with its state table in the README ([the decoder adapter as an edge node](../README.md#the-decoder-adapter-as-an-edge-node)).
+
+A host given the adapter's node by name (the stand-in host's `--input-node`) follows its births, seqs and deaths by `Nodes`' rules, and turns each NDATA in order into at most one step: only from the run the latest NBIRTH announced, and only with a sequence above the last one taken from that run, so a repeated or late NDATA changes nothing. An NDATA out of order brings a rebirth request and its step is dropped, never taken late. This is the project's own design, built on Sparkplug's metrics; the specification says nothing about steps.
+
 ## What's tested, and what isn't
 
-The session, the host's rules and the metrics have unit tests and property tests in `crates/sparkplug`. The site's I/O and the stand-in host's are tested against the bench's broker (`scripts/broker.sh`), each with the test playing the other side, and `scripts/sparkplug-e2e.sh` and `scripts/outage-drill.sh --sparkplug` run the real gateway and the real stand-in host together through it, in CI. [failure-modes.md](failure-modes.md) has the failures and what shows each.
+The session, the host's rules and the metrics have unit tests and property tests in `crates/sparkplug`. The site's I/O and the stand-in host's are tested against the bench's broker (`scripts/broker.sh`), each with the test playing the other side (for the host, a site and the decoder adapter's node, each through its own session), and `scripts/sparkplug-e2e.sh` and `scripts/outage-drill.sh --sparkplug` run the real gateway and the real stand-in host together through it, in CI. [failure-modes.md](failure-modes.md) has the failures and what shows each.
 
 Nothing here has run against Ignition yet: [ignition.md](ignition.md) has the bring-up and what's still to check, including whether MQTT Engine sends a lease's six metrics in one NCMD.
