@@ -16,7 +16,7 @@
 2. **The request.** An operator asks the access service for a grant: a site, a role (`shell` or `plc`) and a length, 1 hour to start, 8 at most. The access service records the request and who approved it.
 3. **The certificate.** The access service signs the operator's public key with `ssh-keygen -s`: the principal `<site>.<role>`, validity from now to the grant's end (`-V`), a serial number (`-z`), and a key ID (`-I`) that names the grant and its end time. The key ID is signed with the rest of the certificate, so the gateway can trust what it says.
 4. **The connection.** The operator connects through the relay as a jump host to the site's port. The gateway's sshd presents a host certificate signed by the fleet's host CA, which the operator's client trusts with an `@cert-authority` line, so there's no host key to accept by hand.
-5. **The checks.** The gateway's sshd trusts user certificates from the access service's CA only (`TrustedUserCAKeys`), refuses passwords and plain keys (`AuthenticationMethods publickey`, with no `AuthorizedKeysFile`), refuses certificates in its revocation list (`RevokedKeys`), and maps the certificate's principal to what the session may do through `AuthorizedPrincipalsFile`.
+5. **The checks.** The gateway's sshd trusts user certificates from the access service's CA only (`TrustedUserCAKeys`), refuses passwords and plain keys (`AuthenticationMethods publickey`, and `AuthorizedKeysFile none`, since sshd's default reads `.ssh/authorized_keys` and `.ssh/authorized_keys2`, so leaving the option out would still let a plain key in), refuses certificates in its revocation list (`RevokedKeys`), and maps the certificate's principal to what the session may do through `AuthorizedPrincipalsFile`.
 6. **The record.** At `LogLevel VERBOSE`, sshd logs each certificate it accepts, with its key ID and serial, and each forward it opens. The relay logs each connection to a site's port.
 7. **The end.** The operator logs out, or the reaper ends the session when its grant runs out.
 
@@ -27,7 +27,9 @@ Each line of the `AuthorizedPrincipalsFile` names a principal, with the options 
 | Principal | Options | What it allows |
 | --- | --- | --- |
 | `<site>.shell` | `restrict,pty` | a shell on the gateway, and nothing else: no forwarding of any kind (`restrict` turns off the terminal too, so `pty` gives it back) |
-| `<site>.plc` | `restrict,port-forwarding,permitopen="<plc address>:502"` | a forward to the PLC's Modbus TCP port, and nowhere else; no shell |
+| `<site>.plc` | `restrict,port-forwarding,permitopen="<plc address>:502",command="/bin/false"` | a forward to the PLC's Modbus TCP port, and nowhere else; no shell, and no command |
+
+`restrict` turns off forwarding, the terminal, the agent and X11, but not running a command: without a forced command, a `plc` certificate could still run `ssh <site> <any command>` on the gateway. So the `plc` role forces `/bin/false`. The operator opens the forward with `ssh -N -L`, which asks for no session, so the forced command never runs; any session the client does ask for runs `/bin/false` and ends. `ForceCommand` in a `Match` block in `sshd_config` would do the same; the option in the principals file keeps everything a role allows on its one line.
 
 A forward to anything not named is refused by sshd. A grant for one site carries that site's principal, so it opens no other site.
 
