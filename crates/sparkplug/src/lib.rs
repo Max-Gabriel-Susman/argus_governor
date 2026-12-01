@@ -15,6 +15,8 @@
 //! - [`session`]: the session rules (bdSeq, seq, the will, waiting for the
 //!   primary host, rebirth, replays after a birth, a clean shutdown) as a
 //!   state machine: events in, actions out.
+//! - [`host`]: the primary host's side of the session rules: what it makes of
+//!   each NBIRTH, NDATA and NDEATH, and when to ask a node for a new NBIRTH.
 //! - [`input`]: the decoder adapter's own edge node: its metrics, its
 //!   NBIRTH and NDATA, and the primary host's check that takes each command
 //!   once.
@@ -23,6 +25,7 @@
 //! `docs/references.md`.
 
 pub mod codec;
+pub mod host;
 pub mod input;
 pub mod metrics;
 pub mod session;

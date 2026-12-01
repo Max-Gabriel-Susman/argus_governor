@@ -13,7 +13,8 @@
 #   3. the tests, on the host, with every feature: unit tests, the property
 #      tests for the core, the gateway's store and its register maps'
 #      scaling, the stand-in host's setpoint stepping, the decoder input's
-#      filter and adapter, the Sparkplug rules and the MQTT client, the
+#      filter and adapter, the Sparkplug rules (the site's session and the
+#      host's side of it) and the MQTT client, the
 #      Sparkplug codec against its payload vectors, the MQTT client against
 #      a mosquitto of its own on a loopback port, and its TLS against a
 #      server in the test, with certificates openssl makes for it, and

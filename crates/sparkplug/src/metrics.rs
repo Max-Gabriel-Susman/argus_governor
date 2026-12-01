@@ -552,6 +552,22 @@ pub fn ack_command(through: u64) -> Payload {
     }
 }
 
+/// The NCMD a host sends to ask for a new NBIRTH: `Node Control/Rebirth`
+/// written true, by name, with its datatype. For the stand-in host and the
+/// tests.
+pub fn rebirth_command() -> Payload {
+    Payload {
+        timestamp: None,
+        metrics: vec![Metric {
+            name: Some(Name::Rebirth.as_str().to_owned()),
+            datatype: Some(Name::Rebirth.datatype() as u32),
+            value: Some(Value::Boolean(true)),
+            ..Metric::default()
+        }],
+        seq: None,
+    }
+}
+
 /// Reads what an NBIRTH says about the site. For the stand-in host and the
 /// tests. None if the boot nonce is missing or null, or any of the three is
 /// malformed.
@@ -799,6 +815,18 @@ mod tests {
         assert_eq!(commands(&payload), [Command::Ack(12_345_678_901)]);
         assert_eq!(payload.metrics[0].name.as_deref(), Some("Telemetry/Ack"));
         assert_eq!(payload.metrics[0].datatype, Some(8));
+    }
+
+    #[test]
+    fn a_rebirth_command_reads_as_a_rebirth() {
+        let bytes = rebirth_command().encode();
+        let payload = Payload::decode(&bytes).unwrap();
+        assert_eq!(commands(&payload), [Command::Rebirth]);
+        assert_eq!(
+            payload.metrics[0].name.as_deref(),
+            Some("Node Control/Rebirth")
+        );
+        assert_eq!(payload.metrics[0].datatype, Some(11));
     }
 
     #[test]

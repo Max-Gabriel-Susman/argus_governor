@@ -17,6 +17,11 @@
 //!    far, only from a born node and the latest birth's run, each run's in
 //!    order, and the same NDATA again changes nothing. Its NBIRTH and its
 //!    steps read back through the wire.
+//! 4. The primary host's side of the site's session, beside a plain model
+//!    of what it knows of each node: since each NBIRTH, the NDATA it passes
+//!    on count up by one from the NBIRTH's seq, mod 256; an NDEATH passes
+//!    only with the bdSeq of the NBIRTH before it; and it asks a node for a
+//!    new NBIRTH at most once between births.
 //!
 //! When a property fails, proptest shrinks the case, prints it, and saves its
 //! seed in `properties.proptest-regressions` next to this file. Commit that
@@ -721,5 +726,133 @@ proptest! {
         let payload = Payload::decode(&input::data(timestamp_ms, seq, &step).encode()).unwrap();
         prop_assert_eq!(payload.seq, Some(u64::from(seq)));
         prop_assert_eq!(input::read_step(&payload), Some(step));
+    }
+}
+
+// ---- The primary host's side of the site's session ----
+
+/// A message from one of three nodes. A data message's seq is the one its
+/// node would send next, moved on by `skip`: 0 is in order, 1 and 2 lose
+/// messages, and 255 repeats the last one.
+#[derive(Clone, Debug)]
+enum FromNode {
+    Birth { node: usize, bd_seq: u8, seq: u8 },
+    Data { node: usize, skip: u8 },
+    Death { node: usize, bd_seq: u8 },
+}
+
+fn from_node() -> impl Strategy<Value = FromNode> {
+    prop_oneof![
+        1 => (0usize..3, 0u8..4, prop_oneof![Just(0u8), Just(255u8), any::<u8>()])
+            .prop_map(|(node, bd_seq, seq)| FromNode::Birth { node, bd_seq, seq }),
+        1 => (0usize..3, 0u8..4).prop_map(|(node, bd_seq)| FromNode::Death { node, bd_seq }),
+        12 => (0usize..3, prop_oneof![20 => Just(0u8), 1 => Just(1u8), 1 => Just(2u8), 1 => Just(255u8)])
+            .prop_map(|(node, skip)| FromNode::Data { node, skip }),
+    ]
+}
+
+/// The plain model of what the host knows of one node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Known {
+    Unknown,
+    Asked,
+    Born { bd_seq: u8, next_seq: u8 },
+}
+
+const NODES: [&str; 3] = ["site-1", "site-2", "site-3"];
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn the_host_follows_each_nodes_births_seqs_and_deaths(
+        messages in proptest::collection::vec(from_node(), 0..MAX_EVENTS * 2),
+    ) {
+        use governor_sparkplug::host::{Heard as Host, Ignored, Lost, Nodes};
+        let birth_of = metrics::Birth { boot_nonce: 77, last_lease_sequence: None, acked: None };
+        let mut nodes = Nodes::new(Id::new("bench").unwrap());
+        let mut known = [Known::Unknown; 3];
+        // The seq each node would send next, and the record numbers sent.
+        let mut sending = [0u8; 3];
+        let mut sent = 0u64;
+        // Since each node's latest birth: its seq, the seqs of the data passed
+        // on, and the rebirths asked for.
+        let mut since_birth: [(Option<u8>, Vec<u8>, u32); 3] = Default::default();
+        for message in &messages {
+            let (node, kind, payload) = match *message {
+                FromNode::Birth { node, bd_seq, seq } => {
+                    sending[node] = seq.wrapping_add(1);
+                    (node, "NBIRTH", metrics::birth(NOW, bd_seq, seq, &birth_of))
+                }
+                FromNode::Data { node, skip } => {
+                    let seq = sending[node].wrapping_add(skip);
+                    sending[node] = seq.wrapping_add(1);
+                    sent += 1;
+                    (node, "NDATA", metrics::data(NOW, seq, &record(sent)))
+                }
+                FromNode::Death { node, bd_seq } => (node, "NDEATH", metrics::death(bd_seq)),
+            };
+            let id = Id::new(NODES[node]).unwrap();
+            let topic = format!("spBv1.0/bench/{kind}/{}", NODES[node]);
+            let heard = nodes.heard(&topic, &payload.encode());
+            let seq = payload.seq.map(|s| s as u8);
+            let model = match (message, known[node]) {
+                (FromNode::Birth { bd_seq, .. }, _) => {
+                    known[node] = Known::Born { bd_seq: *bd_seq, next_seq: seq.unwrap().wrapping_add(1) };
+                    Host::Birth { node: id.clone(), bd_seq: *bd_seq, birth: birth_of }
+                }
+                (FromNode::Data { .. }, Known::Born { bd_seq, next_seq }) if seq == Some(next_seq) => {
+                    known[node] = Known::Born { bd_seq, next_seq: next_seq.wrapping_add(1) };
+                    Host::Data { node: id.clone(), record: record(sent) }
+                }
+                (FromNode::Data { .. }, Known::Born { next_seq, .. }) => {
+                    known[node] = Known::Asked;
+                    Host::Rebirth { node: id.clone(), why: Lost::OutOfOrder { expected: next_seq, got: seq.unwrap() } }
+                }
+                (FromNode::Data { .. }, Known::Unknown) => {
+                    known[node] = Known::Asked;
+                    Host::Rebirth { node: id.clone(), why: Lost::NotBorn }
+                }
+                (FromNode::Data { .. }, Known::Asked) => Host::Ignored(Ignored::StillNotBorn(id.clone())),
+                (FromNode::Death { bd_seq, .. }, Known::Born { bd_seq: born, .. }) if *bd_seq == born => {
+                    known[node] = Known::Unknown;
+                    Host::Death { node: id.clone(), bd_seq: *bd_seq }
+                }
+                (FromNode::Death { bd_seq, .. }, k) => Host::Ignored(Ignored::StaleDeath {
+                    node: id.clone(),
+                    bd_seq: Some(*bd_seq),
+                    born: match k { Known::Born { bd_seq, .. } => Some(bd_seq), _ => None },
+                }),
+            };
+            prop_assert_eq!(&heard, &model, "{:?}", message);
+            prop_assert_eq!(nodes.is_born(&id), matches!(known[node], Known::Born { .. }));
+
+            // The same, without the model: since a birth, the data passed on
+            // count up by one from its seq, mod 256, each the record sent;
+            // a death passes only with the bdSeq of the birth before it; and
+            // one rebirth at most is asked for between births.
+            let since = &mut since_birth[node];
+            match &heard {
+                Host::Birth { .. } => *since = (seq, Vec::new(), 0),
+                Host::Data { record: r, .. } => {
+                    let first = since.0.expect("data passed on before any birth");
+                    let expected = first.wrapping_add(since.1.len() as u8 + 1);
+                    prop_assert_eq!(seq, Some(expected));
+                    prop_assert_eq!(r.sequence, sent);
+                    since.1.push(expected);
+                }
+                Host::Rebirth { .. } => {
+                    since.2 += 1;
+                    prop_assert!(since.2 <= 1, "asked twice for one rebirth");
+                }
+                Host::Death { bd_seq, .. } => {
+                    let FromNode::Death { bd_seq: b, .. } = message else { unreachable!() };
+                    prop_assert_eq!(bd_seq, b);
+                    // Data after a death needs a new birth.
+                    since.0 = None;
+                }
+                Host::Ignored(_) => {}
+            }
+        }
     }
 }
