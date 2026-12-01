@@ -19,6 +19,8 @@
 #                     as a step command, for the host's command port
 #   crates/input      governor_input, the decoder input's adapter: the decoder's
 #                     output on stdin, through the filter, to the command port
+#   crates/mqtt       the MQTT 3.1.1 client Sparkplug needs: the packets and
+#                     the client's session, with no I/O
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
@@ -30,6 +32,7 @@ members = [
     "crates/intent",
     "crates/loader",
     "crates/kernel",
+    "crates/mqtt",
     "crates/platform",
     "crates/proto",
     "crates/sparkplug",

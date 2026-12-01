@@ -368,6 +368,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_mqtt"
+version = "0.1.0"
+dependencies = [
+ "governor_core",
+ "proptest",
+]
+
+[[package]]
 name = "governor_platform"
 version = "0.1.0"
 dependencies = [

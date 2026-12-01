@@ -11,8 +11,8 @@
 #   3. the tests, on the host: unit tests, the property tests for the core,
 #      the gateway's store and its register maps' scaling, the stand-in
 #      host's setpoint stepping, the decoder input's filter and adapter,
-#      and the Sparkplug rules, and the Sparkplug codec against its payload
-#      vectors;
+#      the Sparkplug rules and the MQTT client, and the Sparkplug codec
+#      against its payload vectors;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
