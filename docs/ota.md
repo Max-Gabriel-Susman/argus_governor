@@ -1,6 +1,6 @@
 # Over-the-air updates
 
-**Planned. Nothing in this document is built.** It's the specification the updater (milestone 4c) and the node's update path (milestone 6) will be built to, written first so it can be reviewed first. Three decisions are open, each written below as a proposal with the alternatives beside it: the bundle format and signature scheme, the node's image path, and how the host OS is updated. Numbers marked "to start" are starting points, to be set by the update drill.
+**Planned. Nothing in this document is built.** It's the specification the updater (milestone 4c) and the node's update path (milestone 6) will be built to, written first so it can be reviewed first. Three decisions are made (Nov 30), each written below with the alternatives that were considered and why they weren't taken: the bundle format and signature scheme, the node's image path, and how the host OS is updated. One question under the second is still open: how the loader itself is authenticated before it checks the kernel. Numbers marked "to start" are starting points, to be set by the update drill.
 
 ## What it promises
 
@@ -17,15 +17,15 @@
 | Part | Where | Its two slots |
 | --- | --- | --- |
 | The gateway, `governor_gateway` | the Level 3 host | two application directories, switched by renaming a symlink |
-| The node's kernel | served by the Level 3 host, run on the box | two kernel images on the Level 3 host, one served at a time (proposal 2) |
+| The node's kernel | served by the Level 3 host, run on the box | two kernel images on the Level 3 host, one served at a time (decision 2) |
 | The updater, `governor_updater` | the Level 3 host | the host OS channel, keeping the previous version |
-| The host OS (Ubuntu 22.04) | the Level 3 host | none: a tested snapshot of the archive (proposal 3) |
+| The host OS (Ubuntu 22.04) | the Level 3 host | none: a tested snapshot of the archive (decision 3) |
 
 The updater is a separate process from the gateway, under its own systemd unit, so a broken gateway can't stop its own rollback. It keeps its state in its own state directory, written the way the gateway's store promises are written: to a temporary file, synced, renamed over the old one, and the directory synced.
 
-## Proposal 1: the bundle format and the signature scheme
+## Decision 1: the bundle format and the signature scheme
 
-**Proposed: TUF metadata signed with Ed25519, over plain bundles.**
+**Decided: TUF metadata signed with Ed25519, over plain bundles.**
 
 A bundle is a gzip-compressed tar archive with a `bundle.json` at its head: the part it's for, its version, its security version, the store layouts it reads and the one it writes (for the gateway), and each file with its length and SHA-256. The bundle carries no signature of its own. Its authenticity comes from The Update Framework's metadata, which lists every bundle by length and SHA-256 hash, with the security version again as a custom field.
 
@@ -38,20 +38,20 @@ TUF's four roles, each with its own keys:
 
 The rollout rings go in a role delegated by targets, `rollout`, with an online key on the update server. It says which version each ring should run, and it can name only bundles the targets role has signed. That's Uptane's split between the image repository and the director, reduced to one repository: losing the online keys lets an attacker hold sites back for as long as the metadata they hold stays fresh, or pick among real releases at or above each site's security version, but never install anything the release key didn't sign.
 
-Signatures are Ed25519 (RFC 8032), hashes SHA-256 (FIPS 180-4). The node's kernel also carries a detached Ed25519 signature of its own, made with a separate node release key, because the node's loader runs before any network or clock and can't check TUF metadata (proposal 2).
+Signatures are Ed25519 (RFC 8032), hashes SHA-256 (FIPS 180-4). The node's kernel also carries a detached Ed25519 signature of its own, made with a separate node release key, because the node's loader runs before any network or clock and can't check TUF metadata (decision 2).
 
 Checking metadata needs the wall clock, which the leases never do. The Level 3 host keeps it with systemd-timesyncd. A clock far enough off makes the updater refuse fresh metadata, or accept metadata that should have expired; the first fails closed (no updates until the clock is right), and the second is bounded by the snapshot and targets versions, which never go backwards.
 
-Alternatives:
+Considered, and why not:
 
 - **A detached signature per bundle, and nothing else** (signify or minisign style, Ed25519). The least code. But nothing expires, so a server or a mirror can replay an old, validly signed manifest forever, and a stolen signing key can't be rotated without reinstalling every device.
 - **RAUC bundles**: a squashfs image with a CMS signature over X.509 certificates, with slot handling and boot loader integration built in. Mature, but built around whole-filesystem slots. The gateway's slots are two directories, and CMS and X.509 bring an OpenSSL dependency and a certificate hierarchy that TUF's key list doesn't need. RAUC has no server or freshness of its own: it would still need something like TUF in front of it.
 - **Mender**: a client, a server and signed artifacts, with A/B root filesystems. It brings its own server and device management, which overlap with the Sparkplug host this project already plans, and the same whole-filesystem slots.
 - **Uptane in full**: TUF adapted for vehicle fleets, with a director repository that tells each vehicle what to install. The rollout role above borrows its split. A second repository with its own root is more than one fleet of gateways needs.
 
-## Proposal 2: the node's image path and its A/B
+## Decision 2: the node's image path and its A/B
 
-**Proposed: netboot from the Level 3 host, with the two slots kept there.**
+**Decided: netboot from the Level 3 host, with the two slots kept there.**
 
 The box has no disk in the main configuration. Its firmware boots over PXE from the Level 3 host, on a direct cable to its first I210 with DHCP and TFTP served on that one adapter only. What it fetches is a small loader, which changes rarely. From milestone 6, when the kernel is split from the loader again, the loader fetches the kernel and its detached signature over the same TFTP server, through the firmware's network stack while boot services are still up, checks the signature against the node release key built into the loader, checks the kernel's security version against the lowest it has confirmed, and only then exits boot services and jumps.
 
@@ -59,23 +59,35 @@ The two slots are two kernels on the Level 3 host, and the TFTP root serves one 
 
 The lowest confirmed security version lives in a UEFI variable the loader keeps, with boot-services access only, so nothing running after the handoff can lower it. The updater marks a kernel confirmed by writing a file beside it in the slot. On its next boot the loader raises the variable to that kernel's security version. Faking that file can only raise the floor to a real release's version, which blocks a fallback but runs nothing unsigned.
 
-What it costs: the node can't boot while the Level 3 host is down. The node only runs on leases, which come through the gateway on that host, so a node without the host would hold its output at 0 W either way. Until Secure Boot runs on our own keys, anyone who can plug into the direct cable can serve a loader of their own, and the loader's checks, the floor included, are only as strong as that cable's isolation.
+### While the Level 3 host is down
 
-Alternatives:
+The node can't boot while the Level 3 host is down: nothing answers its PXE requests. A node that's already running keeps running, but its leases come through the gateway on that host, so they stop, and the node's own lease timeout takes its output to 0 W within the lease's duration plus the ramp. A node that restarts while the host is down doesn't come up at all, so nothing on the box commands the battery or writes its heartbeat. Then the battery's own heartbeat timeout holds it at 0 W: its controller ramps to 0 W by itself once the heartbeat stops changing, with the PLC's watchdog behind it. That's the fail-safe behavior, and it's the same outcome as a lapsed lease: the site loses its output, never its limits. The outage drill shows the heartbeat timeout on the simulated battery today; the node isn't built, so nothing has shown it with the node.
 
-- **A loader on local media choosing between two kernels by a boot counter.** The loader keeps the counter in a UEFI variable while boot services are up, tries the new kernel a set number of times, and falls back. It works without the Level 3 host, but the box needs storage (a USB stick, or the M.2 slot), which the main configuration does without, and the kernels still have to get there: over TFTP, which is proposal 2 with extra steps, or written by something on the box.
+Whether the box's firmware keeps retrying the network boot by itself once the host is back, or stops at its boot menu, is to be checked on the box. Until it is, assume the node needs a power cycle after a host outage that outlasted its PXE attempts.
+
+A site that needs the node to boot on its own, without the host, takes local boot media instead: the first alternative below, a loader on a USB stick or the M.2 slot choosing between two kernels. That costs storage on the box and a way to get kernels onto it, and it changes nothing about how the loader itself is trusted.
+
+### How the loader is authenticated
+
+The loader checks the kernel, but nothing checks the loader yet. **This is open.** The intended answer is UEFI Secure Boot with the project's own keys enrolled: the box's firmware has a Custom mode for key management, in which the project's own platform key (PK), key exchange key (KEK) and signature database (db) entry replace the vendor's, and the loader is signed with the db key. The firmware then checks the loader's signature before it runs it, whether it came over PXE or from local media, and refuses one that isn't signed by a key in db. That also protects the security floor: a variable with boot-services access only can be written by anything that runs before the handoff, so without Secure Boot a loader of an attacker's own could lower it.
+
+It stays open until two things are done. The box's platform key has to be checked first: some firmware has shipped with a test platform key whose private key is public (the issue published as PKfail), and on such firmware Secure Boot proves nothing until it's updated. And the plan puts Secure Boot on our own keys after the interviews, with milestone 6. Until then, anyone who can plug into the direct cable can serve a loader of their own, and the loader's checks, the floor included, are only as strong as that cable's isolation. The threat model ([docs/remote-access.md](remote-access.md#who-and-what-bounds-them)) counts this.
+
+### Considered, and why not
+
+- **A loader on local media choosing between two kernels by a boot counter.** The loader keeps the counter in a UEFI variable while boot services are up, tries the new kernel a set number of times, and falls back. It works without the Level 3 host, but the box needs storage (a USB stick, or the M.2 slot), which the main configuration does without, and the kernels still have to get there: over TFTP, which is decision 2 with extra steps, or written by something on the box. It stays the choice for a site that needs the node to boot without the host.
 - **UEFI `BootNext`** with two boot entries. The firmware does the fallback, but the kernel has to confirm a boot by calling `SetVariable` as a runtime service, which needs runtime services mapped after the handoff and trusts two firmware implementations (OVMF and the box's AMI) to agree.
 - **The KVM option**: the node as a guest, with two disk images on the host. The simplest A/B, but it puts Ubuntu under the node, which the main configuration avoids.
 
-## Proposal 3: how the host OS is updated
+## Decision 3: how the host OS is updated
 
-**Proposed: apt, pinned to a tested snapshot of the Ubuntu archive, as its own channel.**
+**Decided: apt, pinned to a tested snapshot of the Ubuntu archive, as its own channel.**
 
 The Level 3 host's sources point at a dated snapshot of the Ubuntu archive. A new snapshot date is tested on the bench (the CI checks and the outage drill on a host running it), then published as a TUF target, so the fleet moves to it ring by ring, through the same rollout as the gateway. apt checks the archive's own signatures as it always does. Host OS updates never ride in a gateway bundle and never happen during a gateway trial. The updater itself is a package in this channel, and its unit falls back to the previous version's binary, kept beside it, if the new one fails to start.
 
 What it costs: apt has no rollback. A package update that breaks the host is undone by publishing the previous snapshot, which apt may not be able to downgrade to cleanly. That's acceptable while the fleet is the bench and a handful of sites, and the reason to move to an image-based OS later.
 
-Alternatives:
+Considered, and why not:
 
 - **An image-based OS**: two root filesystems, switched by RAUC or Mender, or Ubuntu Core's transactional snap updates. Real rollback for the whole host, at the price of a different way to build and run the host, and of partitioning every site's disk for two roots.
 - **unattended-upgrades from the live archive.** Security fixes arrive within a day, untested, on every site at once: no canary.
@@ -111,9 +123,9 @@ So a release that changes the layout goes out in two steps: first a release that
 
 ## Keys
 
-- An offline root key, kept off every networked machine.
+- An offline root key, kept off every networked machine. The Secure Boot platform key and key exchange key, once they're enrolled, are kept the same way.
 - Under it, separately: the release keys (TUF's targets role, and the node release key) on the build machine, the online keys (snapshot, timestamp and rollout) on the update server, and the certificate authority for the sites' TLS identities (milestone 4b), so losing one never costs the others.
-- Devices pin the root metadata, and through it the release keys. The node's loader pins the node release key.
+- Devices pin the root metadata, and through it the release keys. The node's loader pins the node release key, and the box's firmware will pin the key the loader is signed with, through db, once Secure Boot runs on our own keys.
 - Each site's own key is a file in the updater's state directory until it moves into the TPM, sealed to expected PCR values. A measurement counts only when something checks it: a sealed key, or a remote attestation quote.
 
 ## The drill

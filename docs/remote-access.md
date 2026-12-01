@@ -1,6 +1,6 @@
 # Remote access, and the threat model
 
-**Planned. Nothing in this document is built.** It's the specification remote access (milestone 4d) will be built to, and the threat model the site's design answers to, written first so they can be reviewed first. Durations marked "to start" are starting points.
+**Planned. Nothing in this document is built.** It's the specification remote access (milestone 4d) will be built to, and the threat model the site's design answers to, written first so they can be reviewed first. The choices in it are decided (Nov 30), with the alternatives that were considered under "Considered, and why not". Two of them depart from a first reading of the tools: the certificate's key ID carries the grant's end time, so the reaper needs nothing but sshd's log, and the shell role is `restrict,pty`, since `restrict` alone gives no terminal. Durations marked "to start" are starting points.
 
 ## What it promises
 
@@ -26,7 +26,7 @@ Each line of the `AuthorizedPrincipalsFile` names a principal, with the options 
 
 | Principal | Options | What it allows |
 | --- | --- | --- |
-| `<site>.shell` | `restrict,pty` | a shell on the gateway, and nothing else: no forwarding of any kind |
+| `<site>.shell` | `restrict,pty` | a shell on the gateway, and nothing else: no forwarding of any kind (`restrict` turns off the terminal too, so `pty` gives it back) |
 | `<site>.plc` | `restrict,port-forwarding,permitopen="<plc address>:502"` | a forward to the PLC's Modbus TCP port, and nowhere else; no shell |
 
 A forward to anything not named is refused by sshd. A grant for one site carries that site's principal, so it opens no other site.
@@ -39,7 +39,7 @@ Ubuntu 22.04's OpenSSH 8.9p1 checks a certificate's validity when a session star
 
 Certificates are short, so most of the time expiry is revocation. For an emergency (a lost laptop, an operator who left), the access service adds the key or the serial to a key revocation list (`ssh-keygen -k`). The list reaches sites as a signed target through the update channel ([docs/ota.md](ota.md)), so it's authenticated and its freshness is checked, and the reaper ends any session it names.
 
-## Alternatives
+## Considered, and why not
 
 - **WireGuard** instead of an SSH tunnel. Lighter, and in the kernel since 5.6. But it gives the relay's network a route to the gateway at the IP level, where the tunnel gives it one port, and every session still needs sshd for the certificates, the roles and the record. It runs over UDP, which some site networks block outbound, where an SSH connection on 443 or 22 usually gets out.
 - **A commercial overlay network or remote access product.** A third party's coordination servers in the path of every session to critical equipment, and access rules that live outside this repository.
@@ -81,7 +81,7 @@ The Level 1 field network is trusted only because it's physically isolated: a di
 | A stolen operator laptop | use a certificate until it expires | grants are short, and the revocation list and the reaper end it sooner |
 | An operator acting in bad faith | whatever their grant allows | the grant's scope, the record, and below the gateway the node's clamps and Level 1 |
 | A compromised gateway (Level 3) | forge leases, drop telemetry, write the field network | from milestone 5, the node's clamps, which nothing over the link changes, and the lease rules; the PLC's watchdog and the battery controller's own limits below that. Until milestone 5 the gateway is also the site controller, and only Level 1 bounds it |
-| Someone on the node's direct cable | serve their own loader over PXE | physical access; Secure Boot on our own keys, later |
+| Someone on the node's direct cable | serve their own loader over PXE, which can lower the node's security floor | physical access only, for now; Secure Boot on our own keys is the intended answer, and it's open ([docs/ota.md](ota.md#how-the-loader-is-authenticated)) |
 | Someone on the field network | write any register, use OpenPLC's debugger function codes | physical isolation, and the E-stop |
 
 ### Out of scope

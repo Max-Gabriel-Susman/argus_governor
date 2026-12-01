@@ -40,7 +40,8 @@ The public specifications and documents this repository is written from. Nothing
 - The Uptane Standard for Design and Implementation: TUF adapted for vehicle fleets, and its split between an image repository and a director.
 - RFC 8032 (Ed25519), FIPS 180-4 (SHA-256), RFC 9110 (HTTP range requests), RFC 1952 (gzip) and the POSIX tar format, for the update bundles.
 - RAUC's and Mender's documentation, the off-the-shelf A/B updaters weighed in `docs/ota.md`.
-- The UEFI Specification's variable services and their attributes, the PXE Base Code protocol, and `BootNext`, for the node's image path; RFC 1350 (TFTP) and `dnsmasq(8)`.
+- The UEFI Specification's variable services and their attributes, the PXE Base Code protocol, and `BootNext`, for the node's image path; its Secure Boot chapter (the platform key, the key exchange key and the signature database, and image verification in `LoadImage`), for how the loader is authenticated; RFC 1350 (TFTP) and `dnsmasq(8)`.
+- Binarly's PKfail disclosure (2024): firmware shipped with test platform keys whose private keys are public, for why the box's platform key is checked before Secure Boot on our own keys.
 - systemd manual pages: `systemd.service(5)` (`WatchdogSec=`, `Restart=`), `sd_notify(3)`, `systemd.exec(5)` (`StateDirectory=`), `systemd.resource-control(5)` (`IPAddressAllow=`, `IPAddressDeny=`) and `systemd-timesyncd.service(8)`.
 - `apt-secure(8)` and `sources.list(5)`, and Ubuntu's archive snapshot service, for host OS updates.
 - TCG TPM 2.0 Library Specification: sealing to PCR values and quotes, for the per-site key later.
