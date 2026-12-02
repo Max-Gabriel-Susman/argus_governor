@@ -1264,6 +1264,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_record_from_another_stream_within_a_birth_is_neither_kept_nor_acknowledged() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        let ack = |action: &Action| match action {
+            Action::Ack { through } => Some(*through),
+            _ => None,
+        };
+
+        // The birth's stream is the first record's. Record 2 of another
+        // stream is skipped, so record 3 of this one is past a gap.
+        site.send_from(STREAM, 1, false).await;
+        site.send_from(STREAM + 1, 2, false).await;
+        site.send_from(STREAM, 3, false).await;
+        assert_eq!(site.until(ack).await, 1);
+        site.send_from(STREAM, 2, false).await;
+        assert_eq!(site.until(ack).await, 2);
+        let streams = host.streams.lock().unwrap();
+        assert_eq!(streams.through("bench-1", STREAM), Some(2));
+        assert_eq!(streams.through("bench-1", STREAM + 1), None);
+    }
+
+    #[tokio::test]
     async fn a_record_is_on_disk_before_the_host_acknowledges_it() {
         let bench = Bench::start();
         let offers = fixed(3000, 0);
