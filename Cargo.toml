@@ -92,10 +92,6 @@ libc = "=0.2.191"
 # license, which deny.toml doesn't allow, for queries that are cheap to
 # prepare anyway. fallible_uint passes u64s in and out, range-checked.
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
-# The gateway's Modbus TCP client for a battery behind its own controller
-# (--battery modbus), until the core's own codec (milestone 3). TCP only:
-# without the default features, which add RTU over a serial port.
-tokio-modbus = { version = "=0.17.0", default-features = false, features = ["tcp"] }
 # TLS for governor_mqtt's connection to the broker. Without the default
 # features, which pick aws-lc-rs for the crypto (a C and assembly build of
 # its own): ring instead, TLS 1.3 only. ring is under Apache-2.0 and ISC,
@@ -109,6 +105,7 @@ rustls-pki-types = { version = "=1.16.0", features = ["std"] }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
+governor_modbus = { path = "crates/modbus" }
 governor_mqtt = { path = "crates/mqtt" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }

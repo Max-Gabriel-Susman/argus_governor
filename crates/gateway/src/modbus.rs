@@ -26,10 +26,12 @@ use std::time::Duration;
 
 use governor_core::time::Instant;
 use governor_core::units::Soc;
+use governor_modbus::tcp::{self, Header};
+use governor_modbus::{ExceptionCode, Registers, Request, Response};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
-use tokio_modbus::client::{Context, Reader, Writer};
-use tokio_modbus::{ExceptionCode, Slave};
 use tracing::{info, warn};
 
 use crate::clock::Clock;
@@ -119,7 +121,11 @@ impl Battery {
 #[derive(Debug)]
 pub enum Error {
     Connect(io::Error),
-    Modbus(tokio_modbus::Error),
+    /// The connection failed after it was made.
+    Io(io::Error),
+    /// The battery answered with bytes that aren't Modbus, or that don't
+    /// answer the request.
+    Protocol(governor_modbus::Error),
     Exception(u16, ExceptionCode),
     TimedOut,
     Profile(ProfileError),
@@ -130,7 +136,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect(e) => write!(f, "can't connect: {e}"),
-            Self::Modbus(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Protocol(e) => write!(f, "a response that isn't one: {e}"),
             Self::Exception(address, code) => {
                 write!(f, "the battery refused a request at {address}: {code:?}")
             }
@@ -147,39 +154,90 @@ impl fmt::Display for Error {
     }
 }
 
-/// One request, within the timeout.
-async fn request<T>(
-    address: u16,
-    call: impl Future<Output = tokio_modbus::Result<T>>,
-) -> Result<T, Error> {
-    match tokio::time::timeout(TIMEOUT, call).await {
-        Err(_) => Err(Error::TimedOut),
-        Ok(Err(e)) => Err(Error::Modbus(e)),
-        Ok(Ok(Err(code))) => Err(Error::Exception(address, code)),
-        Ok(Ok(Ok(value))) => Ok(value),
+/// A Modbus TCP client on one connection, through governor_modbus: one
+/// request at a time, each answered before the next goes, under a
+/// transaction identifier of its own.
+pub struct Context {
+    stream: TcpStream,
+    unit: u8,
+    transaction: u16,
+    buf: [u8; tcp::MAX_ADU],
+}
+
+impl Context {
+    /// Sends `request` and returns the registers a read gave (none for a
+    /// write), all within the timeout. A response must carry the request's
+    /// transaction and unit and answer it; an exception is an error naming
+    /// the request's first register.
+    async fn call(&mut self, request: Request<'_>) -> Result<Vec<u16>, Error> {
+        match tokio::time::timeout(TIMEOUT, self.exchange(&request)).await {
+            Err(_) => Err(Error::TimedOut),
+            Ok(result) => result,
+        }
+    }
+
+    async fn exchange(&mut self, request: &Request<'_>) -> Result<Vec<u16>, Error> {
+        self.transaction = self.transaction.wrapping_add(1);
+        let header = Header {
+            transaction: self.transaction,
+            unit: self.unit,
+        };
+        let n = tcp::encode(&mut self.buf, header, request).map_err(Error::Protocol)?;
+        self.stream
+            .write_all(&self.buf[..n])
+            .await
+            .map_err(Error::Io)?;
+        let head: &mut [u8; tcp::HEADER] = (&mut self.buf[..tcp::HEADER]).try_into().unwrap();
+        self.stream.read_exact(head).await.map_err(Error::Io)?;
+        let (got, n) = tcp::header(head).map_err(Error::Protocol)?;
+        let pdu = &mut self.buf[tcp::HEADER..tcp::HEADER + n];
+        self.stream.read_exact(pdu).await.map_err(Error::Io)?;
+        if got != header {
+            return Err(Error::Protocol(governor_modbus::Error::Mismatch));
+        }
+        let response = Response::decode(pdu).map_err(Error::Protocol)?;
+        response.answers(request).map_err(Error::Protocol)?;
+        match response {
+            Response::Exception(e) => Err(Error::Exception(request.address(), e.code)),
+            Response::ReadHoldingRegisters { values } => Ok(values.iter().collect()),
+            Response::WriteSingleRegister { .. } | Response::WriteMultipleRegisters { .. } => {
+                Ok(Vec::new())
+            }
+        }
     }
 }
 
 async fn write(ctx: &mut Context, w: &Write) -> Result<(), Error> {
-    request(w.address, ctx.write_multiple_registers(w.address, &w.words)).await
+    ctx.call(Request::WriteMultipleRegisters {
+        address: w.address,
+        values: Registers::Words(&w.words),
+    })
+    .await
+    .map(|_| ())
 }
 
 async fn read(ctx: &mut Context, r: Read) -> Result<Vec<u16>, Error> {
-    request(r.address, ctx.read_holding_registers(r.address, r.count)).await
+    ctx.call(Request::ReadHoldingRegisters {
+        address: r.address,
+        quantity: r.count,
+    })
+    .await
 }
 
 /// Connects, reads the scale factors, and enables the battery.
 pub async fn connect(address: SocketAddr, profile: &Profile) -> Result<(Context, Map), Error> {
-    let slave = Slave(profile.unit_id);
-    let mut ctx = match tokio::time::timeout(
-        TIMEOUT,
-        tokio_modbus::client::tcp::connect_slave(address, slave),
-    )
-    .await
-    {
+    let stream = match tokio::time::timeout(TIMEOUT, TcpStream::connect(address)).await {
         Err(_) => return Err(Error::TimedOut),
         Ok(Err(e)) => return Err(Error::Connect(e)),
-        Ok(Ok(ctx)) => ctx,
+        Ok(Ok(stream)) => stream,
+    };
+    // Each request is small and waited on, so it goes at once.
+    stream.set_nodelay(true).map_err(Error::Connect)?;
+    let mut ctx = Context {
+        stream,
+        unit: profile.unit_id,
+        transaction: 0,
+        buf: [0; tcp::MAX_ADU],
     };
     let mut scales = Vec::new();
     for at in profile.scale_registers() {
@@ -287,6 +345,8 @@ mod tests {
         refuse: Option<u16>,
         /// How many connections it has accepted.
         connections: usize,
+        /// Answer the next request under another transaction identifier.
+        stray: bool,
     }
 
     /// A stand-in for a Modbus TCP device on a loopback port: function codes
@@ -350,6 +410,9 @@ mod tests {
                 }
             };
             let mut frame = header[..4].to_vec();
+            if std::mem::take(&mut state.lock().unwrap().stray) {
+                frame[1] = frame[1].wrapping_add(1);
+            }
             frame.extend(((reply.len() + 1) as u16).to_be_bytes());
             frame.push(header[6]);
             frame.extend(reply);
@@ -502,6 +565,21 @@ mod tests {
         let profile = profile::parse(SUNSPEC).unwrap();
         let e = connect(address, &profile).await.err().unwrap();
         assert!(matches!(e, Error::Profile(_)), "{e}");
+        assert!(state.lock().unwrap().writes.is_empty(), "nothing enabled");
+    }
+
+    #[tokio::test]
+    async fn an_answer_under_another_transaction_is_an_error() {
+        let mut device_state = sunspec_device();
+        device_state.stray = true;
+        let state = Arc::new(Mutex::new(device_state));
+        let address = device(state.clone()).await;
+        let profile = profile::parse(SUNSPEC).unwrap();
+        let e = connect(address, &profile).await.err().unwrap();
+        assert!(
+            matches!(e, Error::Protocol(governor_modbus::Error::Mismatch)),
+            "{e}"
+        );
         assert!(state.lock().unwrap().writes.is_empty(), "nothing enabled");
     }
 
