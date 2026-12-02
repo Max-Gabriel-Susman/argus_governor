@@ -1306,6 +1306,34 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_past_the_largest_remaining_length_cant_be_written() {
+        // A QoS 0 PUBLISH on "t" has three bytes of body before its
+        // payload, so this one's body is exactly the largest remaining
+        // length four bytes can carry (2.2.3).
+        let mut packet = Packet::Publish(Publish {
+            topic: "t".into(),
+            qos: QoS::AtMostOnce,
+            packet_id: None,
+            retain: false,
+            dup: false,
+            payload: vec![0; MAX_REMAINING_LENGTH - 3],
+        });
+        let mut out = Vec::new();
+        packet.encode(&mut out).unwrap();
+        assert_eq!(out[..5], [0x30, 0xff, 0xff, 0xff, 0x7f]);
+        assert_eq!(out.len(), 5 + MAX_REMAINING_LENGTH);
+        drop(out);
+        // One byte more needs a fifth byte of length, which no reader takes.
+        let Packet::Publish(publish) = &mut packet else {
+            unreachable!()
+        };
+        publish.payload.push(0);
+        let mut out = vec![1, 2, 3];
+        assert_eq!(packet.encode(&mut out), Err(EncodeError::TooLarge));
+        assert_eq!(out, [1, 2, 3], "nothing written");
+    }
+
+    #[test]
     fn a_remaining_length_past_four_bytes_is_an_error() {
         assert_eq!(
             Packet::decode(&[0x30, 0xff, 0xff, 0xff, 0xff, 0x01], usize::MAX),
