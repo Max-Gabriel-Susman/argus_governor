@@ -579,7 +579,8 @@ fn the_broker_listens_on_loopback_only_with_tls_13_and_a_certificate_required() 
 }
 
 /// compose.yaml's broker has the plain broker's login and access settings,
-/// with the same access list. Neither file has been brought up yet.
+/// with the same access list, and sees none of the clients' keys. Neither
+/// file has been brought up yet.
 #[test]
 fn composes_broker_takes_the_same_logins_and_access_list() {
     let conf = std::fs::read_to_string(repo().join("scada/mosquitto/compose.conf")).unwrap();
@@ -604,6 +605,19 @@ fn composes_broker_takes_the_same_logins_and_access_list() {
             .any(|line| line.trim() == "- ./mosquitto/acl:/governor/acl:ro"),
         "compose mounts the access list"
     );
+    // Of the certificates' directory, only the three files the broker reads.
+    let mounted: Vec<&str> = compose
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- ${CERTS_DIR"))
+        .collect();
+    let wanted: Vec<String> = ["ca.crt", "broker.crt", "broker.key"]
+        .iter()
+        .map(|file| {
+            format!("- ${{CERTS_DIR:?set it in scada/.env}}/{file}:/governor/certs/{file}:ro")
+        })
+        .collect();
+    assert_eq!(mounted, wanted);
 }
 
 /// Started as root, as in CI's container, mosquitto would otherwise switch to
@@ -729,17 +743,35 @@ fn make_certs_gives_each_client_a_certificate_from_the_authority_and_keeps_keys_
         assert_eq!(mode(&format!("{name}.key")), 0o600, "{name}.key");
         assert_eq!(mode(&format!("{name}.crt")), 0o644, "{name}.crt");
     }
-    assert_eq!(
-        std::fs::metadata(certs.path("ca.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    // The authority's key signed them and is gone: it's never in the
+    // directory the broker reads.
+    assert!(!certs.path("ca.key").exists());
     // The defaults weren't made, since clients were named.
     assert!(!certs.path("bench-1.crt").exists());
     assert!(!certs.path("host.crt").exists());
+}
+
+/// The authority's key is made in a directory of its own under TMPDIR, and
+/// that directory goes once the certificates are signed.
+#[test]
+fn make_certs_leaves_the_authoritys_key_nowhere() {
+    let tmp = Scratch::new("authority-tmp");
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let certs = Scratch::new("authority-certs");
+    let out = Command::new(script("make-certs.sh"))
+        .arg(&certs.0)
+        .env("TMPDIR", &tmp.0)
+        .output()
+        .expect("scripts/make-certs.sh wouldn't run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(certs.path("ca.crt").exists());
+    assert!(!certs.path("ca.key").exists());
+    let left: Vec<_> = std::fs::read_dir(&tmp.0).unwrap().collect();
+    assert!(left.is_empty(), "left in TMPDIR: {left:?}");
 }
 
 /// What openssl prints of a certificate's basic constraints, key usage and
@@ -840,7 +872,6 @@ fn make_certs_makes_the_site_and_the_host_by_default() {
             "broker.crt",
             "broker.key",
             "ca.crt",
-            "ca.key",
             "host.crt",
             "host.key"
         ]
@@ -857,12 +888,12 @@ fn make_certs_refuses_the_repository_a_used_directory_and_bad_names() {
     assert!(!inside.exists(), "a refused directory is never made");
 
     let certs = certificates("bench-certs", &[]);
-    let before = std::fs::read(certs.path("ca.key")).unwrap();
+    let before = std::fs::read(certs.path("ca.crt")).unwrap();
     let out = make_certs(&certs.0, &[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("already holds an authority"));
     assert_eq!(
-        std::fs::read(certs.path("ca.key")).unwrap(),
+        std::fs::read(certs.path("ca.crt")).unwrap(),
         before,
         "the authority kept"
     );
@@ -906,6 +937,40 @@ fn broker_sh_refuses_a_bad_port_and_a_directory_without_certificates() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't a directory"));
     assert!(!empty.path("mosquitto.conf").exists(), "nothing written");
+}
+
+/// A set made before make-certs.sh deleted the authority's key still has it
+/// beside the broker's: broker.sh won't run a broker that could read it.
+#[test]
+fn broker_sh_refuses_a_directory_that_holds_the_authoritys_key() {
+    let certs = certificates("bench-old-set", &[]);
+    std::fs::write(certs.path("ca.key"), "a key\n").unwrap();
+    let mut child = Command::new(script("broker.sh"))
+        .arg(&certs.0)
+        .arg(free_port().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A broker that started anyway would never exit by itself.
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > NEVER {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("broker.sh ran a broker on a directory holding ca.key");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("holds the authority's key"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!certs.path("mosquitto.conf").exists(), "nothing written");
 }
 
 /// The certificates' path goes into the config through sed, where `&` stands

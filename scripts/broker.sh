@@ -45,6 +45,12 @@ for file in ca.crt broker.crt broker.key; do
         exit 2
     fi
 done
+# A set from before make-certs.sh deleted the authority's key: the broker
+# would be able to read it, and with it sign a certificate for any name.
+if [[ -e "$certs/ca.key" ]]; then
+    echo "broker: $certs holds the authority's key, ca.key, which the broker could read; make a fresh set with scripts/make-certs.sh, which keeps it out" >&2
+    exit 2
+fi
 mosquitto=$(command -v mosquitto || echo /usr/sbin/mosquitto)
 if [[ ! -x "$mosquitto" ]]; then
     echo "broker: needs mosquitto: sudo apt install mosquitto, then sudo systemctl disable --now mosquitto" >&2

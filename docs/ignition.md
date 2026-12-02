@@ -36,7 +36,7 @@ The cost: the broker shares Ignition's network, so recreating the `ignition` con
   scripts/make-certs.sh ~/governor-certs bench-1 ignition argus-input
   ```
 
-  `bench-1` is the site, `ignition` is Ignition's MQTT Engine and `argus-input` the decoder adapter. Each certificate's name is its user name at the broker, and the broker's access list, `scada/mosquitto/acl`, which compose mounts beside its config, decides by it what each client may publish and receive: each its own node's messages, and `ignition` a primary host's too.
+  `bench-1` is the site, `ignition` is Ignition's MQTT Engine and `argus-input` the decoder adapter. Name every client now: the authority's key is deleted once it has signed these, so adding one later means a new set. Each certificate's name is its user name at the broker, and the broker's access list, `scada/mosquitto/acl`, which compose mounts beside its config, decides by it what each client may publish and receive: each its own node's messages, and `ignition` a primary host's too.
 
 ### 2. The settings
 
@@ -49,7 +49,7 @@ read -rs -p "admin password: " pw && printf '%s' "$pw" > secrets/gateway-admin-p
 chmod 644 secrets/gateway-admin-password
 ```
 
-Then fill in `.env`: the admin user name, the license key, the activation token, the path to the `.modl` file, the certificate directory, and your user and group IDs (`id -u` and `id -g`), which the broker runs as so it can read the keys. The password file has to be readable by the user inside Ignition's container, hence the 644; the `secrets` directory itself is 700, so nobody else on the workstation can reach it. `.gitignore` keeps `.env` and `secrets/` out of the repository.
+Then fill in `.env`: the admin user name, the license key, the activation token, the path to the `.modl` file, the certificate directory, and your user and group IDs (`id -u` and `id -g`), which the broker runs as so it can read its key, which only you can (started as root, the image's mosquitto would switch to its own user, who can't: inferred from mosquitto's behavior as a plain process, not yet seen in the container). Of the certificate directory, compose mounts only `ca.crt`, `broker.crt` and `broker.key` into the broker, never the clients' keys. The password file has to be readable by the user inside Ignition's container, hence the 644; the `secrets` directory itself is 700, so nobody else on the workstation can reach it. `.gitignore` keeps `.env` and `secrets/` out of the repository.
 
 ### 3. Up
 

@@ -54,13 +54,18 @@ services:
     network_mode: service:ignition
     depends_on:
       - ignition
-    # As you, so it can read the keys in CERTS_DIR, which only you can.
+    # As you, so it can read the broker's key in CERTS_DIR, which only you
+    # can. Started as root, the image's mosquitto would switch to its own
+    # mosquitto user, who can't.
     user: "${HOST_UID:?set it in scada/.env}:${HOST_GID:?set it in scada/.env}"
     command: ["mosquitto", "-c", "/governor/mosquitto.conf"]
     volumes:
       - ./mosquitto/compose.conf:/governor/mosquitto.conf:ro
       - ./mosquitto/acl:/governor/acl:ro
-      - ${CERTS_DIR:?set it in scada/.env}:/governor/certs:ro
+      # The three files the broker needs, and none of the clients' keys.
+      - ${CERTS_DIR:?set it in scada/.env}/ca.crt:/governor/certs/ca.crt:ro
+      - ${CERTS_DIR:?set it in scada/.env}/broker.crt:/governor/certs/broker.crt:ro
+      - ${CERTS_DIR:?set it in scada/.env}/broker.key:/governor/certs/broker.key:ro
 
 volumes:
   ignition-data:
