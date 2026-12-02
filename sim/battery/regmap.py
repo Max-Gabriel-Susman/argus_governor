@@ -286,12 +286,19 @@ def from_raw(raw, sf, quantity):
     return raw // 10 ** -exp
 
 
-def clamp_raw(kind, raw):
-    """A raw value held inside its type, short of the not-implemented
-    pattern, so a reading off the end of a type shows its limit."""
+def carried(kind):
+    """The lowest and highest raw values a reading of the type can show:
+    the type's range, short of the not-implemented pattern."""
     _, low, high, _ = TYPES[kind]
     if kind.startswith('int'):
         low += 1
     else:
         high -= 1
+    return low, high
+
+
+def clamp_raw(kind, raw):
+    """A raw value held inside its type, short of the not-implemented
+    pattern, so a reading off the end of a type shows its limit."""
+    low, high = carried(kind)
     return max(low, min(high, raw))

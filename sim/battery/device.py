@@ -11,8 +11,8 @@ write enable first. Anything else is refused and changes nothing.
 """
 
 from battery import Battery
-from regmap import (ILLEGAL_ADDRESS, ILLEGAL_VALUE, MILLI, POINTS, clamp_raw,
-                    decode_raw, encode_raw, from_raw, to_raw)
+from regmap import (ILLEGAL_ADDRESS, ILLEGAL_VALUE, MILLI, POINTS, carried,
+                    clamp_raw, decode_raw, encode_raw, from_raw, to_raw)
 
 # Points the battery doesn't hold itself, and their values before any write.
 LOCAL = {'write_enable': 0}
@@ -23,6 +23,49 @@ GATES = {'wset_ena': 1, 'wset_mod': 1, 'varset_ena': 1, 'varset_mod': 4}
 
 # The battery's names for the setpoints.
 SETPOINTS = {'wset': 'wset_mw', 'varset': 'varset_mvar'}
+
+
+def check_fits(profile, config):
+    """Refuses, with a ValueError naming the option, a setting that some
+    point of the profile can't carry at its type and scale factor, which the
+    device would otherwise serve held at the type's limit without a word: a
+    master would read the wrong rating, timeout or output."""
+    # For each point whose readings come from a setting: the option, its
+    # value, the most the point can read (in the simulator's units), and
+    # whether it reads that much either way.
+    reach = {
+        'w': ('--w-max', config.w_max, config.w_max * 1000, True),
+        'w_max': ('--w-max', config.w_max, config.w_max * 1000, False),
+        'var': ('--var-max', config.var_max, config.var_max * 1000, True),
+        'var_max': ('--var-max', config.var_max, config.var_max * 1000, False),
+        'wh_rating': ('--capacity-wh', config.capacity_wh, config.capacity_wh * 1000, False),
+        'wh_avail': ('--capacity-wh', config.capacity_wh, config.capacity_wh * 1000, False),
+        'heartbeat_timeout_ms': ('--heartbeat-timeout-ms', config.heartbeat_timeout_ms,
+                                 config.heartbeat_timeout_ms, False),
+    }
+    for point in profile.points:
+        if point.name not in reach:
+            continue
+        option, given, most, both_ways = reach[point.name]
+        sf = profile.scale(point)
+        quantity = POINTS[point.name]
+        low, high = carried(point.kind)
+        raws = [to_raw(most, sf, quantity)]
+        if both_ways:
+            raws.append(to_raw(-most, sf, quantity))
+        if not all(low <= raw <= high for raw in raws):
+            raise ValueError(
+                f'{option} {given} is past what {profile.name} can show: point {point.name} '
+                f'at {point.address} ({point.kind}, scale factor {sf}) reads at most '
+                f'{shown(high, sf)}')
+
+
+def shown(raw, sf):
+    """A raw value times ten to the `sf`, written out exactly."""
+    if sf >= 0:
+        return str(raw * 10 ** sf)
+    whole, frac = divmod(raw, 10 ** -sf)
+    return f'{whole}.{frac:0{-sf}d}'
 
 
 class Device:

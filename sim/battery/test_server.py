@@ -13,13 +13,14 @@ import os
 import socket
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import battery_sim  # noqa: E402
 import regmap  # noqa: E402
 from battery import Config  # noqa: E402
-from device import Device  # noqa: E402
+from device import Device, check_fits  # noqa: E402
 
 PROFILES = os.path.join(HERE, '..', '..', 'profiles')
 
@@ -107,6 +108,10 @@ class OverTcp(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r.isError())
 
 
+async def no_serve(*args, **kwargs):
+    pass
+
+
 class CommandLine(unittest.TestCase):
     def test_it_listens_only_on_loopback(self):
         self.assertEqual(battery_sim.parse_listen('127.0.0.1:1502'), ('127.0.0.1', 1502))
@@ -128,6 +133,33 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(battery_sim.main(['--profile', '/nonexistent.json']), 2)
             self.assertEqual(battery_sim.main(['--profile', os.path.join(PROFILES, 'sunspec.json'),
                                                '--soc-permille', '1001']), 2)
+
+    def test_a_setting_the_profile_cannot_show_exits_with_status_2(self):
+        sunspec = os.path.join(PROFILES, 'sunspec.json')
+        awkward = os.path.join(PROFILES, 'vendor-awkward.json')
+        for profile, option, value, point in (
+                (sunspec, '--capacity-wh', '100000', 'wh_rating'),
+                (sunspec, '--heartbeat-timeout-ms', '70000', 'heartbeat_timeout_ms'),
+                (sunspec, '--w-max', '40000', 'point w '),
+                (sunspec, '--var-max', '40000', 'point var '),
+                (awkward, '--heartbeat-timeout-ms', '70000', 'heartbeat_timeout_ms'),
+                # 700 kWh is 70000 tens of watt-hours, past uint16.
+                (awkward, '--capacity-wh', '700000', 'wh_rating')):
+            err = io.StringIO()
+            # Were it to start, it would serve until stopped: don't.
+            with contextlib.redirect_stderr(err), mock.patch.object(battery_sim, 'serve', no_serve):
+                self.assertEqual(battery_sim.main(['--profile', profile, option, value]), 2,
+                                 msg=f'{profile} {option} {value}')
+            self.assertIn(f'{option} {value}', err.getvalue())
+            self.assertIn(point, err.getvalue())
+
+    def test_the_largest_settings_each_profile_can_show_are_accepted(self):
+        for name, settings in (
+                ('sunspec.json', dict(capacity_wh=65534, heartbeat_timeout_ms=65534,
+                                      w_max=32767, var_max=32767)),
+                ('vendor-awkward.json', dict(capacity_wh=655340, heartbeat_timeout_ms=65534,
+                                             w_max=40000, var_max=40000))):
+            check_fits(regmap.load(os.path.join(PROFILES, name)), Config(**settings))
 
 
 if __name__ == '__main__':

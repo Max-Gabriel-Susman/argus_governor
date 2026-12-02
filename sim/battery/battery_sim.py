@@ -13,6 +13,10 @@ The master must change the heartbeat register at least once every timeout
 setpoint written after that is kept, and acted on once a beat revives the
 battery. Until the first beat, and without the enable, it holds 0 W.
 
+It refuses to start (exit 2) with a capacity, rating or heartbeat timeout
+that a point of the profile can't show at its type and scale factor, rather
+than serve it held at the type's limit.
+
 Once a second it prints a status line on stdout, for whoever is watching:
 
     battery t_ms=12000 output_w=3000 output_var=1500 soc_permille=497
@@ -40,7 +44,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import battery  # noqa: E402
 import regmap  # noqa: E402
-from device import Device  # noqa: E402
+from device import Device, check_fits  # noqa: E402
 
 # The function codes for holding registers: read (3), write one (6) and
 # write several (16). The map is all holding registers, as SunSpec's is.
@@ -164,6 +168,7 @@ def main(argv=None):
             capacity_wh=args.capacity_wh, start_soc_permille=args.soc_permille,
             w_max=args.w_max, var_max=args.var_max, ramp_w_per_s=args.ramp_w_per_s,
             heartbeat_timeout_ms=args.heartbeat_timeout_ms).check()
+        check_fits(profile, config)
     except (OSError, ValueError) as e:
         print(f'battery: {e}', file=sys.stderr)
         return 2
