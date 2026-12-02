@@ -6,6 +6,10 @@
 #
 # CERTS is a directory made by scripts/make-certs.sh. PORT defaults to 8883.
 # The filled-in config goes in CERTS/mosquitto.conf. Stop it with Ctrl-C.
+#
+# Run as root (as in CI's container), mosquitto runs as the owner of CERTS,
+# who can read the broker's key, rather than switching to its own mosquitto
+# user, who can't. Run as anyone else, it runs as you.
 
 set -euo pipefail
 
@@ -35,6 +39,16 @@ if [[ ! -x "$mosquitto" ]]; then
     exit 2
 fi
 
+# The user mosquitto runs as if it's started as root: the owner of the
+# certificates, since make-certs.sh leaves the keys readable by their owner
+# alone. Started by anyone else, mosquitto ignores the setting.
+owner=$(stat -c %U "$certs")
+if [[ ! "$owner" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ || "$owner" == UNKNOWN ]]; then
+    echo "broker: $certs belongs to a user without a name ($(stat -c %u "$certs")); mosquitto couldn't run as them" >&2
+    exit 2
+fi
+
 template="$(dirname "$0")/../scada/mosquitto/mosquitto.conf"
-sed -e "s|@PORT@|$((10#$port))|g" -e "s|@CERTS@|$certs|g" "$template" >"$certs/mosquitto.conf"
+sed -e "s|@PORT@|$((10#$port))|g" -e "s|@CERTS@|$certs|g" -e "s|@USER@|$owner|g" \
+    "$template" >"$certs/mosquitto.conf"
 exec "$mosquitto" -c "$certs/mosquitto.conf"

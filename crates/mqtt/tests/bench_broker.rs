@@ -295,6 +295,7 @@ fn the_broker_listens_on_loopback_only_with_tls_13_and_a_certificate_required() 
         "use_identity_as_username true",
         "tls_version tlsv1.3",
         "per_listener_settings false",
+        "user @USER@",
     ] {
         assert!(settings.contains(&wanted), "{wanted} is missing");
     }
@@ -303,6 +304,83 @@ fn the_broker_listens_on_loopback_only_with_tls_13_and_a_certificate_required() 
         .filter(|line| line.starts_with("listener "))
         .count();
     assert_eq!(listeners, 1, "one listener, on loopback");
+}
+
+/// Started as root, as in CI's container, mosquitto would otherwise switch to
+/// its own mosquitto user, who can't read the broker's key. Started as anyone
+/// else it runs as them anyway, so this holds either way.
+#[test]
+fn the_broker_runs_as_the_owner_of_its_certificates() {
+    use std::os::unix::fs::MetadataExt;
+    let certs = certificates("bench-owner", &[]);
+    let broker = Broker::start(&certs);
+    let owner_uid = std::fs::metadata(&certs.0).unwrap().uid();
+    let owner = Command::new("id")
+        .args(["-un", &owner_uid.to_string()])
+        .output()
+        .expect("id wouldn't run");
+    let owner = String::from_utf8(owner.stdout).unwrap();
+    let config = std::fs::read_to_string(certs.path("mosquitto.conf")).unwrap();
+    assert!(
+        config
+            .lines()
+            .any(|line| line.trim() == format!("user {}", owner.trim())),
+        "the config names the certificates' owner, {}:\n{config}",
+        owner.trim()
+    );
+    for placeholder in ["@PORT@", "@CERTS@", "@USER@"] {
+        assert!(!config.contains(placeholder), "{placeholder} is filled in");
+    }
+    // broker.sh execs mosquitto, so the child is mosquitto itself, and by now
+    // it listens, so it has switched users if it was going to.
+    assert_eq!(
+        uids(broker.child.id()),
+        [owner_uid, owner_uid],
+        "mosquitto runs as the owner, real and effective:\n{}",
+        broker.log()
+    );
+}
+
+/// Root starting a broker on someone else's certificates: mosquitto runs as
+/// their owner, not as root and not as its own mosquitto user. Only root can
+/// give the certificates away, so run as anyone else this only says so.
+#[test]
+fn started_by_root_on_another_users_certificates_the_broker_runs_as_that_user() {
+    use std::os::unix::fs::MetadataExt;
+    if uids(std::process::id())[1] != 0 {
+        println!("not run: only root can give the certificates to another user");
+        return;
+    }
+    let certs = certificates("bench-nobody", &[]);
+    let chown = Command::new("chown")
+        .args(["-R", "nobody"])
+        .arg(&certs.0)
+        .status()
+        .expect("chown wouldn't run");
+    assert!(chown.success());
+    let nobody = std::fs::metadata(&certs.0).unwrap().uid();
+    assert_ne!(nobody, 0);
+    let broker = Broker::start(&certs);
+    let config = std::fs::read_to_string(certs.path("mosquitto.conf")).unwrap();
+    assert!(config.lines().any(|line| line.trim() == "user nobody"));
+    assert_eq!(
+        uids(broker.child.id()),
+        [nobody, nobody],
+        "mosquitto runs as nobody:\n{}",
+        broker.log()
+    );
+}
+
+/// A process's real and effective user IDs, from /proc.
+fn uids(pid: u32) -> [u32; 2] {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let mut ids = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .expect("no Uid line")
+        .split_whitespace()
+        .map(|id| id.parse().unwrap());
+    [ids.next().unwrap(), ids.next().unwrap()]
 }
 
 #[test]
