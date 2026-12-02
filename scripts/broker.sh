@@ -5,7 +5,8 @@
 #     scripts/broker.sh CERTS [PORT]
 #
 # CERTS is a directory made by scripts/make-certs.sh. PORT defaults to 8883.
-# The filled-in config goes in CERTS/mosquitto.conf. Stop it with Ctrl-C.
+# The filled-in config goes in CERTS/mosquitto.conf, and a copy of the access
+# list (scada/mosquitto/acl) in CERTS/acl. Stop it with Ctrl-C.
 # CERTS's path can't hold '&', '|', '\' or a newline (a space is fine).
 #
 # Run as root (as in CI's container), mosquitto runs as the owner of CERTS,
@@ -59,7 +60,14 @@ if [[ ! "$owner" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ || "$owner" == UNKNOWN ]]; th
     exit 2
 fi
 
-template="$(dirname "$0")/../scada/mosquitto/mosquitto.conf"
+conf="$(dirname "$0")/../scada/mosquitto"
 sed -e "s|@PORT@|$((10#$port))|g" -e "s|@CERTS@|$certs|g" -e "s|@USER@|$owner|g" \
-    "$template" >"$certs/mosquitto.conf"
+    "$conf/mosquitto.conf" >"$certs/mosquitto.conf"
+# The access list goes beside it, where the config names it, owned by the
+# user mosquitto runs as and their group, and readable by them alone, as
+# mosquitto wants (it warns otherwise).
+install -m 600 "$conf/acl" "$certs/acl"
+if ((EUID == 0)); then
+    chown "$owner:" "$certs/acl"
+fi
 exec "$mosquitto" -c "$certs/mosquitto.conf"

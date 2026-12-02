@@ -59,6 +59,7 @@ services:
     command: ["mosquitto", "-c", "/governor/mosquitto.conf"]
     volumes:
       - ./mosquitto/compose.conf:/governor/mosquitto.conf:ro
+      - ./mosquitto/acl:/governor/acl:ro
       - ${CERTS_DIR:?set it in scada/.env}:/governor/certs:ro
 
 volumes:

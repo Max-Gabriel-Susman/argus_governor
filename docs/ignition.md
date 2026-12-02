@@ -36,7 +36,7 @@ The cost: the broker shares Ignition's network, so recreating the `ignition` con
   scripts/make-certs.sh ~/governor-certs bench-1 ignition argus-input
   ```
 
-  `bench-1` is the site, `ignition` is Ignition's MQTT Engine and `argus-input` the decoder adapter. Each certificate's name is its user name at the broker.
+  `bench-1` is the site, `ignition` is Ignition's MQTT Engine and `argus-input` the decoder adapter. Each certificate's name is its user name at the broker, and the broker's access list, `scada/mosquitto/acl`, which compose mounts beside its config, decides by it what each client may publish and receive: each its own node's messages, and `ignition` a primary host's too.
 
 ### 2. The settings
 
@@ -65,7 +65,7 @@ The first start takes a few minutes while the gateway activates its license and 
 In the gateway's web interface, under MQTT Engine's settings:
 
 - Add a server: `ssl://127.0.0.1:8883`, with `ca.crt` as the authority, and `ignition.crt` and `ignition.key` as the client certificate and key.
-- Set the Primary Host ID, `ignition` say. MQTT Engine then publishes Sparkplug 3.0's STATE for it on `spBv1.0/STATE/ignition`, online and retained, with an offline will. Start the gateway with the same ID as its primary host, so it publishes its NBIRTH only while Ignition is online.
+- Set the Primary Host ID to `ignition`, the name on its certificate: the broker's access list (`scada/mosquitto/acl`) lets only the `ignition` certificate publish `spBv1.0/STATE/ignition`, and only it and `host` send a node commands, so another ID would need its own lines there. MQTT Engine then publishes Sparkplug 3.0's STATE for it on `spBv1.0/STATE/ignition`, online and retained, with an offline will. Start the gateway with the same ID as its primary host, so it publishes its NBIRTH only while Ignition is online.
 - Make sure MQTT Engine lets tag writes through as NCMDs (it has settings to block node and device commands).
 
 ### 5. The site

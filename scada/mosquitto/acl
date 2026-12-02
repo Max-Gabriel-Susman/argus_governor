@@ -1,0 +1,46 @@
+# Who may publish and receive what at the bench's broker, by the user name
+# each client logs in as: its certificate's common name (the config's
+# use_identity_as_username), so the certificate decides it. Both the plain
+# broker's config (mosquitto.conf, through scripts/broker.sh) and the
+# compose file's (compose.conf) use this file. Mosquitto lets any client
+# subscribe to anything, but delivers it only what it may read here, and
+# drops whatever it publishes that it may not write.
+
+# Every client, as the edge node its certificate names (%u), in any group:
+# it publishes its own birth, data and death (the death as its will), and
+# reads the commands sent to it and every primary host's STATE. Nothing
+# here lets one node speak for another.
+pattern write spBv1.0/+/NBIRTH/%u
+pattern write spBv1.0/+/NDATA/%u
+pattern write spBv1.0/+/NDEATH/%u
+pattern read spBv1.0/+/NCMD/%u
+# Mosquitto warns that this last pattern names no client: it's meant for all.
+pattern read spBv1.0/STATE/+
+
+# The primary hosts: the stand-in host (sim/upstream, host ID host) and
+# Ignition's MQTT Engine (host ID ignition), each with a certificate named
+# for its host ID. Each publishes its own STATE (and leaves it as its will)
+# and the commands to every node, and reads every node's birth, data and
+# death, and the commands sent to any node, its own among them. Only these
+# two may send a node a command or speak as a host.
+user host
+topic write spBv1.0/STATE/host
+topic readwrite spBv1.0/+/NCMD/+
+topic read spBv1.0/+/NBIRTH/+
+topic read spBv1.0/+/NDATA/+
+topic read spBv1.0/+/NDEATH/+
+
+user ignition
+topic write spBv1.0/STATE/ignition
+topic readwrite spBv1.0/+/NCMD/+
+topic read spBv1.0/+/NBIRTH/+
+topic read spBv1.0/+/NDATA/+
+topic read spBv1.0/+/NDEATH/+
+
+# The outage drill's watcher (governor_upstream watch): it reads every
+# node's birth, data and death, and its own node topics give it nothing
+# anyone listens to.
+user watcher
+topic read spBv1.0/+/NBIRTH/+
+topic read spBv1.0/+/NDATA/+
+topic read spBv1.0/+/NDEATH/+

@@ -238,46 +238,268 @@ where
 async fn a_client_with_a_certificate_from_our_authority_connects_and_its_messages_go_through() {
     let certs = certificates("bench-certs", &[]);
     let broker = Broker::start(&certs);
-    let config = client_config(&certs, &certs, "bench-1");
-    let stream = tls::connect(broker.address, "127.0.0.1", config)
-        .await
-        .unwrap_or_else(|e| panic!("handshake: {e}\n{}", broker.log()));
-    let (handle, mut events) =
-        connection::spawn(Config::new("governor-test-site"), stream, clock()).unwrap();
-    assert_eq!(
-        first_event(&mut events).await,
-        Event::Connected,
-        "{}",
-        broker.log()
-    );
-    let id = handle
-        .subscribe(&[("test/#", QoS::AtLeastOnce)])
-        .await
-        .unwrap();
-    assert_eq!(
-        first_event(&mut events).await,
-        Event::Subscribed {
-            packet_id: id,
-            results: vec![Some(QoS::AtLeastOnce)],
-        }
-    );
-    handle
-        .publish("test/tls", b"over TLS", QoS::AtMostOnce, false)
-        .await
-        .unwrap();
-    match first_event(&mut events).await {
+    // The host hears the site's data, as the access list allows.
+    let (host, mut heard) = client(&broker, &certs, "host", "governor-test-host").await;
+    subscribe(&host, &mut heard, &["spBv1.0/bench/NDATA/+"]).await;
+    let (site, _events) = client(&broker, &certs, "bench-1", "governor-test-site").await;
+    site.publish(
+        "spBv1.0/bench/NDATA/bench-1",
+        b"over TLS",
+        QoS::AtMostOnce,
+        false,
+    )
+    .await
+    .unwrap();
+    match first_event(&mut heard).await {
         Event::Message(publish) => {
             assert_eq!(
                 (publish.topic.as_str(), &publish.payload[..]),
-                ("test/tls", &b"over TLS"[..])
+                ("spBv1.0/bench/NDATA/bench-1", &b"over TLS"[..])
             )
         }
-        other => panic!("expected the message back, got {other:?}"),
+        other => panic!("expected the site's message, got {other:?}"),
     }
     // The broker logs the certificate's common name as the user name.
-    handle.disconnect().await;
+    site.disconnect().await;
+    host.disconnect().await;
     let log = broker.log();
     assert!(log.contains("u'bench-1'"), "{log}");
+}
+
+/// A client of `broker` with `name`'s certificate from `certs`, connected
+/// under client ID `id`.
+async fn client(
+    broker: &Broker,
+    certs: &Scratch,
+    name: &str,
+    id: &str,
+) -> (connection::Handle, mpsc::UnboundedReceiver<Event>) {
+    let config = client_config(certs, certs, name);
+    let stream = tls::connect(broker.address, "127.0.0.1", config)
+        .await
+        .unwrap_or_else(|e| panic!("{name}: handshake: {e}\n{}", broker.log()));
+    let (handle, mut events) = connection::spawn(Config::new(id), stream, clock()).unwrap();
+    assert_eq!(
+        first_event(&mut events).await,
+        Event::Connected,
+        "{name}:\n{}",
+        broker.log()
+    );
+    (handle, events)
+}
+
+/// Subscribes to `filters` at QoS 1 and waits for the broker's answer, which
+/// grants every one: mosquitto lets anyone subscribe to anything, and checks
+/// the access list as it delivers.
+async fn subscribe(
+    handle: &connection::Handle,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    filters: &[&str],
+) {
+    let filters: Vec<(&str, QoS)> = filters.iter().map(|f| (*f, QoS::AtLeastOnce)).collect();
+    let id = handle.subscribe(&filters).await.unwrap();
+    assert_eq!(
+        first_event(events).await,
+        Event::Subscribed {
+            packet_id: id,
+            results: vec![Some(QoS::AtLeastOnce); filters.len()],
+        }
+    );
+}
+
+/// Publishes at QoS 1, retained or not, and waits for the broker's PUBACK,
+/// which mosquitto sends for a message the access list refuses too. Once it
+/// has come, the broker has queued the message for every subscriber that
+/// may read it.
+async fn publish_acknowledged(
+    handle: &connection::Handle,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+) {
+    let id = handle
+        .publish(topic, payload, QoS::AtLeastOnce, retain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_event(events).await,
+        Event::Published { packet_id: id }
+    );
+}
+
+/// A message the access list must keep from `reader`: `sender` publishes
+/// `payload` on `topic`, then `marker_sender` publishes on `marker_topic`,
+/// which `reader` may read. `reader`, subscribed to both, must hear the
+/// marker first, and so never the message.
+struct Refused {
+    why: &'static str,
+    sender: &'static str,
+    topic: &'static str,
+    retain: bool,
+    reader: &'static str,
+    marker_sender: &'static str,
+    marker_topic: &'static str,
+}
+
+#[tokio::test]
+async fn the_access_list_keeps_each_certificate_to_its_own_part() {
+    const CLIENTS: [&str; 5] = ["bench-1", "host", "ignition", "argus-input", "watcher"];
+    let certs = certificates("bench-acl", &CLIENTS);
+    let broker = Broker::start(&certs);
+    let refused = [
+        Refused {
+            why: "the adapter commands the site",
+            sender: "argus-input",
+            topic: "spBv1.0/bench/NCMD/bench-1",
+            retain: false,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/bench/NCMD/bench-1",
+        },
+        Refused {
+            why: "the adapter says the host is offline, in the host's name",
+            sender: "argus-input",
+            topic: "spBv1.0/STATE/host",
+            retain: true,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/STATE/host",
+        },
+        Refused {
+            why: "one primary host speaks as the other",
+            sender: "ignition",
+            topic: "spBv1.0/STATE/host",
+            retain: true,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/STATE/host",
+        },
+        Refused {
+            why: "a client speaks as a host under its own name",
+            sender: "argus-input",
+            topic: "spBv1.0/STATE/argus-input",
+            retain: true,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/STATE/host",
+        },
+        Refused {
+            why: "the site sends data in another node's name",
+            sender: "bench-1",
+            topic: "spBv1.0/bench/NDATA/argus-input",
+            retain: false,
+            reader: "host",
+            marker_sender: "argus-input",
+            marker_topic: "spBv1.0/bench/NDATA/argus-input",
+        },
+        Refused {
+            why: "the site sends another node its death",
+            sender: "bench-1",
+            topic: "spBv1.0/bench/NDEATH/argus-input",
+            retain: false,
+            reader: "host",
+            marker_sender: "argus-input",
+            marker_topic: "spBv1.0/bench/NDATA/argus-input",
+        },
+        Refused {
+            why: "the site commands another node",
+            sender: "bench-1",
+            topic: "spBv1.0/bench/NCMD/argus-input",
+            retain: false,
+            reader: "argus-input",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/bench/NCMD/argus-input",
+        },
+        Refused {
+            why: "the watcher commands the site",
+            sender: "watcher",
+            topic: "spBv1.0/bench/NCMD/bench-1",
+            retain: false,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/bench/NCMD/bench-1",
+        },
+        Refused {
+            why: "the site reads another node's commands",
+            sender: "host",
+            topic: "spBv1.0/bench/NCMD/argus-input",
+            retain: false,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/bench/NCMD/bench-1",
+        },
+        Refused {
+            why: "the site reads another node's data",
+            sender: "argus-input",
+            topic: "spBv1.0/bench/NDATA/argus-input",
+            retain: false,
+            reader: "bench-1",
+            marker_sender: "host",
+            marker_topic: "spBv1.0/bench/NCMD/bench-1",
+        },
+        Refused {
+            why: "the watcher reads the site's commands",
+            sender: "host",
+            topic: "spBv1.0/bench/NCMD/bench-1",
+            retain: false,
+            reader: "watcher",
+            marker_sender: "bench-1",
+            marker_topic: "spBv1.0/bench/NDATA/bench-1",
+        },
+    ];
+    for (n, case) in refused.iter().enumerate() {
+        let why = case.why;
+        let (reader, mut heard) =
+            client(&broker, &certs, case.reader, &format!("reader-{n}")).await;
+        subscribe(&reader, &mut heard, &[case.topic, case.marker_topic]).await;
+        let (sender, mut events) =
+            client(&broker, &certs, case.sender, &format!("sender-{n}")).await;
+        publish_acknowledged(&sender, &mut events, case.topic, b"refused", case.retain).await;
+        let (marker, mut events) =
+            client(&broker, &certs, case.marker_sender, &format!("marker-{n}")).await;
+        publish_acknowledged(&marker, &mut events, case.marker_topic, b"marker", false).await;
+        match first_event(&mut heard).await {
+            Event::Message(publish) => assert_eq!(
+                (publish.topic.as_str(), &publish.payload[..]),
+                (case.marker_topic, &b"marker"[..]),
+                "{why}: delivered to {}\n{}",
+                case.reader,
+                broker.log()
+            ),
+            other => panic!("{why}: expected the marker, got {other:?}"),
+        }
+        for handle in [&reader, &sender, &marker] {
+            handle.disconnect().await;
+        }
+        // Nothing refused was kept for a later subscriber either.
+        if case.retain {
+            let (late, mut heard) =
+                client(&broker, &certs, case.reader, &format!("late-{n}")).await;
+            subscribe(&late, &mut heard, &[case.topic]).await;
+            let (marker, mut events) = client(
+                &broker,
+                &certs,
+                case.marker_sender,
+                &format!("late-marker-{n}"),
+            )
+            .await;
+            subscribe(&late, &mut heard, &[case.marker_topic]).await;
+            publish_acknowledged(&marker, &mut events, case.marker_topic, b"marker", false).await;
+            match first_event(&mut heard).await {
+                Event::Message(publish) => assert_eq!(
+                    (publish.topic.as_str(), &publish.payload[..]),
+                    (case.marker_topic, &b"marker"[..]),
+                    "{why}: kept for a late {}",
+                    case.reader
+                ),
+                other => panic!("{why}: expected the marker, got {other:?}"),
+            }
+            late.disconnect().await;
+            marker.disconnect().await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -345,6 +567,7 @@ fn the_broker_listens_on_loopback_only_with_tls_13_and_a_certificate_required() 
         "tls_version tlsv1.3",
         "per_listener_settings false",
         "user @USER@",
+        "acl_file @CERTS@/acl",
     ] {
         assert!(settings.contains(&wanted), "{wanted} is missing");
     }
@@ -353,6 +576,34 @@ fn the_broker_listens_on_loopback_only_with_tls_13_and_a_certificate_required() 
         .filter(|line| line.starts_with("listener "))
         .count();
     assert_eq!(listeners, 1, "one listener, on loopback");
+}
+
+/// compose.yaml's broker has the plain broker's login and access settings,
+/// with the same access list. Neither file has been brought up yet.
+#[test]
+fn composes_broker_takes_the_same_logins_and_access_list() {
+    let conf = std::fs::read_to_string(repo().join("scada/mosquitto/compose.conf")).unwrap();
+    let settings: Vec<&str> = conf
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    for wanted in [
+        "allow_anonymous false",
+        "require_certificate true",
+        "use_identity_as_username true",
+        "per_listener_settings false",
+        "acl_file /governor/acl",
+    ] {
+        assert!(settings.contains(&wanted), "{wanted} is missing");
+    }
+    let compose = std::fs::read_to_string(repo().join("scada/compose.yaml")).unwrap();
+    assert!(
+        compose
+            .lines()
+            .any(|line| line.trim() == "- ./mosquitto/acl:/governor/acl:ro"),
+        "compose mounts the access list"
+    );
 }
 
 /// Started as root, as in CI's container, mosquitto would otherwise switch to
@@ -380,6 +631,13 @@ fn the_broker_runs_as_the_owner_of_its_certificates() {
     for placeholder in ["@PORT@", "@CERTS@", "@USER@"] {
         assert!(!config.contains(placeholder), "{placeholder} is filled in");
     }
+    // The access list beside it is the repository's, the owner's alone.
+    assert_eq!(
+        std::fs::read_to_string(certs.path("acl")).unwrap(),
+        std::fs::read_to_string(repo().join("scada/mosquitto/acl")).unwrap()
+    );
+    let acl = std::fs::metadata(certs.path("acl")).unwrap();
+    assert_eq!((acl.uid(), acl.mode() & 0o777), (owner_uid, 0o600));
     // broker.sh execs mosquitto, so the child is mosquitto itself, and by now
     // it listens, so it has switched users if it was going to.
     assert_eq!(
@@ -412,6 +670,8 @@ fn started_by_root_on_another_users_certificates_the_broker_runs_as_that_user() 
     let broker = Broker::start(&certs);
     let config = std::fs::read_to_string(certs.path("mosquitto.conf")).unwrap();
     assert!(config.lines().any(|line| line.trim() == "user nobody"));
+    let acl = std::fs::metadata(certs.path("acl")).unwrap();
+    assert_eq!((acl.uid(), acl.mode() & 0o777), (nobody, 0o600));
     assert_eq!(
         uids(broker.child.id()),
         [nobody, nobody],

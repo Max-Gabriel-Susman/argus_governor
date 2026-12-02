@@ -1346,7 +1346,8 @@ mod tests {
         let offers = fixed(3000, 0);
         // A listener on the site's NCMD at QoS 1, so a command published
         // at QoS 1 would come at QoS 1.
-        let (listener, mut ncmds) = watch_topic(&bench, "spBv1.0/bench/NCMD/bench-1").await;
+        let (listener, mut ncmds) =
+            watch_topic(&bench, "bench-1", "spBv1.0/bench/NCMD/bench-1").await;
         let sent_after = unix_ms();
         let _host = bench.host(60_000, offers.subscribe());
         let mut site = bench.site(None).await;
@@ -1382,16 +1383,19 @@ mod tests {
         let _host = bench.host(60_000, offers.subscribe());
         let mut site = bench.site(None).await;
         site.lease().await;
-        let (watcher, mut states) = watch_state(&bench).await;
+        let (_watcher, mut states) = watch_state(&bench).await;
         let online = next_state(&mut states).await;
         assert!(online.online);
-        // Another client says the host is offline, retained, as a will
-        // left over from an earlier connection would.
+        // Another client with the host's certificate says the host is
+        // offline, retained, as a will left over from an earlier connection
+        // of the host's would. The broker takes a host's STATE only from
+        // its certificate.
         let offline = State {
             online: false,
             timestamp: online.timestamp,
         };
-        watcher
+        let (earlier, _heard) = watch_topic(&bench, "host", "spBv1.0/STATE/host").await;
+        earlier
             .publish(
                 "spBv1.0/STATE/host",
                 &offline.encode(),
@@ -1705,17 +1709,18 @@ mod tests {
 
     /// A watcher of the host's STATE: its retained value, then each change.
     async fn watch_state(bench: &Bench) -> (Handle, mpsc::UnboundedReceiver<MqttEvent>) {
-        watch_topic(bench, "spBv1.0/STATE/host").await
+        watch_topic(bench, "bench-1", "spBv1.0/STATE/host").await
     }
 
-    /// A bare client subscribed to `topic` at QoS 1, under a client id of
-    /// its own.
+    /// A bare client with `client`'s certificate subscribed to `topic` at
+    /// QoS 1, under a client id of its own.
     async fn watch_topic(
         bench: &Bench,
+        client: &str,
         topic: &str,
     ) -> (Handle, mpsc::UnboundedReceiver<MqttEvent>) {
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        let stream = tls::connect(bench.address, "127.0.0.1", bench.tls("bench-1"))
+        let stream = tls::connect(bench.address, "127.0.0.1", bench.tls(client))
             .await
             .unwrap();
         let client = format!("watcher-{}", COUNT.fetch_add(1, Ordering::Relaxed));
