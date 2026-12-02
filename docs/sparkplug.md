@@ -2,7 +2,7 @@
 
 How the site talks to its primary host over Sparkplug B: the topics, birth and death, the session rules, and the lease and acknowledgment metrics. The gateway runs this by default; `--uplink json` asks for the project's own JSON-lines link instead (the README's [gateway section](../README.md#the-gateway)).
 
-The rules come from the Eclipse Sparkplug 3.0.0 specification, cited in [references.md](references.md). Where a rule is tied to one of the specification's conformance points, its ID is given beside it (`tck-id-...`), so it can be checked against the specification's text. Rules without an ID are from the specification too, but haven't been matched to a conformance point's ID yet, and are worth checking against it. The metrics, and what a lease and an acknowledgment mean, are the project's own design, built on Sparkplug's metrics and commands: nothing in the specification says what a lease is.
+The rules come from the Eclipse Sparkplug 3.0.0 specification, cited in [references.md](references.md). Where a rule is tied to one of the specification's conformance points, its ID is given beside it (`tck-id-...`), so it can be checked against the specification's text. Rules without an ID are meant to be the specification's too, but haven't been matched to a conformance point's ID yet, and are worth checking against it. One is not the specification's: the stand-in host publishes its NCMDs at QoS 1, where Sparkplug says they MUST go at QoS 0 (tck-id-payloads-ncmd-qos). That is the stand-in host's departure, not a rule of Sparkplug's ([the NCMD row](#topics)). The metrics, and what a lease and an acknowledgment mean, are the project's own design, built on Sparkplug's metrics and commands: nothing in the specification says what a lease is.
 
 The code is in `crates/sparkplug` (`governor_sparkplug`, no I/O), `crates/gateway/src/sparkplug.rs` (the site's I/O), `sim/upstream/src/sparkplug.rs` (the stand-in host's I/O) and `crates/input/src/sparkplug.rs` (the decoder adapter's node, [below](#the-decoder-adapters-node)), over MQTT 3.1.1 from `crates/mqtt`.
 
@@ -15,7 +15,9 @@ Each site is one edge node, with no devices under it. Its messages go under `spB
 | NBIRTH | the site | every metric, declared with its name, alias and datatype | 0 (tck-id-payloads-nbirth-qos, tck-id-message-flow-edge-node-birth-publish-nbirth-qos) | no (tck-id-payloads-nbirth-retain) |
 | NDATA | the site | one telemetry record, by alias | 0 (tck-id-payloads-ndata-qos) | no (tck-id-payloads-ndata-retain) |
 | NDEATH | the site, or the broker as its will | `bdSeq` alone | 1 (tck-id-message-flow-edge-node-birth-publish-will-message-qos) | no |
-| NCMD | the host | a lease, an acknowledgment, or a rebirth request | 1 | no |
+| NCMD | the host | a lease, an acknowledgment, or a rebirth request | 1 from the stand-in host, a departure from Sparkplug's 0 (tck-id-payloads-ncmd-qos), which a primary host that follows the specification sends | no |
+
+The site subscribes to its NCMD topic at QoS 1 (tck-id-message-flow-edge-node-ncmd-subscribe), so it gets each command at the QoS the host published it at, 0 or 1. The stand-in host's QoS 1 matters to it: it asks a node for a rebirth once and never again until the node is born, which is safe only because a QoS 1 message isn't lost on a connection that stays up; at QoS 0 the request would need a retry.
 
 The group is `bench` and the edge node the site's name (`bench-1`) unless `--group` and `--site` say otherwise. An ID can't be empty or hold `/`, `+` or `#` (`crates/sparkplug/src/topic.rs`).
 
