@@ -590,6 +590,14 @@ mod tests {
             }
         }
 
+        /// Stops the broker, at once and without a word to its clients.
+        fn stop_broker(&mut self) {
+            if let Some(mut broker) = self.broker.take() {
+                let _ = broker.kill();
+                let _ = broker.wait();
+            }
+        }
+
         fn log(&self) -> String {
             std::fs::read_to_string(self.dir.join("broker.log")).unwrap_or_default()
         }
@@ -881,6 +889,39 @@ mod tests {
         assert_eq!(host.birth().await, (1, birth));
         assert_eq!(node.fire("reactive-up").await, Ok(2));
         assert_eq!(host.step().await, step(2, "reactive-up"));
+        node.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_command_fired_once_the_connection_has_dropped_is_dropped_not_reported_sent() {
+        let mut bench = Bench::start();
+        let mut host = bench.host().await;
+        host.state(true).await;
+        let node = bench.node();
+        host.birth().await;
+        assert_eq!(node.fire("real-up").await, Ok(1));
+        assert_eq!(host.step().await, step(1, "real-up"));
+
+        // The broker goes while the node is born. Until the node hears its
+        // connection end, a command may still go out on it; from then on,
+        // through the pause before it tries again, nothing can carry one,
+        // so each is dropped rather than reported sent.
+        bench.stop_broker();
+        timeout(NEVER, async {
+            loop {
+                match node.fire("real-down").await {
+                    Err(NotSent::Dropped(Dropped::NotBorn)) => return,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    other => panic!("{other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("commands were still reported sent with no connection to carry them");
+        assert_eq!(
+            node.fire("reactive-up").await,
+            Err(NotSent::Dropped(Dropped::NotBorn))
+        );
         node.stop().await;
     }
 
