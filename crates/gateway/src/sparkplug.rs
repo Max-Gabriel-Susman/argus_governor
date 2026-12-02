@@ -366,6 +366,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use governor_mqtt::client::Config as MqttConfig;
+    use governor_mqtt::packet::Publish;
     use governor_sparkplug::codec::Payload;
     use governor_sparkplug::session::Config;
     use governor_sparkplug::state::State;
@@ -473,11 +474,19 @@ mod tests {
         /// The test's primary host, connected, subscribed to the site's
         /// messages, and its STATE online.
         async fn host(&self) -> Host {
+            let mut host = self.listener("test-host").await;
+            host.state(true).await;
+            host
+        }
+
+        /// A client with the host's certificate, connected and subscribed to
+        /// the site's messages, that says nothing itself.
+        async fn listener(&self, client_id: &str) -> Host {
             let stream = tls::connect(self.address, "127.0.0.1", self.tls("host"))
                 .await
                 .unwrap();
             let (handle, events) = connection::spawn(
-                MqttConfig::new("test-host"),
+                MqttConfig::new(client_id),
                 stream,
                 mqtt_clock(Clock::start().unwrap()),
             )
@@ -489,7 +498,6 @@ mod tests {
                 .await
                 .unwrap();
             assert!(matches!(host.event().await, MqttEvent::Subscribed { .. }));
-            host.state(true).await;
             host
         }
 
@@ -588,11 +596,17 @@ mod tests {
         /// The next message from the site, as its kind and payload. The
         /// host's own NCMDs come back to it too, and are skipped.
         async fn next(&mut self) -> (String, Payload) {
+            let (kind, publish) = self.next_publish().await;
+            (kind, Payload::decode(&publish.payload).unwrap())
+        }
+
+        /// The same, as its kind and the PUBLISH as it arrived.
+        async fn next_publish(&mut self) -> (String, Publish) {
             loop {
                 if let MqttEvent::Message(publish) = self.event().await {
                     let kind = publish.topic.split('/').nth(2).unwrap().to_owned();
                     if kind != "NCMD" {
-                        return (kind, Payload::decode(&publish.payload).unwrap());
+                        return (kind, publish);
                     }
                 }
             }
@@ -689,6 +703,40 @@ mod tests {
             .await
             .expect("the uplink didn't end")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_site_gone_without_a_word_leaves_its_ndeath_at_qos_1_and_not_retained() {
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let site = bench.site(0);
+        let birth = host.expect("NBIRTH").await;
+        assert_eq!(metrics::read_bd_seq(&birth), Some(0));
+
+        // Gone without a word: the uplink's task ends, and with it the MQTT
+        // connection, with no NDEATH of its own and no DISCONNECT. What the
+        // host hears is the will, published by the broker, at the QoS it
+        // was registered with (the host subscribed at QoS 1), as Sparkplug
+        // asks (tck-id-payloads-ndeath-will-message-qos).
+        site.task.abort();
+        let (kind, will) = host.next_publish().await;
+        assert_eq!(kind, "NDEATH");
+        assert_eq!(will.qos, MqttQoS::AtLeastOnce);
+        let death = Payload::decode(&will.payload).unwrap();
+        assert_eq!(metrics::read_bd_seq(&death), Some(0));
+
+        // Not retained (tck-id-payloads-ndeath-will-message-retain): a host
+        // that subscribes afterwards hears nothing of it. The broker sends
+        // what's retained before anything published after the SUBACK, so
+        // the first thing this one hears must be the marker.
+        let mut late = bench.listener("late-host").await;
+        late.command(metrics::ack_command(1)).await;
+        loop {
+            if let MqttEvent::Message(publish) = late.event().await {
+                assert_eq!(publish.topic, NCMD, "{publish:?}");
+                break;
+            }
+        }
     }
 
     #[tokio::test]
