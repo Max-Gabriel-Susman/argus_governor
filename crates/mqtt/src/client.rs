@@ -31,7 +31,9 @@
 //! what [`Client::take_outgoing`] returns as soon as it can, so queued is
 //! taken as sent. A broker closes a connection that's been quiet for one
 //! and a half keepalives (3.1.2.10), so `pingresp_timeout` should be well
-//! under half the keepalive.
+//! under half the keepalive. It must at least be under the keepalive, or
+//! the client would wait in silence for longer than the keepalive, which
+//! 3.1.2.10 forbids: `connect` refuses a configuration where it isn't.
 //!
 //! Section numbers are the MQTT Version 3.1.1 OASIS Standard's.
 
@@ -58,7 +60,8 @@ pub struct Config {
     /// time").
     pub connack_timeout: Duration,
     /// How long to wait for a PINGRESP (3.1.2.10: "a reasonable amount of
-    /// time").
+    /// time"). With a keepalive it must be under the keepalive, or
+    /// `connect` refuses it.
     pub pingresp_timeout: Duration,
     /// The largest remaining length the client reads. Anything longer
     /// closes the connection as malformed.
@@ -171,6 +174,8 @@ pub enum Error {
     NotConnected,
     /// `max_in_flight` packets are waiting for acknowledgments already.
     TooManyInFlight,
+    /// `connect` with a `pingresp_timeout` not under the keepalive.
+    PingRespTimeoutNotUnderKeepAlive,
     Encode(EncodeError),
 }
 
@@ -180,6 +185,9 @@ impl fmt::Display for Error {
             Self::AlreadyConnected => f.write_str("already connected"),
             Self::NotConnected => f.write_str("not connected"),
             Self::TooManyInFlight => f.write_str("too many packets waiting for acknowledgments"),
+            Self::PingRespTimeoutNotUnderKeepAlive => {
+                f.write_str("the PINGRESP timeout must be under the keepalive")
+            }
             Self::Encode(e) => write!(f, "{e}"),
         }
     }
@@ -259,6 +267,11 @@ impl Client {
     pub fn connect(&mut self, now: Instant) -> Result<(), Error> {
         if self.phase != Phase::Down {
             return Err(Error::AlreadyConnected);
+        }
+        if let Some(keep_alive) = self.keep_alive()
+            && self.config.pingresp_timeout >= keep_alive
+        {
+            return Err(Error::PingRespTimeoutNotUnderKeepAlive);
         }
         let connect = Packet::Connect(Connect {
             client_id: self.config.client_id.clone(),
@@ -1149,6 +1162,33 @@ mod tests {
                 Event::Closed(Closed::PingTimeout),
             ]
         );
+    }
+
+    #[test]
+    fn a_pingresp_timeout_not_under_the_keepalive_is_refused() {
+        // Waiting 5 s for a PINGRESP on a 5 s keepalive would leave the
+        // client quiet for longer than the keepalive (3.1.2.10).
+        for timeout_ms in [5_000, 5_001, 60_000] {
+            let mut over = config();
+            over.pingresp_timeout = Duration::from_millis(timeout_ms);
+            let mut client = Client::new(over);
+            assert_eq!(
+                client.connect(at(0)),
+                Err(Error::PingRespTimeoutNotUnderKeepAlive),
+                "{timeout_ms} ms"
+            );
+            assert!(client.is_down());
+            assert!(client.take_outgoing().is_empty(), "nothing goes out");
+            assert_eq!(client.next_deadline(), None);
+        }
+        let mut under = config();
+        under.pingresp_timeout = Duration::from_millis(4_999);
+        assert_eq!(Client::new(under).connect(at(0)), Ok(()));
+        // With no keepalive there are no PINGREQs, and no wait to bound.
+        let mut no_keep_alive = config();
+        no_keep_alive.keep_alive_s = 0;
+        no_keep_alive.pingresp_timeout = Duration::from_secs(60);
+        assert_eq!(Client::new(no_keep_alive).connect(at(0)), Ok(()));
     }
 
     #[test]

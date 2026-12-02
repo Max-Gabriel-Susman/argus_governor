@@ -156,9 +156,9 @@ impl Handle {
 }
 
 /// Starts a session on `stream`, which the caller has just opened, in a
-/// task of its own on the current tokio runtime. Fails only if the CONNECT
-/// can't be written (a will topic with a wildcard, say), before anything is
-/// sent.
+/// task of its own on the current tokio runtime. Fails only if
+/// [`Client::connect`] refuses (a will topic with a wildcard, say, or a
+/// PINGRESP timeout not under the keepalive), before anything is sent.
 pub fn spawn<S, C>(
     config: Config,
     stream: S,
