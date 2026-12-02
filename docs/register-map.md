@@ -115,13 +115,14 @@ The trip acts through wires, not Modbus writes. On the field bus the PLC is a sl
 | --- | --- | --- | --- | --- |
 | 0 TRIPPED, latched: the state at power-up and after any PLC reset | open | open | the reset input's rising edge, with the heartbeat healthy and the feedback open | STARTING |
 | 1 STARTING: waits for the contactor's feedback, then a settle time | closed | open | the feedback closed for 200 ms without a break (the 200 ms starts over whenever the feedback opens) | RUNNING |
-| | | | a stale heartbeat, or a mismatch: no feedback within 500 ms | TRIPPED |
+| | | | a stale heartbeat, or a mismatch: no feedback within 500 ms, or still not RUNNING 1 s after entering STARTING | TRIPPED |
 | 2 RUNNING | closed | closed | a stale heartbeat, or a mismatch: the feedback open for 100 ms | STOPPING |
 | 3 STOPPING: waits for the current to fall | closed | open | a fresh current reading under the low threshold, or 2 s | TRIPPED |
 
 - **The heartbeat** is healthy when the node has changed it within its timeout (1 s to start) and at least once since power-up, since a timer alone would read healthy for its first period.
 - **The current** is fresh on the same terms: the simulator bumps a counter with every write, and a counter unchanged for 500 ms means the reading is stale. A stale reading is unknown, so STOPPING waits the full 2 s.
 - **The contactor's feedback** comes from one of the relay module's contacts, wired back to a PLC input. A mismatch between the command and the feedback (the E-stop pressed, the module unpowered, a contact stuck) trips the PLC and drops relay 2. The simulator reads the feedback, not the command.
+- **STARTING is bounded as a whole.** Since the 200 ms settle starts over whenever the feedback opens, a contactor whose feedback keeps bouncing after it first closes would otherwise hold STARTING, with the coil energized, for as long as it bounces. A second TON, on the state itself, trips the PLC if it hasn't reached RUNNING 1 s after entering STARTING. A clean start needs at most 700 ms (the feedback within 500 ms, then 200 ms unbroken), so 1 s leaves room for a bounce or two as the contact settles, and a contactor that keeps chattering is latched out like any other mismatch.
 - **The latch** starts tripped after power-on, a program upload or a watchdog reset.
 - **The reset** comes only from a local input: a pushbutton wired to an Opta input, or on the stand-in a register the simulator writes as that wire. It acts on its rising edge, so a stuck button can't restart anything after a trip, and only while the heartbeat is healthy. Never from the gateway or anything above Level 1.
 
