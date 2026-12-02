@@ -914,8 +914,17 @@ if [[ "$sparkplug" == true ]]; then
     # how close each came after the one before, by the time it carries. Only
     # records of the same gateway run are compared: a run takes its first
     # sample as it starts, which can be soon after the last run's last one.
+    # And two things that must never happen: a record the host already held
+    # coming without the flag (it can only have been sent again), which the
+    # host counts as unflagged, and an NDATA whose metrics disagree on the
+    # time or the flag, which it can't read as a record and skips.
     replays_heard=$({ grep -F ' telemetry: ' "$host_log" || true; } | sed -nE 's/.* replays=([0-9]+) .*/\1/p' |
         awk '{ n += $1 } END { print n + 0 }')
+    unflagged=$({ grep -F ' telemetry: ' "$host_log" || true; } | sed -nE 's/.* unflagged=([0-9]+) .*/\1/p' |
+        awk '{ n += $1 } END { print n + 0 }')
+    unflagged_lines=$({ grep -F ' telemetry: ' "$host_log" || true; } | grep -c ' unflagged=[0-9]' || true)
+    summary_lines=$(grep -c -F ' telemetry: ' "$host_log" || true)
+    unreadable=$(grep -c 'skipped a message.*NotARecord' "$host_log" || true)
     least_ms=$((sample_ms / 4))
     grep -F "\"stream\":$stream," "$records" |
         sed -nE 's/.*"replay":(true|false),.*"time_ms":([0-9]+),.*/\2 \1/p' >"$dir/kept.txt" || true
@@ -948,8 +957,9 @@ if [[ "$sparkplug" == true ]]; then
         ' "$starts" "$dir/kept.txt"
     )
     [[ -n "${closest:-}" ]] || fail "check 5 couldn't be worked out"
-    summary="the host heard $replays_heard records flagged is_historical, and of the $((kept_replays + kept_live)) records it kept, $kept_replays from history and $kept_live live, the closest came $closest ms after the one before, by the times they carry ($least_ms ms at least)"
-    if ((replays_heard > 0 && kept_replays > 0 && kept_live > 0 && near == 0 && closest >= least_ms)); then
+    summary="the host heard $replays_heard records flagged is_historical, $unflagged it already held without the flag, and $unreadable it couldn't read as one record, and of the $((kept_replays + kept_live)) records it kept, $kept_replays from history and $kept_live live, the closest came $closest ms after the one before, by the times they carry ($least_ms ms at least)"
+    if ((replays_heard > 0 && unflagged == 0 && unreadable == 0 && unflagged_lines == summary_lines && summary_lines > 0 &&
+        kept_replays > 0 && kept_live > 0 && near == 0 && closest >= least_ms)); then
         say "check 5, history comes back flagged, with its original times: $summary: PASS"
     else
         say "check 5, history comes back flagged, with its original times: $summary, $near too close: FAIL"

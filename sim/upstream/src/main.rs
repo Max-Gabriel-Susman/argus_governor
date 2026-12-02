@@ -624,7 +624,10 @@ where
                                 counts.new += 1;
                                 counts.last = Some(sample);
                             }
-                            Stored::Duplicate => counts.duplicates += 1,
+                            Stored::Duplicate => {
+                                counts.duplicates += 1;
+                                counts.unflagged += u32::from(!replay);
+                            }
                             Stored::Gap => warn!(site, sequence, "dropped a record past a gap"),
                         }
                     }
@@ -662,6 +665,9 @@ struct Counts {
     new: u32,
     replays: u32,
     duplicates: u32,
+    /// Duplicates that came without the replay flag: a record the host
+    /// already holds can only be one sent again, so each is a site's fault.
+    unflagged: u32,
     /// Records of the stream that weren't replays, kept or not.
     live: u32,
     /// The stream's loss count, as of the latest record.
@@ -703,6 +709,7 @@ impl Counts {
             new = self.new,
             replays = self.replays,
             duplicates = self.duplicates,
+            unflagged = self.unflagged,
             lost = self.lost,
             live = self.live,
             connected_ms = connected.as_millis() as u64,
@@ -1278,6 +1285,50 @@ mod tests {
             sample: record("bench-1", stream, sequence).sample,
         };
         governor_uplink::send(write, &message).await.unwrap() as u64
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_the_host_already_holds_counts_as_unflagged_unless_it_is_a_replay() {
+        let (log, _capturing) = Captured::start();
+
+        let streams = Mutex::new(Streams::default());
+        let fixed = watch::Sender::new(Offer {
+            setpoint_w: 3000,
+            setpoint_var: 0,
+        });
+        let (host, site) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(host);
+        let host = serve(read, write, 3300, fixed.subscribe(), &streams);
+        let site = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut read, mut write) = tokio::io::split(site);
+            let birth = FromSite::Birth {
+                site: "bench-1".into(),
+                boot_nonce: 77,
+                last_lease_sequence: None,
+                stream: 9,
+                lost: 0,
+            };
+            governor_uplink::send(&mut write, &birth).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send_record(&mut write, 9, 1, false).await;
+            // Sent again: once flagged, as a site must, and twice not.
+            send_record(&mut write, 9, 1, true).await;
+            send_record(&mut write, 9, 1, false).await;
+            send_record(&mut write, 9, 1, false).await;
+            // A new record flagged is no duplicate, flagged or not.
+            send_record(&mut write, 9, 2, true).await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            write.shutdown().await.unwrap();
+            let mut sent = Vec::new();
+            read.read_to_end(&mut sent).await.unwrap();
+        };
+        let (served, ()) = tokio::join!(host, site);
+        served.unwrap();
+        let summaries = log.summaries();
+        let total = |name: &str| -> u64 { summaries.iter().map(|line| field(line, name)).sum() };
+        assert_eq!(total("duplicates"), 3, "{summaries:#?}");
+        assert_eq!(total("unflagged"), 2, "{summaries:#?}");
     }
 
     /// Leases go out every 1.1 s (a 3.3 s duration) and summaries come once

@@ -684,7 +684,10 @@ pub fn read_birth(payload: &Payload) -> Option<Birth> {
 }
 
 /// Reads a telemetry record back from its NDATA. For the stand-in host and
-/// the tests. None if any of the eight is missing or malformed.
+/// the tests. None if any of the eight is missing or malformed, or if they
+/// disagree on the sample's time or on `is_historical`: each metric speaks
+/// for the same sample, and one that says otherwise leaves it unclear which
+/// is meant.
 pub fn read_data(payload: &Payload) -> Option<Telemetry> {
     let find = |name: Name| payload.metrics.iter().find(|m| name.is(m));
     let int = |name: Name| match find(name)?.value {
@@ -704,6 +707,12 @@ pub fn read_data(payload: &Payload) -> Option<Telemetry> {
         }
     };
     let output = find(Name::OutputW)?;
+    for name in Name::TELEMETRY {
+        let metric = find(name)?;
+        if metric.is_historical != output.is_historical || metric.timestamp != output.timestamp {
+            return None;
+        }
+    }
     Some(Telemetry {
         stream: long(Name::Stream)?,
         sequence: long(Name::Sequence)?,
@@ -1142,6 +1151,24 @@ mod tests {
                 let bytes = data(5, 1, &record).encode();
                 let payload = Payload::decode(&bytes).unwrap();
                 assert_eq!(read_data(&payload), Some(record));
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_whose_metrics_disagree_on_the_time_or_history_is_not_read() {
+        for historical in [false, true] {
+            let good = data(5, 1, &record(historical, true));
+            for i in 0..good.metrics.len() {
+                let mut flag = good.clone();
+                flag.metrics[i].is_historical = !historical;
+                assert_eq!(read_data(&flag), None, "metric {i}'s is_historical");
+                let mut later = good.clone();
+                later.metrics[i].timestamp = later.metrics[i].timestamp.map(|t| t + 1);
+                assert_eq!(read_data(&later), None, "metric {i}'s time");
+                let mut none = good.clone();
+                none.metrics[i].timestamp = None;
+                assert_eq!(read_data(&none), None, "metric {i} without a time");
             }
         }
     }

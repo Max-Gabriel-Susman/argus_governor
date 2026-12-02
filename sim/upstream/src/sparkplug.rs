@@ -568,7 +568,10 @@ impl Host {
                 counts.new += 1;
                 counts.last = Some(record.sample);
             }
-            Ok(Stored::Duplicate) => counts.duplicates += 1,
+            Ok(Stored::Duplicate) => {
+                counts.duplicates += 1;
+                counts.unflagged += u32::from(!record.historical);
+            }
             Ok(Stored::Gap) => {
                 warn!(
                     site = node.as_str(),
@@ -1550,6 +1553,37 @@ mod tests {
             })
             .await;
         assert_eq!(through, 1);
+    }
+
+    /// A record the host already holds can only have been sent again, so it
+    /// must come flagged is_historical; the summaries count those that
+    /// don't, for the drill's check 5.
+    #[tokio::test]
+    async fn a_record_the_host_already_holds_counts_as_unflagged_unless_it_is_historical() {
+        use crate::tests::{Captured, field};
+
+        let (log, _capturing) = Captured::start();
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let _host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        site.send_from(STREAM, 1, false).await;
+        // Sent again: once flagged, as a site must, and twice not.
+        site.send_from(STREAM, 1, true).await;
+        site.send_from(STREAM, 1, false).await;
+        site.send_from(STREAM, 1, false).await;
+        // A new record flagged is no duplicate.
+        site.send_from(STREAM, 2, true).await;
+        site.until(|action| match action {
+            Action::Ack { through: 2 } => Some(()),
+            _ => None,
+        })
+        .await;
+        let summaries = log.summaries();
+        let total = |name: &str| -> u64 { summaries.iter().map(|line| field(line, name)).sum() };
+        assert_eq!(total("duplicates"), 3, "{summaries:#?}");
+        assert_eq!(total("unflagged"), 2, "{summaries:#?}");
     }
 
     /// What the outage drill's bandwidth figures over Sparkplug come from:
