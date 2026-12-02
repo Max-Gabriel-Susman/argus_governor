@@ -1447,13 +1447,19 @@ mod tests {
     }
 
     async fn next_state(events: &mut mpsc::UnboundedReceiver<MqttEvent>) -> State {
+        next_state_and_qos(events).await.0
+    }
+
+    /// The same, with the QoS it was delivered at.
+    async fn next_state_and_qos(events: &mut mpsc::UnboundedReceiver<MqttEvent>) -> (State, QoS) {
         loop {
             let event = tokio::time::timeout(NEVER, events.recv())
                 .await
                 .expect("no STATE in time")
                 .expect("the watcher's connection ended");
             if let MqttEvent::Message(publish) = event {
-                return State::decode(&publish.payload).expect("a STATE payload");
+                let state = State::decode(&publish.payload).expect("a STATE payload");
+                return (state, publish.qos);
             }
         }
     }
@@ -1509,7 +1515,149 @@ mod tests {
                 "{refused:?}"
             );
         }
+        // Retained at the will's QoS, 1, as Sparkplug asks
+        // (tck-id-payloads-state-will-message-qos): a watcher subscribed
+        // at QoS 1 gets it at QoS 1.
         let (_watcher, mut states) = watch_state(&bench).await;
-        assert!(!next_state(&mut states).await.online);
+        let (state, qos) = next_state_and_qos(&mut states).await;
+        assert!(!state.online);
+        assert_eq!(qos, QoS::AtLeastOnce);
+    }
+
+    #[tokio::test]
+    async fn the_host_subscribes_before_it_says_it_is_online() {
+        use governor_mqtt::packet::{ConnectReturnCode, Packet};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A stand-in broker on an in-memory stream, so what's read here is
+        // exactly the order the host wrote its packets in.
+        let bench = Bench::start();
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let (handle, events) =
+            connection::spawn(MqttConfig::new("host"), ours, mqtt_clock()).unwrap();
+        let (_stop, stop) = watch::channel(false);
+        let mut host = Host {
+            options: Options {
+                broker: bench.address,
+                group: id("bench"),
+                host_id: id("host"),
+                input_node: None,
+            },
+            tls: bench.tls("host"),
+            duration_ms: 60_000,
+            offers: fixed(3000, 0).subscribe(),
+            desk: None,
+            streams: Arc::new(Mutex::new(Streams::default())),
+            stop,
+        };
+        let _task = tokio::spawn(async move { host.connection(handle, events, 1).await });
+
+        let mut buffer = Vec::new();
+        let mut next = async |theirs: &mut tokio::io::DuplexStream| loop {
+            if let Some((packet, used)) = Packet::decode(&buffer, 1 << 16).unwrap() {
+                buffer.drain(..used);
+                return packet;
+            }
+            let mut chunk = [0; 4096];
+            let n = timeout(NEVER, theirs.read(&mut chunk))
+                .await
+                .expect("nothing from the host in time")
+                .unwrap();
+            assert!(n > 0, "the host closed the connection");
+            buffer.extend_from_slice(&chunk[..n]);
+        };
+        assert!(matches!(next(&mut theirs).await, Packet::Connect(_)));
+        let mut connack = Vec::new();
+        Packet::ConnAck {
+            session_present: false,
+            code: ConnectReturnCode::Accepted,
+        }
+        .encode(&mut connack)
+        .unwrap();
+        theirs.write_all(&connack).await.unwrap();
+
+        // First the subscription to the group's births, data and deaths
+        // (tck-id-message-flow-phid-sparkplug-subscription), and only
+        // then the online STATE.
+        match next(&mut theirs).await {
+            Packet::Subscribe { filters, .. } => {
+                let filters: Vec<_> = filters.into_iter().map(|(f, _)| f).collect();
+                assert_eq!(filters, Nodes::new(id("bench")).subscriptions());
+            }
+            other => panic!("before subscribing: {other:?}"),
+        }
+        match next(&mut theirs).await {
+            Packet::Publish(publish) => {
+                assert_eq!(publish.topic, "spBv1.0/STATE/host");
+                assert!(State::decode(&publish.payload).unwrap().online);
+            }
+            other => panic!("not the online STATE: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebirth_request_stops_the_sites_leases() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        // Renewed every 200 ms, so a lease task left running shows up at
+        // once.
+        let _host = bench.host(600, offers.subscribe());
+        let mut site = bench.site(None).await;
+        assert_eq!(site.lease().await.sequence, 1);
+
+        // An NDATA that skips a seq, published past the session.
+        let mut skipped = metrics::data(
+            unix_ms(),
+            5,
+            &Telemetry {
+                stream: STREAM,
+                sequence: 1,
+                replay: false,
+                lost: 0,
+                sample: sample(1),
+            },
+        );
+        skipped.seq = Some(5);
+        site.handle
+            .publish(
+                "spBv1.0/bench/NDATA/bench-1",
+                &skipped.encode(),
+                QoS::AtMostOnce,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // The site holds back its new NBIRTH, reading the broker past its
+        // session: after the rebirth request, the host has lost track of
+        // the site and leases it no more, for five renewals' time.
+        let commands = |publish: &governor_mqtt::packet::Publish| {
+            metrics::commands(&Payload::decode(&publish.payload).unwrap())
+        };
+        loop {
+            let event = timeout(NEVER, site.events.recv())
+                .await
+                .expect("no rebirth request in time")
+                .unwrap();
+            if let MqttEvent::Message(publish) = event
+                && commands(&publish) == [metrics::Command::Rebirth]
+            {
+                break;
+            }
+        }
+        let quiet = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(quiet);
+        loop {
+            tokio::select! {
+                () = &mut quiet => break,
+                event = site.events.recv() => match event.unwrap() {
+                    MqttEvent::Message(publish) => {
+                        panic!("after the rebirth request: {:?}", commands(&publish))
+                    }
+                    MqttEvent::Closed(why) => panic!("the site's connection closed: {why:?}"),
+                    _ => {}
+                },
+            }
+        }
     }
 }
