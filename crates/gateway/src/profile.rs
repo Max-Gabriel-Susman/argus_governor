@@ -114,6 +114,10 @@ impl Kind {
         })
     }
 
+    fn signed(self) -> bool {
+        matches!(self, Self::Int16 | Self::Int32)
+    }
+
     fn size(self) -> u16 {
         match self {
             Self::Int16 | Self::Uint16 => 1,
@@ -172,6 +176,10 @@ pub struct Profile {
 /// The quantities that are scaled. The rest are plain integers.
 const SCALED: [&str; 5] = ["w", "var", "soc", "wset", "varset"];
 
+/// The quantities that go either way, which an unsigned register would
+/// hold at 0 for every charge or absorb.
+const SIGNED: [&str; 4] = ["w", "var", "wset", "varset"];
+
 /// The gates the gateway opens if the map has them, and the values that
 /// open them: WSetEna on, WSetMod in watts, VarSetEna on, VarSetMod in vars.
 const GATES: [(&str, u16); 4] = [
@@ -195,6 +203,12 @@ impl Profile {
                     p.kind
                 ))
             })?;
+            if SIGNED.contains(&name) && !kind.signed() {
+                return Err(ProfileError(format!(
+                    "point {name} goes either way and needs a signed type, not {}",
+                    p.kind
+                )));
+            }
             if writable && p.access.as_deref() != Some("rw") {
                 return Err(ProfileError(format!("point {name} isn't writable")));
             }
@@ -773,6 +787,41 @@ mod tests {
             "",
             "can't read: float32",
         );
+        for kind in ["uint16", "enum16", "uint32"] {
+            refused(
+                &format!(
+                    r#"{{"point": "varset", "address": 7, "type": "{kind}", "access": "rw"}}"#
+                ),
+                "",
+                &format!("varset goes either way and needs a signed type, not {kind}"),
+            );
+        }
+        // The same for the measured output and the real power setpoint.
+        for (name, signed) in [("w", "int16"), ("var", "int16"), ("wset", "int32")] {
+            for kind in ["uint16", "enum16", "uint32"] {
+                let changed: Vec<String> = points
+                    .lines()
+                    .map(|line| {
+                        if line.contains(&format!(r#""point": "{name}","#)) {
+                            line.replace(
+                                &format!(r#""type": "{signed}""#),
+                                &format!(r#""type": "{kind}""#),
+                            )
+                        } else {
+                            line.to_string()
+                        }
+                    })
+                    .collect();
+                let e = parse(&format!(
+                    r#"{{"name": "t", "unit_id": 1, "word_order": "high_first",
+                        "points": [{}, {varset}]}}"#,
+                    changed.join("\n")
+                ))
+                .unwrap_err();
+                let why = format!("{name} goes either way and needs a signed type, not {kind}");
+                assert!(e.0.contains(&why), "{e} should say {why}");
+            }
+        }
         refused(
             r#"{"point": "varset", "address": 7, "type": "int32", "access": "rw", "sf": 7}"#,
             "",
