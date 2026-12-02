@@ -80,9 +80,13 @@
 # still online, so that it dies born. Two more checks, from the host's side:
 #   4. Births and deaths. The host heard an NBIRTH each time the gateway was
 #      born, and never heard data from the site while it wasn't born (it
-#      would have asked for a rebirth, and logged that). When the gateway
-#      was killed, the host heard its NDEATH, the will the broker publishes
-#      for it, with the bdSeq of the birth before.
+#      would have asked for a rebirth, and logged that). A watcher
+#      (governor_upstream watch), a client of its own that stays connected
+#      through the host's outages, saw every NBIRTH too, and no NDATA from
+#      the site between an NDEATH that ends its birth and the next NBIRTH,
+#      or before the first. When the gateway was killed, the host heard its
+#      NDEATH, the will the broker publishes for it, with the bdSeq of the
+#      birth before.
 #   5. History. Records stored before the birth they go out under (replays,
 #      and samples taken while the site wasn't born) come flagged
 #      is_historical (the host counts them), the host kept some records from
@@ -120,6 +124,7 @@ fi
 port="${DRILL_PORT:-7421}"
 broker_port="${DRILL_BROKER_PORT:-18884}"
 broker_log="$dir/broker.log"
+watch_log="$dir/watch.log"
 # The certificates, in a temporary directory, removed at the end.
 certs=
 host_log="$dir/host.log"
@@ -135,6 +140,7 @@ gateway_pid=
 strace_pid=
 battery_pid=
 broker_pid=
+watch_pid=
 # The line the last await found.
 found=
 
@@ -197,7 +203,7 @@ fail() {
 
 # However the drill ends, Ctrl-C included, nothing it started keeps running.
 cleanup() {
-    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $broker_pid; do
+    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $watch_pid $broker_pid; do
         kill -KILL "$pid" 2>/dev/null || true
     done
     if [[ -n "$certs" ]]; then
@@ -300,7 +306,7 @@ start_gateway() {
 # on a loopback port, and both programs pointed at it.
 start_broker() {
     certs=$(mktemp -d)
-    scripts/make-certs.sh "$certs" >"$dir/certs.log" 2>&1 ||
+    scripts/make-certs.sh "$certs" bench-1 host watcher >"$dir/certs.log" 2>&1 ||
         fail "scripts/make-certs.sh couldn't make the certificates (it needs openssl)"
     scripts/broker.sh "$certs" "$broker_port" >"$broker_log" 2>&1 &
     broker_pid=$!
@@ -312,6 +318,11 @@ start_broker() {
         sleep 0.1
     done
     (: <"/dev/tcp/127.0.0.1/$broker_port") 2>/dev/null || fail "the broker isn't listening on 127.0.0.1:$broker_port"
+    # The watcher, before anything that publishes, so it sees every node
+    # message from the first.
+    "$bin/governor_upstream" watch --broker "127.0.0.1:$broker_port" --certs "$certs" >"$watch_log" 2>&1 &
+    watch_pid=$!
+    await "$watch_log" "watch: connected, subscribed to " 10 0
     host_uplink=(--uplink sparkplug --broker "127.0.0.1:$broker_port" --certs "$certs")
     gateway_uplink=(--uplink sparkplug --broker "127.0.0.1:$broker_port" --certs "$certs")
     host_ready="connected to the broker, online"
@@ -703,6 +714,13 @@ stop "$gateway_pid"
 stop "$host_pid"
 
 if [[ "$sparkplug" == true ]]; then
+    # Judged in check 4: still connected after all four phases.
+    watch_alive=false
+    if kill -0 "$watch_pid" 2>/dev/null && ! grep -q 'watch: the connection ended' "$watch_log"; then
+        watch_alive=true
+    fi
+    stop "$watch_pid"
+    watch_pid=
     stop "$broker_pid"
     broker_pid=
 else
@@ -881,6 +899,43 @@ else
     passed=false
 fi
 
+# Check 4 from the watcher's lines on stdin: an NBIRTH makes its node born
+# under its bdSeq, an NDEATH ends that birth only if its bdSeq matches (so a
+# late will from an older connection leaves a newer birth alone, as
+# Sparkplug has it), and an NDATA from a node that isn't born is wrong (the
+# first five described on stderr). Prints "births deaths data unborn bad",
+# bad being a message the watcher couldn't read or a birth or death
+# without its bdSeq.
+check4_watch() {
+    awk '
+        $1 != "watch:" || $2 !~ /^N(BIRTH|DATA|DEATH)$/ { next }
+        {
+            node = ""; bd = ""
+            for (i = 3; i <= NF; i++) {
+                if ($i ~ /^node=/) node = substr($i, 6)
+                if ($i ~ /^bd_seq=/) bd = substr($i, 8)
+            }
+            if ($0 ~ / undecodable$/ || node == "" || ($2 != "NDATA" && (bd == "" || bd == "none"))) {
+                bad++
+                next
+            }
+        }
+        $2 == "NBIRTH" { births++; born[node] = bd }
+        $2 == "NDEATH" {
+            deaths++
+            if ((node in born) && born[node] == bd) delete born[node]
+        }
+        $2 == "NDATA" {
+            data++
+            if (!(node in born)) {
+                unborn++
+                if (unborn <= 5) print "    the watcher saw NDATA from " node " while it was not born: " $0 > "/dev/stderr"
+            }
+        }
+        END { printf "%d %d %d %d %d\n", births, deaths, data, unborn, bad }
+    '
+}
+
 # The drill's verdict, once every check has had its say.
 finish() {
     if [[ "$passed" == true ]]; then
@@ -900,8 +955,13 @@ if [[ "$sparkplug" == true ]]; then
     unborn=$(grep -c 'lost track of the site' "$host_log" || true)
     will="the host heard the NDEATH with bdSeq ${killed_bd_seq:-?}"
     [[ "$will_heard" == true ]] || will="the host never heard an NDEATH with bdSeq ${killed_bd_seq:-?}"
-    summary="the gateway was born $borns times and the host heard $births NBIRTHs, and asked for $unborn rebirths for data from a site that wasn't born; after the gateway's kill -9, $will"
-    if ((births >= 5 && births == borns && unborn == 0)) && [[ "$will_heard" == true ]]; then
+    read -r watched_births watched_deaths watched_data watched_unborn watched_bad < <(check4_watch <"$watch_log")
+    [[ -n "${watched_bad:-}" ]] || fail "check 4 couldn't be worked out from the watcher's log"
+    stayed="it stayed connected throughout"
+    [[ "$watch_alive" == true ]] || stayed="its connection ended before the drill did"
+    summary="the gateway was born $borns times and the host heard $births NBIRTHs, and asked for $unborn rebirths for data from a site that wasn't born; a watcher of the site's topics saw $watched_births NBIRTHs, $watched_deaths NDEATHs and $watched_data NDATA, $watched_unborn of them while the site wasn't born and $watched_bad unreadable, and $stayed; after the gateway's kill -9, $will"
+    if ((births >= 5 && births == borns && unborn == 0 && watched_births == borns && watched_data > 0 &&
+        watched_unborn == 0 && watched_bad == 0)) && [[ "$will_heard" == true && "$watch_alive" == true ]]; then
         say "check 4, the host hears each birth before any data, and a killed gateway's will: $summary: PASS"
     else
         say "check 4, the host hears each birth before any data, and a killed gateway's will: $summary: FAIL"

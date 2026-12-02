@@ -158,7 +158,7 @@ impl Drop for Site {
 }
 
 /// The host's monotonic clock, for the MQTT task's timers.
-fn mqtt_clock() -> impl connection::Clock {
+pub(crate) fn mqtt_clock() -> impl connection::Clock {
     let start = std::time::Instant::now();
     move || Instant::from_millis(start.elapsed().as_millis() as u64)
 }

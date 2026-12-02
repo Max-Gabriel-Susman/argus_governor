@@ -7,6 +7,7 @@
 //!         [--input-node ID] [--setpoint WATTS] [--reactive VARS] [--duration MS] [--record PATH]
 //!         [--commands ADDRESS]
 //!     cargo run -p governor_upstream -- send COMMAND --to ADDRESS
+//!     cargo run -p governor_upstream -- watch [--broker ADDRESS] --certs DIR [--client ID] [--group ID]
 //!
 //! Sites reach it over JSON lines on TCP (the default), or with --uplink
 //! sparkplug as Sparkplug B edge nodes through an MQTT broker, with this host
@@ -30,10 +31,14 @@
 //! acknowledgment: the site deletes what an acknowledgment covers, so from
 //! then on the file is the only copy. A restart reads the file back and
 //! carries on, the way a real host's database would.
+//!
+//! `watch` isn't a host: it's the outage drill's watcher of a site's
+//! Sparkplug topics (see `watcher`).
 
 mod commands;
 mod setpoints;
 mod sparkplug;
+mod watcher;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -67,6 +72,7 @@ const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--liste
                          [--input-node ID] [--setpoint WATTS] [--reactive VARS] [--duration MS]
                          [--record PATH] [--commands ADDRESS]
        governor_upstream send COMMAND --to ADDRESS
+       governor_upstream watch [--broker ADDRESS] --certs DIR [--client ID] [--group ID]
   --uplink    json, sites connect with JSON lines over TCP (the default), or
               sparkplug, sites are Sparkplug B edge nodes, reached through a
               broker over MQTT and TLS, with this host as their primary host
@@ -99,13 +105,19 @@ const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--liste
               within a 5000 VA rating, real power first. With it, --setpoint
               and --reactive must be within those ranges and the rating.
   send        sends one command to the host's command port at --to, and prints
-              the reply; exits 0 if the command was carried out, 1 if not";
+              the reply; exits 0 if the command was carried out, 1 if not
+  watch       subscribes to the group's node topics through the broker, as a
+              client of its own (default ID watcher, with its certificate in
+              --certs), and prints a line for each NBIRTH, NDATA and NDEATH
+              as it arrives, for the outage drill; it doesn't connect again,
+              and exits 1 when its connection ends";
 
 /// What the command line asks for.
 enum Invocation {
     Help,
     Run(Options),
     Send { command: Command, to: String },
+    Watch(watcher::Options),
 }
 
 /// What the host is to do.
@@ -310,6 +322,7 @@ async fn main() -> ExitCode {
                 }
             };
         }
+        Ok(Invocation::Watch(options)) => return watcher::run(options).await,
         Ok(Invocation::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -753,8 +766,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     let mut input_node = None;
     let id = |flag: &str, text: String| Id::new(&text).map_err(|e| format!("{flag}: {e}"));
     while let Some(flag) = args.next() {
-        if std::mem::take(&mut first) && flag == "send" {
-            return parse_send(args);
+        if std::mem::take(&mut first) {
+            match flag.as_str() {
+                "send" => return parse_send(args),
+                "watch" => return parse_watch(args),
+                _ => {}
+            }
         }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -840,6 +857,37 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
         }
     }
     Ok(Invocation::Run(options))
+}
+
+/// The arguments after `watch`.
+fn parse_watch(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
+    let mut broker = SocketAddr::from(([127, 0, 0, 1], 8883));
+    let mut certs = None;
+    let mut client = Id::new("watcher").unwrap();
+    let mut group = Id::new("bench").unwrap();
+    let id = |flag: &str, text: String| Id::new(&text).map_err(|e| format!("watch: {flag}: {e}"));
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("watch: {flag} needs a value"));
+        match flag.as_str() {
+            "--broker" => {
+                let text = value()?;
+                broker = text
+                    .parse()
+                    .map_err(|e| format!("watch: --broker: {text}: {e} (an IP address and port)"))?
+            }
+            "--certs" => certs = Some(PathBuf::from(value()?)),
+            "--client" => client = id("--client", value()?)?,
+            "--group" => group = id("--group", value()?)?,
+            "--help" | "-h" => return Ok(Invocation::Help),
+            _ => return Err(format!("watch: unknown argument {flag}")),
+        }
+    }
+    Ok(Invocation::Watch(watcher::Options {
+        broker,
+        certs: certs.ok_or("watch: --certs DIR")?,
+        client,
+        group,
+    }))
 }
 
 /// The arguments after `send`.
@@ -1014,6 +1062,43 @@ mod tests {
         );
         // Without commands, the host offers what it's told.
         assert_eq!(parsed(&["--setpoint", "5500"]).offer.setpoint_w, 5500);
+    }
+
+    #[test]
+    fn watch_takes_the_broker_certificates_client_and_group() {
+        let Ok(Invocation::Watch(options)) = parse_args(&[
+            "watch",
+            "--broker",
+            "127.0.0.1:18884",
+            "--certs",
+            "/tmp/certs",
+            "--client",
+            "drill-watch",
+            "--group",
+            "site-group",
+        ]) else {
+            panic!("not a watch");
+        };
+        assert_eq!(
+            options,
+            watcher::Options {
+                broker: "127.0.0.1:18884".parse().unwrap(),
+                certs: "/tmp/certs".into(),
+                client: Id::new("drill-watch").unwrap(),
+                group: Id::new("site-group").unwrap(),
+            }
+        );
+        let Ok(Invocation::Watch(defaults)) = parse_args(&["watch", "--certs", "/tmp/certs"])
+        else {
+            panic!("not a watch");
+        };
+        assert_eq!(defaults.broker, "127.0.0.1:8883".parse().unwrap());
+        assert_eq!(defaults.client.as_str(), "watcher");
+        assert_eq!(defaults.group.as_str(), "bench");
+        assert!(parse_args(&["watch"]).is_err(), "no certificates");
+        assert!(parse_args(&["watch", "--certs", "/tmp/c", "--listen", "x"]).is_err());
+        // Only as the first argument.
+        assert!(parse_args(&["--setpoint", "3000", "watch"]).is_err());
     }
 
     #[test]
