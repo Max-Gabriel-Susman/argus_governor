@@ -81,9 +81,11 @@
 #      would have asked for a rebirth, and logged that). When the gateway
 #      was killed, the host heard its NDEATH, the will the broker publishes
 #      for it, with the bdSeq of the birth before.
-#   5. Replays. Records that went out before come back flagged is_historical
-#      (the host counts them), the host kept some records from replays and
-#      some live, and each one it kept carries the time its sample was taken,
+#   5. History. Records stored before the birth they go out under (replays,
+#      and samples taken while the site wasn't born) come flagged
+#      is_historical (the host counts them), the host kept some records from
+#      history and some live, and each one it kept carries the time its
+#      sample was taken,
 #      not when it was sent: in sequence order, each at least a quarter of a
 #      sample period after the one before. Replays go out at up to 500 a
 #      second, so one stamped as it went would be milliseconds from the next.
@@ -145,6 +147,10 @@ born="connected, birth sent"
 # steady stretch must hold no arrival, and the bandwidth line says which.
 host_arrival="site connected"
 counted="JSON lines, payload bytes counted by the host at its socket"
+# What the host's replay counts count: over JSON lines, records that went
+# out before; over Sparkplug, records flagged is_historical, which also
+# takes in an outage's backlog.
+flagged="replayed"
 
 # The bench's numbers, which check 1's bound is worked out from: the lease the
 # host offers (passed to it below), the gateway's ramp limit (`max_ramp` in
@@ -310,6 +316,7 @@ start_broker() {
     born="born: sending everything unacknowledged again"
     host_arrival=" INFO birth site="
     counted="Sparkplug B, each message's topic and payload counted by the host"
+    flagged="historical"
     say "the broker is up on 127.0.0.1:$broker_port"
 }
 
@@ -867,9 +874,9 @@ if [[ "$sparkplug" == true ]]; then
         passed=false
     fi
 
-    # Check 5. The replays the host counted, each one a record that came
-    # flagged is_historical, then the records it kept, in sequence order (as
-    # check 2 found them): how many came from replays and how many live, and
+    # Check 5. The historical records the host counted, each one a record
+    # that came flagged is_historical, then the records it kept, in sequence order (as
+    # check 2 found them): how many came from history and how many live, and
     # how close each came after the one before, by the time it carries. Only
     # records of the same gateway run are compared: a run takes its first
     # sample as it starts, which can be soon after the last run's last one.
@@ -907,11 +914,11 @@ if [[ "$sparkplug" == true ]]; then
         ' "$starts" "$dir/kept.txt"
     )
     [[ -n "${closest:-}" ]] || fail "check 5 couldn't be worked out"
-    summary="the host heard $replays_heard replayed records flagged is_historical, and of the $((kept_replays + kept_live)) records it kept, $kept_replays from replays and $kept_live live, the closest came $closest ms after the one before, by the times they carry ($least_ms ms at least)"
+    summary="the host heard $replays_heard records flagged is_historical, and of the $((kept_replays + kept_live)) records it kept, $kept_replays from history and $kept_live live, the closest came $closest ms after the one before, by the times they carry ($least_ms ms at least)"
     if ((replays_heard > 0 && kept_replays > 0 && kept_live > 0 && near == 0 && closest >= least_ms)); then
-        say "check 5, replays come back flagged, with their original times: $summary: PASS"
+        say "check 5, history comes back flagged, with its original times: $summary: PASS"
     else
-        say "check 5, replays come back flagged, with their original times: $summary, $near too close: FAIL"
+        say "check 5, history comes back flagged, with its original times: $summary, $near too close: FAIL"
         passed=false
     fi
 fi
@@ -969,13 +976,13 @@ bandwidth() {
         steady_live >= steady_s * 3 / 4 && steady_ms > 0 && steady_leases > 0 && steady_acks > 0 && replays > 0)); then
         figures=$(awk -v ms="$steady_ms" -v live="$steady_live" -v live_bytes="$steady_live_bytes" -v up="$steady_up" \
             -v leases="$steady_leases" -v lease_bytes="$steady_lease_bytes" -v acks="$steady_acks" -v ack_bytes="$steady_ack_bytes" \
-            -v replays="$replays" -v replay_bytes="$replay_bytes" 'BEGIN {
+            -v replays="$replays" -v replay_bytes="$replay_bytes" -v flagged="$flagged" 'BEGIN {
                 day = 86400000 / ms
                 down = lease_bytes + ack_bytes
                 each = replay_bytes / replays
                 printf "steady over %.1f s, %d records of %.0f bytes each up, and %d leases of %.0f bytes each and %d acknowledgments of %.0f bytes each down: ", ms / 1000, live, live_bytes / live, leases, lease_bytes / leases, acks, ack_bytes / acks
                 printf "%.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
-                printf "%d replayed records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, each, each * 86400 / 1e6
+                printf "%d %s records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, flagged, each, each * 86400 / 1e6
             }')
         say "bandwidth, $counted: $figures"
     else

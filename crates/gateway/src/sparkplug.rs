@@ -232,7 +232,7 @@ impl Uplink {
                         let record = metrics::Telemetry {
                             stream: telemetry.stream(),
                             sequence: out.record.sequence,
-                            replay: out.replay,
+                            historical: out.historical,
                             lost: telemetry.lost(),
                             sample: out.record.payload,
                         };
@@ -545,7 +545,7 @@ mod tests {
                 last_sequence: sequence_tx,
                 leases: leases_rx,
                 backlog,
-                _samples: samples_tx,
+                samples: samples_tx,
                 stop: stop_tx,
                 task,
             }
@@ -583,7 +583,7 @@ mod tests {
         last_sequence: watch::Sender<Option<u32>>,
         leases: mpsc::Receiver<Received>,
         backlog: watch::Receiver<Backlog>,
-        _samples: mpsc::Sender<Sample>,
+        samples: mpsc::Sender<Sample>,
         stop: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -659,7 +659,7 @@ mod tests {
     fn record(payload: &Payload) -> (u64, bool) {
         let record = metrics::read_data(payload).expect("an NDATA the host can read");
         assert_eq!(record.stream, STREAM);
-        (record.sequence, record.replay)
+        (record.sequence, record.historical)
     }
 
     #[tokio::test]
@@ -673,8 +673,9 @@ mod tests {
         assert_eq!(read.boot_nonce, NONCE);
         assert_eq!(read.last_lease_sequence, None);
         assert_eq!(metrics::read_bd_seq(&birth), Some(0));
-        assert_eq!(record(&host.expect("NDATA").await), (1, false));
-        assert_eq!(record(&host.expect("NDATA").await), (2, false));
+        // Both were stored before the site was born, so they're history.
+        assert_eq!(record(&host.expect("NDATA").await), (1, true));
+        assert_eq!(record(&host.expect("NDATA").await), (2, true));
 
         let lease = metrics::Lease {
             issuer: 1,
@@ -818,7 +819,7 @@ mod tests {
         let mut host = bench.host().await;
         let mut site = bench.site(1);
         host.expect("NBIRTH").await;
-        assert_eq!(record(&host.expect("NDATA").await), (1, false));
+        assert_eq!(record(&host.expect("NDATA").await), (1, true));
 
         // Meanwhile the controller took lease 4, which the next birth says.
         site.last_sequence.send_replace(Some(4));
@@ -839,5 +840,49 @@ mod tests {
         assert_eq!(record(&host.expect("NDATA").await), (1, true));
         assert!(site.leases.try_recv().is_err());
         assert_eq!(site.backlog.borrow().waiting, 1, "{}", bench.log());
+    }
+
+    #[tokio::test]
+    async fn a_sample_taken_while_the_host_is_offline_goes_up_as_history_with_its_own_time() {
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let site = bench.site(0);
+        host.expect("NBIRTH").await;
+
+        // Taken while the site is born: a current reading.
+        site.samples.send(sample(1)).await.unwrap();
+        assert_eq!(record(&host.expect("NDATA").await), (1, false));
+
+        host.state(false).await;
+        host.expect("NDEATH").await;
+        // Taken while the host is away. It has never gone out, but by the
+        // time it does it isn't current.
+        site.samples.send(sample(2)).await.unwrap();
+        wait_for_waiting(&site, 2).await;
+
+        host.state(true).await;
+        host.expect("NBIRTH").await;
+        assert_eq!(record(&host.expect("NDATA").await), (1, true));
+        let backlog = host.expect("NDATA").await;
+        assert_eq!(record(&backlog), (2, true));
+        let read = metrics::read_data(&backlog).unwrap();
+        assert_eq!(read.sample.time_ms, sample(2).time_ms);
+        assert!(backlog.metrics.iter().all(|m| m.is_historical));
+
+        // Taken once the site is born again: current again.
+        site.samples.send(sample(3)).await.unwrap();
+        assert_eq!(record(&host.expect("NDATA").await), (3, false));
+    }
+
+    /// Waits until the site's store holds `waiting` records.
+    async fn wait_for_waiting(site: &Site, waiting: usize) {
+        let mut backlog = site.backlog.clone();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            backlog.wait_for(|b| b.waiting == waiting),
+        )
+        .await
+        .expect("the site to store the sample")
+        .unwrap();
     }
 }

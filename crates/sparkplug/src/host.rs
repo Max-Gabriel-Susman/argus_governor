@@ -372,7 +372,7 @@ mod tests {
         Telemetry {
             stream: 9,
             sequence,
-            replay: false,
+            historical: false,
             lost: 0,
             sample: Sample {
                 time_ms: NOW,

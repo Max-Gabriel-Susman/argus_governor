@@ -330,7 +330,7 @@ fn record(sequence: u64) -> Telemetry {
     Telemetry {
         stream: 1,
         sequence,
-        replay: sequence.is_multiple_of(3),
+        historical: sequence.is_multiple_of(3),
         lost: 0,
         sample: Sample {
             time_ms: NOW,

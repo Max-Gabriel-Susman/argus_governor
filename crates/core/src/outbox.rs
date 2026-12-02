@@ -7,6 +7,12 @@
 //! already has by sequence number. That's at-least-once delivery: a record
 //! can arrive twice, but no stored record is lost.
 //!
+//! Each record going out is also marked historical if it was recorded before
+//! the connection came up: the backlog of an outage, whether or not any of it
+//! went out before. Every replay is historical, but not every historical
+//! record is a replay: a sample taken while the host was away has never gone
+//! out, and still isn't live by the time it does.
+//!
 //! Two guards keep a bad acknowledgment from losing data. An ack below one
 //! already taken changes nothing, and an ack above anything sent only reaches
 //! as far as what was sent.
@@ -60,6 +66,9 @@ pub struct Outgoing<P> {
     pub record: Record<P>,
     /// Sent before and not acknowledged: the host may already have it.
     pub replay: bool,
+    /// Recorded before the connection came up, so it's the backlog, not a
+    /// current reading. Every replay is historical.
+    pub historical: bool,
 }
 
 /// Records telemetry, hands it out to send, and deletes it once the host
@@ -71,6 +80,9 @@ pub struct Outbox<P, S> {
     cursor: Option<u64>,
     /// The highest sequence ever handed out.
     sent: Option<u64>,
+    /// The highest sequence stored when the connection came up: it and
+    /// everything below it is historical.
+    backlog: Option<u64>,
     /// The highest sequence the host has acknowledged.
     acked: Option<u64>,
     /// Records the storage refused, such as when it was full.
@@ -83,13 +95,14 @@ pub struct Outbox<P, S> {
 impl<P: Copy, S: Storage<P>> Outbox<P, S> {
     /// An outbox over `storage`, which may still hold records from before a
     /// restart. Those may have gone out already, so they go out again as
-    /// replays.
+    /// replays, and historical.
     pub fn new(storage: S, high_water: usize) -> Self {
         let sent = storage.last_sequence();
         Self {
             storage,
             cursor: None,
             sent,
+            backlog: sent,
             acked: None,
             dropped: 0,
             high_water,
@@ -118,15 +131,23 @@ impl<P: Copy, S: Storage<P>> Outbox<P, S> {
             return Ok(None);
         };
         let replay = self.sent.is_some_and(|sent| record.sequence <= sent);
+        let historical = self
+            .backlog
+            .is_some_and(|backlog| record.sequence <= backlog);
         self.cursor = Some(record.sequence);
         self.sent = self.sent.max(Some(record.sequence));
-        Ok(Some(Outgoing { record, replay }))
+        Ok(Some(Outgoing {
+            record,
+            replay,
+            historical,
+        }))
     }
 
     /// The connection to the host is back: everything unacknowledged goes
-    /// out again, oldest first.
+    /// out again, oldest first, and everything stored now is historical.
     pub fn reconnected(&mut self) {
         self.cursor = None;
+        self.backlog = self.storage.last_sequence();
     }
 
     /// The host has stored everything up to `through`: delete it. An ack
@@ -267,6 +288,50 @@ mod tests {
         assert_eq!(send_all(&mut outbox), again);
     }
 
+    /// Every record handed out until there are none, as (sequence, replay,
+    /// historical).
+    fn send_all_flagged(outbox: &mut Outbox<u32, Ring>) -> Vec<(u64, bool, bool)> {
+        let mut sent = Vec::new();
+        while let Some(out) = outbox.next_to_send().unwrap() {
+            sent.push((out.record.sequence, out.replay, out.historical));
+        }
+        sent
+    }
+
+    #[test]
+    fn a_record_taken_while_the_host_was_away_goes_out_historical_but_not_as_a_replay() {
+        let mut outbox = outbox();
+        outbox.record(10).unwrap();
+        outbox.reconnected();
+        // 1 is the backlog from before the connection; 2 is current.
+        outbox.record(20).unwrap();
+        assert_eq!(
+            send_all_flagged(&mut outbox),
+            [(1, false, true), (2, false, false)]
+        );
+    }
+
+    #[test]
+    fn after_a_reconnect_replays_and_the_outages_backlog_are_historical() {
+        let mut outbox = outbox();
+        outbox.record(10).unwrap();
+        outbox.reconnected();
+        send_all(&mut outbox);
+        // The connection drops: 2 is recorded while it's down, and 1, sent
+        // and never acknowledged, goes again.
+        outbox.record(20).unwrap();
+        outbox.reconnected();
+        outbox.record(30).unwrap();
+        let again = [(1, true, true), (2, false, true), (3, false, false)];
+        assert_eq!(send_all_flagged(&mut outbox), again);
+        // A record sent live on this connection is a replay on the next.
+        outbox.reconnected();
+        assert_eq!(
+            send_all_flagged(&mut outbox),
+            [(1, true, true), (2, true, true), (3, true, true)]
+        );
+    }
+
     #[test]
     fn a_full_store_keeps_its_records_and_counts_the_drop() {
         let mut outbox = outbox();
@@ -301,7 +366,10 @@ mod tests {
         outbox.record(10).unwrap();
         outbox.record(20).unwrap();
         let mut restarted = Outbox::new(outbox.into_storage(), 3);
-        assert_eq!(send_all(&mut restarted), [(1, true), (2, true)]);
+        assert_eq!(
+            send_all_flagged(&mut restarted),
+            [(1, true, true), (2, true, true)]
+        );
     }
 
     #[test]

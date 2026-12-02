@@ -420,7 +420,9 @@ impl Host {
             );
             return;
         }
-        if record.replay {
+        // Counted as replays: over Sparkplug that's every record flagged
+        // is_historical, an outage's backlog as well as records sent again.
+        if record.historical {
             counts.replay_bytes += bytes;
         } else {
             counts.live += 1;
@@ -438,7 +440,7 @@ impl Host {
             site: node.to_string(),
             stream,
             sequence: record.sequence,
-            replay: record.replay,
+            replay: record.historical,
             lost: record.lost,
             sample: record.sample,
         };
@@ -447,7 +449,7 @@ impl Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .store(&kept);
-        counts.replays += u32::from(record.replay);
+        counts.replays += u32::from(record.historical);
         counts.lost = site.lost_seen;
         match stored {
             Ok(Stored::New) => {
@@ -892,17 +894,17 @@ mod tests {
             }
         }
 
-        async fn send(&mut self, sequence: u64, replay: bool) {
-            self.send_from(STREAM, sequence, replay).await;
+        async fn send(&mut self, sequence: u64, historical: bool) {
+            self.send_from(STREAM, sequence, historical).await;
         }
 
         /// Sends one record of `stream`, and returns the bytes the host
         /// counts for it.
-        async fn send_from(&mut self, stream: u64, sequence: u64, replay: bool) -> u64 {
+        async fn send_from(&mut self, stream: u64, sequence: u64, historical: bool) -> u64 {
             let record = Telemetry {
                 stream,
                 sequence,
-                replay,
+                historical,
                 lost: 0,
                 sample: sample(sequence),
             };
@@ -1427,7 +1429,7 @@ mod tests {
             &Telemetry {
                 stream: STREAM,
                 sequence: 1,
-                replay: false,
+                historical: false,
                 lost: 0,
                 sample: sample(1),
             },
@@ -1637,7 +1639,7 @@ mod tests {
             &Telemetry {
                 stream: STREAM,
                 sequence: 1,
-                replay: false,
+                historical: false,
                 lost: 0,
                 sample: sample(1),
             },

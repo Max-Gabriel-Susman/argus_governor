@@ -91,7 +91,7 @@ fn a_live_records_data_matches() {
     let record = Telemetry {
         stream: 9,
         sequence: 1234,
-        replay: false,
+        historical: false,
         lost: 3,
         sample: Sample {
             time_ms: SAMPLE_MS,
@@ -112,7 +112,7 @@ fn a_replayed_records_data_matches() {
     let record = Telemetry {
         stream: u64::MAX,
         sequence: 1,
-        replay: true,
+        historical: true,
         lost: 0,
         sample: Sample {
             time_ms: SAMPLE_MS,

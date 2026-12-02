@@ -237,8 +237,10 @@ pub struct Lease {
 pub struct Telemetry {
     pub stream: u64,
     pub sequence: u64,
-    /// May have gone out before: sent with `is_historical`.
-    pub replay: bool,
+    /// Recorded before the site's current birth: an outage's backlog, or
+    /// a replay of a record that went out before. Sent with
+    /// `is_historical`.
+    pub historical: bool,
     pub lost: u64,
     pub sample: Sample,
 }
@@ -334,8 +336,9 @@ pub fn death(bd_seq: u8) -> Payload {
 }
 
 /// One telemetry record's NDATA: its eight metrics by alias, each stamped
-/// with the time the sample was taken and marked historical if it's a
-/// replay. The payload's own timestamp is when it was sent.
+/// with the time the sample was taken and marked historical if it was
+/// recorded before the current birth. The payload's own timestamp is when
+/// it was sent.
 pub fn data(timestamp_ms: u64, seq: u8, record: &Telemetry) -> Payload {
     let sample = &record.sample;
     let values = [
@@ -354,7 +357,7 @@ pub fn data(timestamp_ms: u64, seq: u8, record: &Telemetry) -> Payload {
         .map(|(name, value)| Metric {
             alias: name.alias(),
             timestamp: Some(sample.time_ms),
-            is_historical: record.replay,
+            is_historical: record.historical,
             is_null: value.is_none(),
             value,
             ..Metric::default()
@@ -633,7 +636,7 @@ pub fn read_data(payload: &Payload) -> Option<Telemetry> {
     Some(Telemetry {
         stream: long(Name::Stream)?,
         sequence: long(Name::Sequence)?,
-        replay: output.is_historical,
+        historical: output.is_historical,
         lost: long(Name::Lost)?,
         sample: Sample {
             time_ms: output.timestamp?,
@@ -659,11 +662,11 @@ mod tests {
         duration_ms: 6000,
     };
 
-    fn record(replay: bool, lease: bool) -> Telemetry {
+    fn record(historical: bool, lease: bool) -> Telemetry {
         Telemetry {
             stream: 9,
             sequence: 1234,
-            replay,
+            historical,
             lost: 3,
             sample: Sample {
                 time_ms: 1_764_500_000_000,
@@ -958,9 +961,9 @@ mod tests {
 
     #[test]
     fn a_record_reads_back_from_its_data() {
-        for replay in [false, true] {
+        for historical in [false, true] {
             for lease in [false, true] {
-                let record = record(replay, lease);
+                let record = record(historical, lease);
                 let bytes = data(5, 1, &record).encode();
                 let payload = Payload::decode(&bytes).unwrap();
                 assert_eq!(read_data(&payload), Some(record));

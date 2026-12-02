@@ -358,6 +358,8 @@ struct OutboxModel {
     last: Option<u64>,
     cursor: Option<u64>,
     sent: Option<u64>,
+    /// The last sequence recorded when the connection came up.
+    backlog: Option<u64>,
     acked: Option<u64>,
     dropped: u64,
     /// Records that may have reached the host: handed out to send, or still
@@ -401,6 +403,12 @@ fn run_outbox(events: Vec<OutboxEvent>) -> Result<(), TestCaseError> {
                             out.replay,
                             model.sent.is_some_and(|sent| sequence <= sent)
                         );
+                        prop_assert_eq!(
+                            out.historical,
+                            model.backlog.is_some_and(|backlog| sequence <= backlog)
+                        );
+                        // Every replay is historical.
+                        prop_assert!(!out.replay || out.historical);
                         model.cursor = Some(sequence);
                         model.sent = model.sent.max(Some(sequence));
                         model.maybe_sent.insert(sequence);
@@ -431,11 +439,13 @@ fn run_outbox(events: Vec<OutboxEvent>) -> Result<(), TestCaseError> {
             OutboxEvent::Reconnect => {
                 outbox.reconnected();
                 model.cursor = None;
+                model.backlog = model.last;
             }
             OutboxEvent::Restart => {
                 outbox = Outbox::new(outbox.into_storage(), HIGH_WATER);
                 model.cursor = None;
                 model.sent = model.last;
+                model.backlog = model.last;
                 model.acked = None;
                 model.dropped = 0;
                 model

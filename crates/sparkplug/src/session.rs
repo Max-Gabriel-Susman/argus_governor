@@ -33,8 +33,9 @@
 //!   offline, the node publishes its NDEATH and disconnects, and its
 //!   telemetry stays in the store until the host is back.
 //! - After every NBIRTH, everything unacknowledged goes out again, oldest
-//!   first, flagged `is_historical`, with its original timestamps. The
-//!   gateway's outbox does the ordering; this machine says when.
+//!   first, with its original timestamps, and everything stored before the
+//!   birth is flagged `is_historical`. The gateway's outbox does the
+//!   ordering and the flag; this machine says when.
 //! - Commands count only while the node is born. A lease is applied only
 //!   when a whole set of its metrics arrives in one NCMD.
 //! - A clean shutdown publishes the NDEATH before disconnecting, since the
@@ -101,8 +102,8 @@ pub enum Action {
         qos: QoS,
     },
     Publish(Message),
-    /// Send every unacknowledged record again, oldest first, as replays
-    /// (the outbox's `reconnected`).
+    /// Send every unacknowledged record again, oldest first, and treat
+    /// everything stored now as history (the outbox's `reconnected`).
     ResendUnacknowledged,
     /// Hand this lease to the controller.
     Lease(Lease),
@@ -389,7 +390,7 @@ mod tests {
         Telemetry {
             stream: 1,
             sequence,
-            replay: false,
+            historical: false,
             lost: 0,
             sample: Sample {
                 time_ms: NOW - 1000,
@@ -584,7 +585,7 @@ mod tests {
         assert_eq!(delivery(&actions), birth());
         // And each record, a replay among them.
         let mut replayed = record(2);
-        replayed.replay = true;
+        replayed.historical = true;
         for record in [record(1), replayed] {
             let actions = session.handle(NOW, Event::Send(&record));
             assert_eq!(delivery(&actions), data());
@@ -626,7 +627,7 @@ mod tests {
     fn a_record_goes_up_with_its_own_timestamps() {
         let mut session = born();
         let mut replayed = record(3);
-        replayed.replay = true;
+        replayed.historical = true;
         let actions = session.handle(NOW, Event::Send(&replayed));
         let payload = &published(&actions)[0].1;
         assert_eq!(payload.timestamp, Some(NOW));
