@@ -12,8 +12,8 @@
 //! Decoding follows protobuf's rules for a reader that knows only part of a
 //! schema. A field it doesn't use (the payload's `uuid` and `body`, a
 //! metric's metadata, properties, `is_transient`, or a float, double, bytes,
-//! dataset or template value) is skipped, whatever its wire type, and so is
-//! a field number the schema doesn't have. When a field comes twice, the
+//! dataset, template or extension value) is skipped, whatever its wire type,
+//! and so is a field number the schema doesn't have. When a field comes twice, the
 //! last one counts. Input that isn't protobuf (a truncated field, a varint
 //! over ten bytes, a length past the end, a string that isn't UTF-8, a field
 //! numbered 0, a known field with the wrong wire type, or an unmatched
