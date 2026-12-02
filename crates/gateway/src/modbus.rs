@@ -283,19 +283,25 @@ mod tests {
         writes: Vec<(u16, Vec<u16>)>,
         /// The unit ID of each request.
         units: Vec<u8>,
-        /// Answer writes to this address with an illegal data value.
+        /// Answer the next write to this address with an illegal data value.
         refuse: Option<u16>,
+        /// How many connections it has accepted.
+        connections: usize,
     }
 
     /// A stand-in for a Modbus TCP device on a loopback port: function codes
     /// 3 and 16, over registers it holds. Reading or writing a register it
-    /// doesn't hold is an illegal data address (exception 2).
+    /// doesn't hold is an illegal data address (exception 2). It takes one
+    /// connection at a time, for as long as the test runs.
     async fn device(state: Arc<Mutex<State>>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            serve(stream, state).await;
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                state.lock().unwrap().connections += 1;
+                serve(stream, state.clone()).await;
+            }
         });
         address
     }
@@ -308,7 +314,9 @@ mod tests {
             }
             let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
             let mut pdu = vec![0; length - 1];
-            stream.read_exact(&mut pdu).await.unwrap();
+            if stream.read_exact(&mut pdu).await.is_err() {
+                return;
+            }
             let word = |i: usize| u16::from_be_bytes([pdu[i], pdu[i + 1]]);
             let (address, count) = (word(1), word(3));
             let reply = {
@@ -318,7 +326,10 @@ mod tests {
                 let held = span.clone().all(|a| s.registers.contains_key(&a));
                 match pdu[0] {
                     _ if !held => vec![pdu[0] | 0x80, 2],
-                    16 if s.refuse == Some(address) => vec![pdu[0] | 0x80, 3],
+                    16 if s.refuse == Some(address) => {
+                        s.refuse = None;
+                        vec![pdu[0] | 0x80, 3]
+                    }
                     3 => {
                         let mut reply = vec![3, (2 * count) as u8];
                         for a in span {
@@ -342,7 +353,9 @@ mod tests {
             frame.extend(((reply.len() + 1) as u16).to_be_bytes());
             frame.push(header[6]);
             frame.extend(reply);
-            stream.write_all(&frame).await.unwrap();
+            if stream.write_all(&frame).await.is_err() {
+                return;
+            }
         }
     }
 
@@ -552,6 +565,61 @@ mod tests {
         let first_2 = beats.iter().position(|&b| b == 2).unwrap();
         assert!(beats[..first_2].iter().all(|&b| b == 1), "{beats:?}");
         assert!(beats[first_2..].iter().all(|&b| b == 2), "{beats:?}");
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_exchange_the_link_connects_again_and_sets_the_battery_up_again() {
+        // Each map's setup (the enable, then SunSpec's gates or the awkward
+        // map's unlock) and its real power setpoint, which the stand-in
+        // refuses once, as a battery that locked itself would.
+        for (json, device_state, setup, setpoint) in [
+            (
+                SUNSPEC,
+                sunspec_device(),
+                &[40368, 40247, 40248, 40260, 40261][..],
+                40249,
+            ),
+            (AWKWARD, awkward_device(), &[1011, 1012][..], 1014),
+        ] {
+            let mut device_state = device_state;
+            device_state.refuse = Some(setpoint);
+            let state = Arc::new(Mutex::new(device_state));
+            let address = device(state.clone()).await;
+            let (mut battery, ends) = Battery::new();
+            battery.ask(2_500_000, 0);
+            let started = tokio::time::Instant::now();
+            let link = tokio::spawn(run(
+                address,
+                profile::parse(json).unwrap(),
+                Clock::start().unwrap(),
+                Duration::from_millis(5),
+                ends,
+            ));
+            until(&state, "a second connection", |s| s.connections == 2).await;
+            let reconnected = started.elapsed();
+            until(&state, "a setpoint accepted", |s| {
+                s.writes.iter().any(|(a, _)| *a == setpoint)
+            })
+            .await;
+            link.abort();
+            assert!(
+                (RETRY..RETRY * 3).contains(&reconnected),
+                "connected again after {reconnected:?}"
+            );
+            let writes: Vec<u16> = state
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .map(|(a, _)| *a)
+                .collect();
+            let n = setup.len();
+            // The setup, the refused setpoint (not taken, so not listed),
+            // then the setup again before the next setpoint.
+            assert_eq!(&writes[..n], setup, "{writes:?}");
+            assert_eq!(&writes[n..2 * n], setup, "{writes:?}");
+            assert_eq!(writes[2 * n], setpoint, "{writes:?}");
+        }
     }
 
     fn reading(at_ms: u64, soc: u16) -> Option<Reading> {
