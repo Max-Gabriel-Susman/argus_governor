@@ -1,13 +1,16 @@
 //! The TLS client against a TLS server in the test, with certificates the
 //! test makes with openssl in a temporary directory. The server stands in
 //! for the broker's TLS listener: it requires a client certificate from the
-//! same authority, as the bench's broker does.
+//! same authority, as the bench's broker does. For a server that speaks
+//! only TLS 1.2, which this build of rustls can't be, the test runs
+//! `openssl s_server` on a free loopback port instead, and stops it after.
 
 #![cfg(feature = "tls")]
 
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -218,6 +221,110 @@ async fn a_broker_with_a_certificate_from_the_authority_is_trusted_and_sees_ours
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
     assert_eq!(echoed, b"ping\n");
+}
+
+/// `openssl s_server` on a free loopback port, speaking only the TLS
+/// version `version` asks for (`-tls1_2` or `-tls1_3`), with the broker's
+/// certificate and requiring a client certificate from `ca.crt`. It takes
+/// one connection. Killed when dropped.
+struct OpensslServer {
+    child: Child,
+    address: SocketAddr,
+    /// Both kept open: it ends a connection when its input ends, and what
+    /// it prints after listening would otherwise go to a closed pipe.
+    _stdin: ChildStdin,
+    _stdout: BufReader<ChildStdout>,
+}
+
+impl OpensslServer {
+    fn start(certificates: &Certificates, version: &str) -> Self {
+        let mut child = Command::new("openssl")
+            .args([
+                "s_server",
+                version,
+                "-accept",
+                "127.0.0.1:0",
+                "-cert",
+                "broker.crt",
+                "-key",
+                "broker.key",
+                "-Verify",
+                "1",
+                "-verifyCAfile",
+                "ca.crt",
+                "-naccept",
+                "1",
+            ])
+            .current_dir(&certificates.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // It prints "ACCEPT 127.0.0.1:PORT" once it listens.
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut address = None;
+        let mut line = String::new();
+        while stdout.read_line(&mut line).unwrap() > 0 {
+            if let Some(listening) = line.trim_end().strip_prefix("ACCEPT ") {
+                address = Some(listening.parse().unwrap());
+                break;
+            }
+            line.clear();
+        }
+        let Some(address) = address else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("openssl s_server ended without listening");
+        };
+        Self {
+            child,
+            address,
+            _stdin: stdin,
+            _stdout: stdout,
+        }
+    }
+}
+
+impl Drop for OpensslServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn a_broker_that_speaks_only_tls_1_2_is_refused() {
+    let certificates = Certificates::standard();
+    // The same server allowed TLS 1.3 is taken, so only the version
+    // differs below.
+    let server = OpensslServer::start(&certificates, "-tls1_3");
+    let stream = tls::connect(
+        server.address,
+        "127.0.0.1",
+        certificates.client_config("site"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stream.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    drop((stream, server));
+    let server = OpensslServer::start(&certificates, "-tls1_2");
+    let refused = tls::connect(
+        server.address,
+        "127.0.0.1",
+        certificates.client_config("site"),
+    )
+    .await;
+    let error = refused.expect_err("a TLS 1.2 broker was taken");
+    // The server finds no version in common and says so.
+    assert!(
+        error.to_string().contains("ProtocolVersion"),
+        "refused for the wrong reason: {error}"
+    );
 }
 
 #[tokio::test]
