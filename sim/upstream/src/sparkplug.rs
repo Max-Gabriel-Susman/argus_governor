@@ -1263,6 +1263,59 @@ mod tests {
         assert_eq!(streams.through("bench-1", STREAM), Some(2));
     }
 
+    #[tokio::test]
+    async fn a_record_is_on_disk_before_the_host_acknowledges_it() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+
+        // The record file can't be synced: the record is kept, but not
+        // acknowledged, however many times the host tries.
+        let streams = Arc::clone(&host.streams);
+        streams
+            .lock()
+            .unwrap()
+            .sync_fails
+            .store(true, Ordering::Relaxed);
+        site.send(1, false).await;
+        let tried_twice = timeout(NEVER, async {
+            while streams.lock().unwrap().syncs_failed.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::pin!(tried_twice);
+        loop {
+            tokio::select! {
+                biased;
+                tried = &mut tried_twice => {
+                    tried.expect("the host never tried to sync the record file");
+                    break;
+                }
+                actions = site.pump() => assert!(
+                    !actions.iter().any(|a| matches!(a, Action::Ack { .. })),
+                    "acknowledged a record that isn't on disk: {actions:?}"
+                ),
+            }
+        }
+        assert_eq!(streams.lock().unwrap().through("bench-1", STREAM), Some(1));
+
+        // On disk at last: now it's acknowledged.
+        streams
+            .lock()
+            .unwrap()
+            .sync_fails
+            .store(false, Ordering::Relaxed);
+        let through = site
+            .until(|action| match action {
+                Action::Ack { through } => Some(*through),
+                _ => None,
+            })
+            .await;
+        assert_eq!(through, 1);
+    }
+
     /// What the outage drill's bandwidth figures over Sparkplug come from:
     /// each message's topic and payload, by kind, each way. Real time
     /// passes, so where the host's once-a-second summaries fall among the

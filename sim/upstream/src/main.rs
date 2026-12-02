@@ -189,6 +189,12 @@ struct Record {
 struct Streams {
     through: HashMap<(String, u64), u64>,
     file: Option<File>,
+    /// For the tests: while set, `sync` fails, as a full or failing disk
+    /// would, and counts each failure.
+    #[cfg(test)]
+    sync_fails: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    syncs_failed: std::sync::atomic::AtomicU32,
 }
 
 /// What storing one record did.
@@ -226,6 +232,10 @@ impl Streams {
         Ok(Self {
             through,
             file: Some(file),
+            #[cfg(test)]
+            sync_fails: Default::default(),
+            #[cfg(test)]
+            syncs_failed: Default::default(),
         })
     }
 
@@ -259,6 +269,12 @@ impl Streams {
     /// Puts every record stored so far on disk. Without a record file
     /// there's nothing to sync.
     fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.sync_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            self.syncs_failed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(io::Error::other("the test's disk failed"));
+        }
         match &self.file {
             Some(file) => file.sync_data(),
             None => Ok(()),
