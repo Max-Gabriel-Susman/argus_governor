@@ -43,7 +43,8 @@ jobs:
       - name: Rust, as pinned in rust-toolchain.toml
         run: |
           curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 5 \
-            https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            -o /tmp/rustup-init.sh https://sh.rustup.rs
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install
 
