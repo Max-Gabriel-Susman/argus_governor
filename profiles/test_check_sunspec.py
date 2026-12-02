@@ -305,6 +305,39 @@ class Smdx(unittest.TestCase):
         problems, _ = d.check()
         self.assertIn("1.DA: the SMDX file gives its access as False, and the JSON True", '\n'.join(problems))
 
+    def smdx_changed(self, mid, old, new):
+        """The problems found with one change to a model's SMDX file."""
+        d = Defs(self)
+        path = os.path.join(d.smdx_dir, f'smdx_{mid:05d}.xml')
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+        self.assertIn(old, text)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text.replace(old, new))
+        problems, _ = d.check()
+        return '\n'.join(problems)
+
+    def test_an_smdx_model_length_that_disagrees_with_the_json_is_reported(self):
+        problems = self.smdx_changed(802, '<model id="802" len="14">', '<model id="802" len="15">')
+        self.assertIn('model 802: the SMDX file gives its length as 15, and the JSON 14', problems)
+
+    def test_an_smdx_point_the_json_names_otherwise_is_reported(self):
+        problems = self.smdx_changed(802, 'id="NCyc"', 'id="NCycles"')
+        self.assertIn("model 802: the SMDX file and the JSON name different points: ['NCyc', 'NCycles']",
+                      problems)
+
+    def test_each_smdx_field_that_disagrees_with_the_json_is_reported(self):
+        for field, old, new, said in (
+                ('scale factor', 'sf="SoC_SF"', 'sf="W_SF"', "'W_SF', and the JSON 'SoC_SF'"),
+                ('units', 'units="%WHRtg"', 'units="Pct"', "'Pct', and the JSON '%WHRtg'"),
+                ('type', 'id="SoC" offset="4" type="uint16"', 'id="SoC" offset="4" type="int16"',
+                 "'int16', and the JSON 'uint16'"),
+                ('size', 'id="SoC" offset="4" type="uint16" len="1"', 'id="SoC" offset="4" type="uint16" len="2"',
+                 '2, and the JSON 1')):
+            with self.subTest(field=field):
+                problems = self.smdx_changed(802, old, new)
+                self.assertIn(f'802.SoC: the SMDX file gives its {field} as {said}', problems)
+
     def test_models_without_an_smdx_file_are_checked_from_the_json_alone(self):
         d = Defs(self, smdx=())
         problems, counts = d.check()
