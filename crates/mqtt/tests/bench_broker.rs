@@ -140,6 +140,37 @@ impl Broker {
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
+
+    /// Panics unless the broker is still running and takes a client with
+    /// `bench-1`'s certificate from `certs`. `after` says what came before,
+    /// for the message.
+    async fn takes_a_good_client(&mut self, certs: &Scratch, after: &str) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!(
+                "the broker stopped ({status}), so it didn't refuse ({after}):\n{}",
+                self.log()
+            );
+        }
+        let config = client_config(certs, certs, "bench-1");
+        let stream = tls::connect(self.address, "127.0.0.1", config)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "after refusing ({after}), the broker didn't take a good client: \
+                     handshake: {e}\n{}",
+                    self.log()
+                )
+            });
+        let (handle, mut events) =
+            connection::spawn(Config::new("governor-test-good"), stream, clock()).unwrap();
+        assert_eq!(
+            first_event(&mut events).await,
+            Event::Connected,
+            "after refusing ({after}), the broker didn't take a good client:\n{}",
+            self.log()
+        );
+        handle.disconnect().await;
+    }
 }
 
 impl Drop for Broker {
@@ -175,20 +206,32 @@ async fn first_event(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
 /// What a client that the broker won't take sees: a refused handshake, or,
 /// since in TLS 1.3 the client's side of the handshake finishes before the
 /// broker has checked its certificate, a session that closes without ever
-/// being accepted. Returns how it was refused, for the message.
-async fn refused<S>(stream: std::io::Result<S>, id: &str) -> String
+/// being accepted. A broker that has died fails a client the same way, so
+/// this then checks that the broker is still running and still takes
+/// `bench-1`, from `certs`. Returns how the client was refused, for the
+/// message.
+async fn refused<S>(
+    stream: std::io::Result<S>,
+    id: &str,
+    broker: &mut Broker,
+    certs: &Scratch,
+) -> String
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let stream = match stream {
-        Err(e) => return format!("handshake: {e}"),
-        Ok(stream) => stream,
+    let how = match stream {
+        Err(e) => format!("handshake: {e}"),
+        Ok(stream) => {
+            let (_handle, mut events) =
+                connection::spawn(Config::new(id), stream, clock()).unwrap();
+            match first_event(&mut events).await {
+                Event::Closed(why) => format!("closed: {why:?}"),
+                other => panic!("{id} was taken by the broker: {other:?}"),
+            }
+        }
     };
-    let (_handle, mut events) = connection::spawn(Config::new(id), stream, clock()).unwrap();
-    match first_event(&mut events).await {
-        Event::Closed(why) => format!("closed: {why:?}"),
-        other => panic!("{id} was taken by the broker: {other:?}"),
-    }
+    broker.takes_a_good_client(certs, &how).await;
+    how
 }
 
 #[tokio::test]
@@ -241,12 +284,14 @@ async fn a_client_with_a_certificate_from_our_authority_connects_and_its_message
 async fn a_client_certificate_from_another_authority_is_refused() {
     let certs = certificates("bench-certs", &[]);
     let other = certificates("other-certs", &["bench-1"]);
-    let broker = Broker::start(&certs);
+    let mut broker = Broker::start(&certs);
     // It trusts the broker, but its own certificate is from elsewhere.
     let config = client_config(&certs, &other, "bench-1");
     let how = refused(
         tls::connect(broker.address, "127.0.0.1", config).await,
         "governor-test-stranger",
+        &mut broker,
+        &certs,
     )
     .await;
     println!("refused by {how}");
@@ -255,7 +300,7 @@ async fn a_client_certificate_from_another_authority_is_refused() {
 #[tokio::test]
 async fn a_client_without_a_certificate_is_refused() {
     let certs = certificates("bench-certs", &[]);
-    let broker = Broker::start(&certs);
+    let mut broker = Broker::start(&certs);
     let mut roots = rustls::RootCertStore::empty();
     for certificate in CertificateDer::pem_file_iter(certs.path("ca.crt")).unwrap() {
         roots.add(certificate.unwrap()).unwrap();
@@ -271,16 +316,16 @@ async fn a_client_without_a_certificate_is_refused() {
     let stream = TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await;
-    let how = refused(stream, "governor-test-anonymous").await;
+    let how = refused(stream, "governor-test-anonymous", &mut broker, &certs).await;
     println!("refused by {how}");
 }
 
 #[tokio::test]
 async fn plain_mqtt_without_tls_is_refused() {
     let certs = certificates("bench-certs", &[]);
-    let broker = Broker::start(&certs);
+    let mut broker = Broker::start(&certs);
     let tcp = TcpStream::connect(broker.address).await;
-    let how = refused(tcp, "governor-test-plain").await;
+    let how = refused(tcp, "governor-test-plain", &mut broker, &certs).await;
     println!("refused by {how}");
 }
 
