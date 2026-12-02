@@ -29,6 +29,8 @@
 #      made-up definitions, since SunSpec's own aren't in the repository,
 #      and the tests of Ignition's scripts (scada/scripts), the stepping
 #      rules against step-cases.txt among them, with the same Python;
+#      and the outage drill's checkers on canned lines, passing and made to
+#      fail (scripts/drill-checks-test.sh);
 #   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in
 #      host and the gateway, each in its Sparkplug mode, through the bench's
 #      broker: the site born, a lease arriving, telemetry acknowledged, a
@@ -124,6 +126,9 @@ step "Ignition's scripts"
 # Python 3, so their copy of the stepping rules can't drift from
 # step-cases.txt unnoticed. They need nothing beyond the standard library.
 .venv/bin/python -I -m unittest discover -s scada/scripts
+
+step "The outage drill's checkers"
+scripts/drill-checks-test.sh
 
 step "Sparkplug end to end"
 scripts/sparkplug-e2e.sh
