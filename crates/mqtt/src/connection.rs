@@ -6,15 +6,20 @@
 //! stream and the session. The task loops:
 //!
 //! 1. it writes out whatever the session has queued, at once, which is what
-//!    the session's keepalive counts on;
+//!    the session's keepalive counts on. A write the stream hasn't taken
+//!    within the PINGRESP timeout ends the session as a lost connection:
+//!    while it waits the task reads nothing and runs no timers, and a
+//!    broker that has stopped reading couldn't answer a ping in that time
+//!    either;
 //! 2. it hands on the session's events, in order, through the channel
 //!    [`spawn`] returns, and ends once the session is down;
 //! 3. it waits for whichever comes first: bytes from the broker (or the end
 //!    of the stream, which is a lost connection), a request from a
 //!    [`Handle`], or the session's next deadline, when it runs the timers.
 //!
-//! One task is one connection. When it ends it shuts the stream down, and
-//! the channel's last event is `Closed`, with the reason. Reconnecting is
+//! One task is one connection. When it ends it shuts the stream down
+//! (giving up on that too after the PINGRESP timeout), and the channel's
+//! last event is `Closed`, with the reason. Reconnecting is
 //! the caller's business: open a new stream and call [`spawn`] again.
 //!
 //! The events channel is unbounded, so the task never waits for the caller
@@ -129,7 +134,9 @@ impl Handle {
 
     /// Ends the session cleanly, so the broker discards the will, and
     /// returns once the DISCONNECT is written and the stream shut down, or
-    /// at once if the task has ended already.
+    /// at once if the task has ended already. Each of the two is given up
+    /// on after the PINGRESP timeout, so this returns within about twice
+    /// that.
     pub async fn disconnect(&self) {
         let (done, finished) = oneshot::channel();
         if self
@@ -188,9 +195,10 @@ async fn run<S, C>(
 {
     let mut buffer = vec![0; READ_SIZE];
     let mut disconnected = None;
+    let write_limit = client.config().pingresp_timeout;
     loop {
         let out = client.take_outgoing();
-        if !out.is_empty() && write(&mut stream, &out).await.is_err() {
+        if !out.is_empty() && write(&mut stream, &out, write_limit).await.is_err() {
             client.connection_lost();
         }
         while let Some(event) = client.next_event() {
@@ -218,7 +226,7 @@ async fn run<S, C>(
             () = timer, if wait.is_some() => client.tick(clock.now()),
         }
     }
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(write_limit, stream.shutdown()).await;
     if let Some(done) = disconnected {
         let _ = done.send(());
     }
@@ -259,9 +267,20 @@ fn serve<C: Clock>(
     }
 }
 
-async fn write<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> std::io::Result<()> {
-    stream.write_all(bytes).await?;
-    stream.flush().await
+/// Writes `bytes` out, or fails once `limit` has passed without the stream
+/// taking them all.
+async fn write<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    limit: Duration,
+) -> std::io::Result<()> {
+    let written = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    tokio::time::timeout(limit, written)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 #[cfg(test)]
@@ -321,8 +340,21 @@ mod tests {
     }
 
     fn start(config: Config) -> (Handle, mpsc::UnboundedReceiver<Event>, Broker) {
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
-        let (handle, events) = spawn(config, theirs, clock()).unwrap();
+        start_on(config, |theirs| theirs, 64 * 1024)
+    }
+
+    /// Starts a session through a duplex stream holding at most `buffer`
+    /// bytes each way, with the client's end wrapped by `wrap`.
+    fn start_on<S>(
+        config: Config,
+        wrap: impl FnOnce(DuplexStream) -> S,
+        buffer: usize,
+    ) -> (Handle, mpsc::UnboundedReceiver<Event>, Broker)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (ours, theirs) = tokio::io::duplex(buffer);
+        let (handle, events) = spawn(config, wrap(theirs), clock()).unwrap();
         let broker = Broker {
             stream: ours,
             buffer: Vec::new(),
@@ -474,6 +506,97 @@ mod tests {
         );
         // A second disconnect returns at once.
         handle.disconnect().await;
+    }
+
+    /// Long enough on the paused clock that only a task stuck for good
+    /// takes it.
+    const STUCK: Duration = Duration::from_secs(600);
+
+    fn quick_config() -> Config {
+        let mut config = Config::new("site-1");
+        config.keep_alive_s = 5;
+        config.pingresp_timeout = Duration::from_secs(2);
+        config
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broker_that_stops_reading_ends_the_session() {
+        // 256 bytes each way: a 4 KiB publish fills the stream, and the
+        // broker never reads it.
+        let (handle, mut events, mut broker) = start_on(quick_config(), |theirs| theirs, 256);
+        broker.accept().await;
+        assert_eq!(events.recv().await, Some(Event::Connected));
+        let started = tokio::time::Instant::now();
+        handle
+            .publish("a/b", &[0; 4096], QoS::AtMostOnce, false)
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(STUCK, events.recv()).await;
+        assert_eq!(closed, Ok(Some(Event::Closed(Closed::Lost))));
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert_eq!(events.recv().await, None);
+        assert_eq!(
+            handle.publish("a/b", b"x", QoS::AtMostOnce, false).await,
+            Err(Error::NotConnected)
+        );
+        drop(broker);
+    }
+
+    /// A stream whose shutdown never finishes, as a TLS stream's doesn't
+    /// when the broker has stopped reading and its close_notify can't go
+    /// out.
+    struct NeverShutsDown(DuplexStream);
+
+    impl AsyncRead for NeverShutsDown {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for NeverShutsDown {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_returns_when_the_stream_wont_shut_down() {
+        let (handle, mut events, mut broker) = start_on(quick_config(), NeverShutsDown, 64 * 1024);
+        broker.accept().await;
+        assert_eq!(events.recv().await, Some(Event::Connected));
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            tokio::time::timeout(STUCK, handle.disconnect()).await,
+            Ok(())
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert_eq!(broker.next().await, Some(Packet::Disconnect));
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Closed(Closed::Disconnected))
+        );
     }
 
     #[tokio::test(start_paused = true)]
