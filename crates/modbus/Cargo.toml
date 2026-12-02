@@ -1,0 +1,14 @@
+[package]
+name = "governor_modbus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# None: only core, with no allocator, so the node can use it at milestone 5.
+
+[dev-dependencies]
+proptest = { workspace = true }
+# The pymodbus test reads the device profiles, as the gateway does.
+serde_json = { workspace = true }

@@ -388,6 +388,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_modbus"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "governor_mqtt"
 version = "0.1.0"
 dependencies = [

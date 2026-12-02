@@ -19,6 +19,8 @@
 #                     as a step command, for the host's command port
 #   crates/input      governor_input, the decoder input's adapter: the decoder's
 #                     output on stdin, through the filter, to the command port
+#   crates/modbus     Modbus at the byte level, with no I/O: function codes 03,
+#                     06 and 16, exceptions, and TCP's and RTU's framing
 #   crates/mqtt       the MQTT 3.1.1 client Sparkplug needs: the packets and
 #                     the client's session, with no I/O, and behind features,
 #                     the task that runs it over a stream, and TLS
@@ -33,6 +35,7 @@ members = [
     "crates/intent",
     "crates/loader",
     "crates/kernel",
+    "crates/modbus",
     "crates/mqtt",
     "crates/platform",
     "crates/proto",

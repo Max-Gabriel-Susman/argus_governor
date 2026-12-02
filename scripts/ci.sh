@@ -8,8 +8,8 @@
 #   2. lints, with warnings as errors (clippy): the host crates and their
 #      tests, with every feature and the MQTT client without its I/O
 #      features too, the loader for UEFI with and without its qemu feature,
-#      and the kernel, the core and the decoder input's filter for bare
-#      metal;
+#      and the kernel, the core, the decoder input's filter and the Modbus
+#      codec for bare metal;
 #   3. the tests, on the host, with every feature: unit tests, the property
 #      tests for the core, the gateway's store and its register maps'
 #      scaling, the stand-in host's setpoint stepping, the decoder input's
@@ -24,7 +24,9 @@
 #      the primary host, and the stand-in host's Sparkplug mode, with the
 #      test as a site;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
-#      made here if it isn't there and given the pinned pymodbus, and the
+#      made here if it isn't there and given the pinned pymodbus, the Modbus
+#      codec (governor_modbus) against that simulator and pymodbus's
+#      framers, and the
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
 #      made-up definitions, since SunSpec's own aren't in the repository,
 #      and the tests of Ignition's scripts (scada/scripts), the stepping
@@ -108,6 +110,7 @@ cargo clippy --package governor_loader --target x86_64-unknown-uefi --features q
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
 
 step "Tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel --all-features
@@ -119,6 +122,9 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
 .venv/bin/python -I -m unittest discover -s sim/battery
+# The codec's tests that need pymodbus. They're marked ignored, so the
+# Tests step, which runs before there's a venv, leaves them out.
+cargo test --package governor_modbus --test pymodbus -- --ignored
 .venv/bin/python -I -m unittest discover -s profiles
 
 step "Ignition's scripts"
