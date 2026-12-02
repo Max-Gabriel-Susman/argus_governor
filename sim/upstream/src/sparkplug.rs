@@ -475,9 +475,13 @@ impl Host {
     }
 
     /// Acknowledges what's kept of the site's stream, once it's on disk, and
-    /// logs the summary.
+    /// logs the summary. The summary goes first, counting the ack's bytes,
+    /// so its line is in the log before the site can hear the ack. If the
+    /// publish then fails, the connection has gone, and that line counted
+    /// an ack that never went.
     async fn ack(&self, node: &Id, site: &mut Site, handle: &Handle) -> io::Result<()> {
         let through = self.through(node, site);
+        let mut ack = None;
         if through > site.acked
             && let Some(through) = through
         {
@@ -488,17 +492,19 @@ impl Host {
                 .sync()?;
             let topic = self.ncmd_topic(node);
             let payload = metrics::ack_command(through).encode();
-            if handle
-                .publish(&topic, &payload, QoS::AtLeastOnce, false)
-                .await
-                .is_ok()
-            {
-                site.counts.ack_bytes += (topic.len() + payload.len()) as u64;
-                site.acked = Some(through);
-            }
+            site.counts.ack_bytes += (topic.len() + payload.len()) as u64;
+            ack = Some((through, topic, payload));
         }
         site.counts.lease_bytes += site.lease_bytes.swap(0, Ordering::Relaxed);
         site.counts.log(node.as_str(), through, site.born.elapsed());
+        if let Some((through, topic, payload)) = ack
+            && handle
+                .publish(&topic, &payload, QoS::AtLeastOnce, false)
+                .await
+                .is_ok()
+        {
+            site.acked = Some(through);
+        }
         Ok(())
     }
 }
