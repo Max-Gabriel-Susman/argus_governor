@@ -119,6 +119,25 @@ class Heartbeat(unittest.TestCase):
         keep_beating(b, 6000)
         self.assertEqual((b.output_mw, b.output_mvar), (0, 0))
 
+    def test_a_setpoint_written_while_lost_waits_for_the_beat_that_revives(self):
+        b = running(w_mw=4 * KW)
+        keep_beating(b, 2000)
+        b.advance(6000)  # lost at 4000, and down to 0 by 6000
+        self.assertEqual((b.output_mw, b.wset_mw), (0, 0))
+        # Written while lost: kept, but the battery stays at 0 meanwhile.
+        b.set('wset_mw', 2 * KW, 6000)
+        b.advance(6500)
+        self.assertEqual((b.output_mw, b.wset_mw), (0, 2 * KW))
+        b.set('wset_mw', 3 * KW, 6999)
+        self.assertEqual((b.output_mw, b.wset_mw), (0, 3 * KW))
+        # The beat 1 ms later revives it on that setpoint.
+        b.beat(b.heartbeat + 1, 7000)
+        self.assertEqual(b.wset_mw, 3 * KW)
+        b.advance(7500)
+        self.assertEqual(b.output_mw, KW)
+        keep_beating(b, 9000)
+        self.assertEqual(b.output_mw, 3 * KW)
+
     def test_the_ramp_turns_at_the_expiry_even_inside_one_step(self):
         # The expiry, at 1050 ms, falls inside the step from 1000 to 1100:
         # up at 2 kW a second until 1050, then down.

@@ -10,10 +10,13 @@ microjoules (a milliwatt for a millisecond), so a ramp step is exact.
 The controller's own protective limit is its heartbeat: the master must
 change the heartbeat at least once every timeout, and from the moment it
 hasn't, the battery treats its setpoints as 0, ramps to 0 W and 0 var at its
-own ramp rate, and clears both setpoints, so a master that comes back starts
-from 0 W rather than from the setpoint it left behind. That's fail-safe
-behavior, simulated: it needs nothing from the gateway once the beats stop.
-Until the first beat, the heartbeat counts as lost.
+own ramp rate, and clears both setpoints once, at that moment, so a master
+that comes back starts from 0 W rather than from the setpoint it left
+behind. A setpoint written while the heartbeat is lost is kept, but the
+battery holds to 0 until a beat revives it, so a master that writes its
+setpoints before its heartbeat revives the battery on its current setpoint.
+That's fail-safe behavior, simulated: it needs nothing from the gateway once
+the beats stop. Until the first beat, the heartbeat counts as lost.
 """
 
 from dataclasses import dataclass
@@ -86,10 +89,13 @@ class Battery:
             expiry = self.expiry_ms()
             if expiry is not None and self.now_ms < expiry < end:
                 end = expiry
+            crossed = expiry is not None and self.now_ms < expiry <= end
             self._step(end - self.now_ms)
             self.now_ms = end
-            if expiry is not None and self.now_ms >= expiry:
-                # The heartbeat has just been lost: forget the setpoints.
+            if crossed:
+                # The heartbeat has just been lost: forget the setpoints,
+                # once. One written after this is kept, but counts for
+                # nothing until a beat revives the battery.
                 self.wset_mw = 0
                 self.varset_mvar = 0
 

@@ -387,8 +387,10 @@ impl Map {
         writes
     }
 
-    /// What to write each period: the setpoints, then the heartbeat. Values
-    /// past what a register can carry are held at its limit.
+    /// What to write each period: the setpoints, then the heartbeat, so a
+    /// battery that lost the heartbeat (and cleared its setpoints) is
+    /// revived on the current setpoint rather than on 0 for a period.
+    /// Values past what a register can carry are held at its limit.
     pub fn period(&self, beat: u16, output_mw: i64, output_mvar: i64) -> [Write; 3] {
         [
             self.scaled_write(self.wset, output_mw),

@@ -9,8 +9,9 @@ deliberately awkward vendor map. docs/register-map.md describes both.
 
 The master must change the heartbeat register at least once every timeout
 (2 s by default). From the moment it hasn't, the battery ramps to 0 W and
-0 var by itself, at its own ramp rate, and clears its setpoints. Until the
-first beat, and without the enable, it holds 0 W.
+0 var by itself, at its own ramp rate, and clears its setpoints once. A
+setpoint written after that is kept, and acted on once a beat revives the
+battery. Until the first beat, and without the enable, it holds 0 W.
 
 Once a second it prints a status line on stdout, for whoever is watching:
 
