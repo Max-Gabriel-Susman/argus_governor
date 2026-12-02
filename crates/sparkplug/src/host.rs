@@ -195,6 +195,9 @@ impl Nodes {
     /// Forgets every node, for a new connection to the broker: the host
     /// learns of each again from its next NBIRTH. The adapter's steps keep
     /// the last sequence taken, so a step from before can't be taken again.
+    /// The stand-in host doesn't use it: it makes a new `Nodes` for each
+    /// connection, and leans on the adapter's NBIRTH, which says the last
+    /// step sent, to keep old steps out.
     pub fn forget(&mut self) {
         if let Some((input, steps)) = &mut self.input
             && let Some(born) = self.born.get(input)

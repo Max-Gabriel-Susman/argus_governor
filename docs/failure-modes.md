@@ -109,7 +109,7 @@ With `--input-node`, it also takes the decoder adapter's steps over the broker, 
 | A step from an adapter the host hasn't seen born: one born before the host was listening, say | no birth for the node | Drops it and asks once for a new NBIRTH | `data_from_an_adapter_that_isnt_born_brings_a_rebirth_request` (upstream) |
 | A step from an older run of the adapter, after a restart | its run nonce, not the latest NBIRTH's | Skips it | `a_step_from_another_run_is_refused` (sparkplug) |
 | The adapter dies | its NDEATH, published or the broker's will | Takes no steps until it's born again; the setpoints stay where they are, and leases go on carrying them | `the_adapters_death_ends_its_birth_and_its_steps` (sparkplug); the will itself is untested for this node, as below |
-| The host's connection to the broker drops | the connection | Forgets every node, but keeps the last step taken from the adapter's run, so a step from before can't be taken again after the next NBIRTH | `forgetting_the_nodes_keeps_the_adapters_last_step` (sparkplug); not tested over a real broker |
+| The host's connection to the broker drops | the connection | Starts the new connection knowing no node, with a new `Nodes`. A step from before can't be taken again: the adapter's next NBIRTH says the last step it sent, and only steps above it are taken | `the_birth_says_which_steps_are_already_old` (sparkplug); not tested over a real broker |
 | A step past a range or the rating | the desk | Refused and logged, as on the command port; no lease goes out | the desk's tests in `commands.rs` (upstream); not over the broker |
 
 ## The decoder input's adapter

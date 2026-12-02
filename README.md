@@ -639,7 +639,7 @@ Given the [decoder adapter's node](#the-decoder-adapter-as-an-edge-node) by name
 | born | an NDATA with the next seq, holding a step the check refuses | nothing | born, the next seq one up |
 | born | an NDATA with another seq | ask for a rebirth: out of order | not born, a rebirth asked for, the step dropped |
 
-The step after a gap would still be new, but it's dropped with the rest of the message: a step that arrives late is worse than one that never arrives, and the adapter's next NBIRTH says how far it got. A new connection to the broker forgets every node, but keeps the last step taken from the adapter's run, so a step from before can't be taken twice.
+The step after a gap would still be new, but it's dropped with the rest of the message: a step that arrives late is worse than one that never arrives, and the adapter's next NBIRTH says how far it got. The stand-in host starts each new connection to the broker afresh, with a new `Nodes` that knows no node until its next NBIRTH. A step from before still can't be taken twice: the adapter's NBIRTH says the last step it sent, which is at or above every step the host took from that run, and only steps above it are taken.
 
 ### The gateway's Sparkplug uplink
 
