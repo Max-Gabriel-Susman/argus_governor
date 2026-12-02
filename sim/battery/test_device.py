@@ -18,6 +18,8 @@ from device import Device  # noqa: E402
 from regmap import ILLEGAL_ADDRESS, ILLEGAL_VALUE  # noqa: E402
 
 PROFILES = os.path.join(HERE, '..', '..', 'profiles')
+with open(os.path.join(PROFILES, 'sunspec.json'), encoding='utf-8') as f:
+    PROFILE = json.load(f)
 
 
 def device(name, now=0, **config):
@@ -141,6 +143,70 @@ class SunSpec(unittest.TestCase):
         self.assertEqual(read_value(dev, 'wh_rating', 0), 12_000)
         self.assertEqual(read_value(dev, 'w_max', 0), 4000)
         self.assertEqual(read_value(dev, 'wh_avail', 0), 6000)
+
+    def test_the_battery_banks_mandatory_points_read_as_sunspec_defines_them(self):
+        dev = device('sunspec.json', capacity_wh=12_000)
+
+        def at(name):
+            entry = next(c for c in PROFILE['constants'] + PROFILE['points'] if c['name'] == name)
+            return entry['address']
+
+        # Fixed: single phase, remote control, lithium ion, connected, and
+        # no events in Evt2 or the vendor's bitfields.
+        for name, raw in (('701.ACType', 0), ('802.LocRemCtl', 0), ('802.Typ', 4), ('802.State', 3)):
+            self.assertEqual(dev.read(at(name), 1, 0), [raw], msg=name)
+        for name in ('802.Evt2', '802.EvtVnd1', '802.EvtVnd2'):
+            self.assertEqual(dev.read(at(name), 2, 0), [0, 0], msg=name)
+        # The bank's voltage, and the charge rating at it: 12 kWh at 400 V.
+        self.assertEqual(read_value(dev, 'v_dc', 0), 400)
+        self.assertEqual(read_value(dev, 'ah_rating', 0), 30)
+        # Every scale factor reads as a number, none as "not implemented".
+        for name in ('AHRtg_SF', 'V_SF', 'CellV_SF', 'A_SF', 'AMax_SF'):
+            self.assertNotEqual(dev.read(at(f'802.{name}'), 1, 0), [0x8000], msg=name)
+
+    def test_the_dc_current_is_the_output_over_the_banks_voltage_in_tenths_of_an_amp(self):
+        dev = self.start(w=3000)
+        for t in range(500, 3001, 500):
+            beat(dev, t)
+        self.assertEqual(dev.read(address(dev, 'a_dc'), 1, 3000), [75])
+        self.assertAlmostEqual(read_value(dev, 'a_dc', 3000), 7.5)
+        dev = self.start(w=-1000)
+        for t in range(500, 3001, 500):
+            beat(dev, t)
+        self.assertAlmostEqual(read_value(dev, 'a_dc', 3000), -2.5)
+
+    def test_evt1_shows_a_communication_error_while_the_heartbeat_is_lost(self):
+        dev = self.start()
+        evt1 = address(dev, 'events')
+        beat(dev, 1000)
+        self.assertEqual(dev.read(evt1, 2, 2999), [0, 0])
+        self.assertEqual(dev.read(evt1, 2, 3000), [0, 1])
+        beat(dev, 3500)
+        self.assertEqual(dev.read(evt1, 2, 3500), [0, 0])
+
+    def test_an_alarm_reset_is_taken_and_reads_0_as_it_is_done_at_once(self):
+        dev = device('sunspec.json')
+        reset = address(dev, 'alarm_reset')
+        self.assertIsNone(dev.write(reset, [1], 0))
+        self.assertEqual(dev.read(reset, 1, 0), [0])
+        self.assertEqual(dev.write(reset, [2], 0), ILLEGAL_VALUE)
+
+    def test_set_op_and_set_inv_state_take_their_listed_values_and_change_nothing_else(self):
+        dev = self.start()
+        for t in range(500, 3001, 500):
+            beat(dev, t)
+        op, inv = address(dev, 'set_op'), address(dev, 'set_inv_state')
+        self.assertEqual(dev.read(op, 1, 3000), [1])
+        self.assertEqual(dev.read(inv, 1, 3000), [1])
+        self.assertIsNone(dev.write(op, [2], 3000))
+        self.assertIsNone(dev.write(inv, [3], 3000))
+        self.assertEqual(dev.read(op, 1, 3000), [2])
+        self.assertEqual(dev.read(inv, 1, 3000), [3])
+        self.assertEqual(dev.write(op, [3], 3000), ILLEGAL_VALUE)
+        self.assertEqual(dev.write(inv, [0], 3000), ILLEGAL_VALUE)
+        beat(dev, 3400)
+        self.assertEqual(read_value(dev, 'w', 3400), 3000)
+        self.assertEqual(read_value(dev, 'state', 3400), 1)
 
 
 class Awkward(unittest.TestCase):

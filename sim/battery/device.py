@@ -10,12 +10,24 @@ each value must be one the point accepts, and a guarded point needs the
 write enable first. Anything else is refused and changes nothing.
 """
 
-from battery import Battery
+from battery import HEARTBEAT_LOST, Battery
 from regmap import (ILLEGAL_ADDRESS, ILLEGAL_VALUE, MILLI, POINTS, carried,
                     clamp_raw, decode_raw, encode_raw, from_raw, to_raw)
 
 # Points the battery doesn't hold itself, and their values before any write.
-LOCAL = {'write_enable': 0}
+# SunSpec 802's SetOp and SetInvState read back what the master last wrote,
+# and change nothing in the simulation; before any write they read as the
+# first value SunSpec lists for each (CONNECT, INVERTER_STOPPED).
+LOCAL = {'write_enable': 0, 'set_op': 1, 'set_inv_state': 1}
+
+# The simulated bank's DC voltage, in volts. Simulated: it doesn't change with
+# the state of charge or the current, since there's no cell model. SunSpec
+# 802 reads it as V, and the charge rating and the DC current follow from it.
+BANK_V = 400
+
+# SunSpec 802's Evt1 bit for a communication error, which the device raises
+# while the heartbeat is lost.
+COMMUNICATION_ERROR = 1 << 0
 
 # Gates a profile may leave out. A device without the register behaves as if
 # it always held the value that lets the setpoint through.
@@ -42,6 +54,8 @@ def check_fits(profile, config):
         'wh_avail': ('--capacity-wh', config.capacity_wh, config.capacity_wh * 1000, False),
         'heartbeat_timeout_ms': ('--heartbeat-timeout-ms', config.heartbeat_timeout_ms,
                                  config.heartbeat_timeout_ms, False),
+        'a_dc': ('--w-max', config.w_max, divide(config.w_max * 1000, BANK_V), True),
+        'ah_rating': ('--capacity-wh', config.capacity_wh, divide(config.capacity_wh * 1000, BANK_V), False),
     }
     for point in profile.points:
         if point.name not in reach:
@@ -58,6 +72,14 @@ def check_fits(profile, config):
                 f'{option} {given} is past what {profile.name} can show: point {point.name} '
                 f'at {point.address} ({point.kind}, scale factor {sf}) reads at most '
                 f'{shown(high, sf)}')
+
+
+def divide(n, d):
+    """n over d, rounded to the nearest whole number, halves away from zero."""
+    q, r = divmod(abs(n), d)
+    if 2 * r >= d:
+        q += 1
+    return q if n >= 0 else -q
 
 
 def shown(raw, sf):
@@ -104,6 +126,19 @@ class Device:
             return b.state()
         if name == 'heartbeat_timeout_ms':
             return c.heartbeat_timeout_ms
+        if name == 'v_dc':
+            return BANK_V * 1000
+        if name == 'a_dc':
+            # Milliwatts over volts is milliamps.
+            return divide(b.output_mw, BANK_V)
+        if name == 'ah_rating':
+            return divide(c.capacity_wh * 1000, BANK_V)
+        if name == 'events':
+            return COMMUNICATION_ERROR if b.state() == HEARTBEAT_LOST else 0
+        if name == 'alarm_reset':
+            # Nothing latches, so a reset is done as soon as it's written and
+            # the point reads 0 again, as SunSpec asks of a finished reset.
+            return 0
         if name == 'heartbeat':
             return b.heartbeat
         if name in SETPOINTS:
@@ -169,6 +204,8 @@ class Device:
             name = point.name
             if name == 'heartbeat':
                 self.battery.beat(value, now_ms)
+            elif name == 'alarm_reset':
+                pass
             elif name in self.local:
                 self.local[name] = value
             else:

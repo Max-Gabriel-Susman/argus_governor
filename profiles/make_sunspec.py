@@ -9,8 +9,10 @@ model_802.json. They're not in this repository: pass the directory that holds
 them. Every point of every model goes into the profile at the offset the
 definition gives it, in the order the definitions list them, so the layout
 comes from the definitions and nothing is typed in by hand. The simulator
-serves the points it implements (BINDINGS below), and the rest read as
-SunSpec's "not implemented" value for their type.
+serves the points it implements (BINDINGS below), VALUES gives fixed ones,
+and the rest read as SunSpec's "not implemented" value for their type. Every
+point a definition marks mandatory is among the first two, since "not
+implemented" is only for optional points; check_sunspec.py checks that.
 
 The layout, from address 40000: the "SunS" marker, then models 1, 701, 704,
 713 and 802, then the project's vendor model (VENDOR, in the range SunSpec
@@ -50,10 +52,18 @@ BINDINGS = {
     (802, 'WDisChaRteMax'): ('w_max', 'r', None),
     (802, 'SoC'): ('soc', 'r', None),
     (802, 'W'): ('w', 'r', None),
+    (802, 'AHRtg'): ('ah_rating', 'r', None),
+    (802, 'Evt1'): ('events', 'r', None),
+    (802, 'V'): ('v_dc', 'r', None),
+    (802, 'A'): ('a_dc', 'r', None),
+    (802, 'AlmRst'): ('alarm_reset', 'rw', [0, 1]),
+    (802, 'SetOp'): ('set_op', 'rw', [1, 2]),
+    (802, 'SetInvState'): ('set_inv_state', 'rw', [1, 2, 3]),
 }
 
-# Fixed values: the common model's strings, and the scale factors of the
-# points above. Everything else not bound is "not implemented".
+# Fixed values: the common model's strings, the scale factors of the points
+# above, and the mandatory points that don't change in the simulation.
+# Everything else not bound is "not implemented".
 VALUES = {
     (1, 'Mn'): 'argus_governor',
     (1, 'Md'): 'Simulated battery',
@@ -61,6 +71,7 @@ VALUES = {
     (1, 'Vr'): '0.1.0',
     (1, 'SN'): 'SIM-0001',
     (1, 'DA'): UNIT_ID,
+    (701, 'ACType'): 0,          # SINGLE_PHASE: no phase B or C points are served
     (701, 'W_SF'): 0,
     (701, 'Var_SF'): 0,
     (704, 'WSet_SF'): 0,
@@ -71,6 +82,17 @@ VALUES = {
     (802, 'WChaDisChaMax_SF'): 0,
     (802, 'SoC_SF'): -1,
     (802, 'W_SF'): 0,
+    (802, 'LocRemCtl'): 0,       # REMOTE: the master controls it
+    (802, 'Typ'): 4,             # LITHIUM_ION
+    (802, 'State'): 3,           # CONNECTED: the simulated bank never disconnects
+    (802, 'Evt2'): 0,            # its definition lists no bits
+    (802, 'EvtVnd1'): 0,         # no vendor events
+    (802, 'EvtVnd2'): 0,
+    (802, 'AHRtg_SF'): 0,
+    (802, 'V_SF'): 0,
+    (802, 'CellV_SF'): 0,        # no cell voltages are served
+    (802, 'A_SF'): -1,
+    (802, 'AMax_SF'): 0,         # no current ratings are served
 }
 
 # The project's own vendor model: the controller's heartbeat and its enable.

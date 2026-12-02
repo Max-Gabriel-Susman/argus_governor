@@ -8,7 +8,11 @@ checks every constant and point the simulator serves for models 1, 701, 704,
 713 and 802. For each one: its address (the model's start plus the point's
 offset), its type, its size, its scale-factor register, whether it may be
 written, the units the simulator serves it in, and the meaning of each value
-a gate accepts. It also checks that the models follow one another from the
+a gate accepts. Every point a definition marks mandatory must be served or
+given a value, since SunSpec's "not implemented" is only for optional
+points, and must be writable where the definition says so; a fixed value of
+an enumeration must be one the definition lists. It also checks that the
+models follow one another from the
 "SunS" marker with the lengths their definitions give, that every point of
 every model is in the profile once, and that make_sunspec.py, run on the
 same definitions, writes the committed file byte for byte.
@@ -60,6 +64,9 @@ UNITS = {
     'w_max': {'W'},
     'wset': {'W'},
     'varset': {'Var'},
+    'ah_rating': {'Ah'},
+    'v_dc': {'V'},
+    'a_dc': {'A'},
 }
 
 # What the values the simulator and the gateway use mean, by SunSpec's
@@ -70,6 +77,11 @@ MEANINGS = {
     'wset_mod': {1: 'WATTS'},
     'varset_ena': {0: 'DISABLED', 1: 'ENABLED'},
     'varset_mod': {4: 'VARS'},
+    # The simulator's own points in 802: the values they take, and Evt1's
+    # one bit (sim/battery/device.py).
+    'set_op': {1: 'CONNECT', 2: 'DISCONNECT'},
+    'set_inv_state': {1: 'INVERTER_STOPPED', 2: 'INVERTER_STANDBY', 3: 'INVERTER_STARTED'},
+    'events': {0: 'COMMUNICATION_ERROR'},
 }
 
 
@@ -182,7 +194,16 @@ def check(profile, profile_text, models_dir, smdx_dir=None):
             elif SIZES.get(p['type']) != p['size']:
                 problems.append(f'{full}: a {p["type"]} is {SIZES.get(p["type"])} registers here, '
                                 f'and its definition says {p["size"]}')
+            mandatory = p.get('mandatory') == 'M'
+            if mandatory and 'point' not in e and e.get('value') is None:
+                problems.append(f'{full} is mandatory, and the profile serves it as not implemented')
+            if mandatory and p.get('access') == 'RW' and e.get('access') != 'rw':
+                problems.append(f'{full} is mandatory and may be written, says its definition, '
+                                f'and the profile serves it read only')
             if 'point' not in e:
+                listed = {s['value'] for s in p.get('symbols', [])}
+                if p['type'].startswith('enum') and e.get('value') is not None and e['value'] not in listed:
+                    problems.append(f'{full} holds {e["value"]}, which its definition does not list')
                 continue
             # A point the simulator serves.
             sf = p.get('sf')

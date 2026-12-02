@@ -46,22 +46,28 @@ def enum(name, *symbols):
               symbols=[{'name': s, 'value': v} for v, s in symbols])
 
 
+def mandatory(p):
+    p['mandatory'] = 'M'
+    return p
+
+
 def definitions():
     """Five models with the points the simulator binds, a few it doesn't, and
-    in 704 a group repeated twice."""
+    in 704 a group repeated twice. Some points are mandatory, each of them
+    served or given a value, as SunSpec asks."""
     return {
         1: {'id': 1, 'group': {'name': 'common', 'points': head(1) + [
-            pt('Mn', 'string', 16), pt('Md', 'string', 16), pt('Opt', 'string', 8),
+            mandatory(pt('Mn', 'string', 16)), pt('Md', 'string', 16), pt('Opt', 'string', 8),
             pt('Vr', 'string', 8), pt('SN', 'string', 16), pt('DA', 'uint16', access='RW'),
             pt('Pad', 'pad')]}},
         701: {'id': 701, 'group': {'name': 'DERMeasureAC', 'points': head(701, 11) + [
             pt('St', 'enum16'), pt('Alrm', 'bitfield32'),
-            pt('W', 'int16', sf='W_SF', units='W'), pt('Var', 'int16', sf='Var_SF', units='Var'),
-            pt('W_SF', 'sunssf'), pt('Var_SF', 'sunssf'), pt('TotWhInj', 'uint64', sf='W_SF', units='Wh')]}},
+            mandatory(pt('W', 'int16', sf='W_SF', units='W')), pt('Var', 'int16', sf='Var_SF', units='Var'),
+            mandatory(pt('W_SF', 'sunssf')), pt('Var_SF', 'sunssf'), pt('TotWhInj', 'uint64', sf='W_SF', units='Wh')]}},
         704: {'id': 704, 'group': {'name': 'DERCtlAC', 'points': head(704) + [
             enum('WSetEna', (0, 'DISABLED'), (1, 'ENABLED')),
             enum('WSetMod', (0, 'W_MAX_PCT'), (1, 'WATTS')),
-            pt('WSet', 'int32', sf='WSet_SF', units='W', access='RW'),
+            mandatory(pt('WSet', 'int32', sf='WSet_SF', units='W', access='RW')),
             enum('VarSetEna', (0, 'DISABLED'), (1, 'ENABLED')),
             enum('VarSetMod', (0, 'W_MAX_PCT'), (1, 'VAR_MAX_PCT'), (2, 'VAR_AVAIL_PCT'),
                  (3, 'VA_MAX_PCT'), (4, 'VARS')),
@@ -77,7 +83,7 @@ def definitions():
             pt('AHRtg', 'uint16', sf='AHRtg_SF', units='Ah'), pt('WHRtg', 'uint16', sf='WHRtg_SF', units='Wh'),
             pt('WChaRteMax', 'uint16', sf='WChaDisChaMax_SF', units='W'),
             pt('WDisChaRteMax', 'uint16', sf='WChaDisChaMax_SF', units='W'),
-            pt('SoC', 'uint16', sf='SoC_SF', units='%WHRtg'), pt('NCyc', 'uint32'),
+            mandatory(pt('SoC', 'uint16', sf='SoC_SF', units='%WHRtg')), pt('NCyc', 'uint32'),
             pt('CtrlHb', 'uint16', access='RW'), pt('W', 'int16', sf='W_SF', units='W'),
             pt('AHRtg_SF', 'sunssf'), pt('WHRtg_SF', 'sunssf'), pt('WChaDisChaMax_SF', 'sunssf'),
             pt('SoC_SF', 'sunssf'), pt('W_SF', 'sunssf')]}},
@@ -274,6 +280,39 @@ class Definitions(unittest.TestCase):
         self.assertIn('model 713: its definition gives L as 8, and its points add up to 7', problems)
         # make_sunspec.py refuses such a definition too, and that's reported.
         self.assertTrue(any('make_sunspec.py refuses' in p for p in problems))
+
+    def test_a_mandatory_point_left_not_implemented_is_reported(self):
+        def needed(models):
+            mandatory(models[802]['group']['points'][7])   # NCyc, which nothing serves
+        problems, _ = self.changed(needed).check()
+        self.assertIn('802.NCyc is mandatory, and the profile serves it as not implemented', problems)
+        self.assertEqual(len(problems), 1)
+
+    def test_a_mandatory_point_that_may_be_written_but_is_served_read_only_is_reported(self):
+        def needed(models):
+            mandatory(models[802]['group']['points'][8])   # CtrlHb, RW, which nothing serves
+        problems, _ = self.changed(needed).check()
+        self.assertIn('802.CtrlHb is mandatory and may be written, says its definition, '
+                      'and the profile serves it read only', problems)
+        self.assertIn('802.CtrlHb is mandatory, and the profile serves it as not implemented', problems)
+
+    def test_a_mandatory_point_given_a_value_passes(self):
+        def needed(models):
+            mandatory(models[802]['group']['points'][10])   # AHRtg_SF, which VALUES gives
+        d = self.changed(needed)
+        self.assertEqual(d.entry(d.profile, '802.AHRtg_SF')['value'], 0)
+        problems, _ = d.check()
+        self.assertEqual(problems, [])
+
+    def test_a_fixed_value_its_enumeration_doesnt_list_is_reported(self):
+        def listed(models):
+            models[713]['group']['points'][6]['symbols'] = [{'name': 'OK', 'value': 1}]   # Sta
+        d = self.changed(listed)
+        profile = copy.deepcopy(d.profile)
+        d.entry(profile, '713.Sta')['value'] = 1
+        self.assertEqual(d.check(profile)[0], [])
+        d.entry(profile, '713.Sta')['value'] = 2
+        self.assertIn('713.Sta holds 2, which its definition does not list', d.check(profile)[0])
 
     def test_a_type_whose_size_isnt_what_the_definition_says_is_reported(self):
         def wide(models):

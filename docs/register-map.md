@@ -8,7 +8,7 @@ The register map is the contract between the core, the PLC's program and the bat
 
 ### SunSpec: `profiles/sunspec.json`
 
-Unit 1. `profiles/make_sunspec.py` makes it from SunSpec's model definitions, cited in [references.md](references.md), so every point of each model is at the offset the definition gives it, with its type and its scale-factor register. `profiles/check_sunspec.py` checks the file against the definitions again, point by point (address, type, size, scale-factor register, access, units, and what each gate value below means), and against the SMDX files' offsets for models 1 and 802; it last passed on all 201 points of the five models, 363 registers. 32-bit values go high word first. A point the simulator doesn't implement reads as SunSpec's "not implemented" value for its type.
+Unit 1. `profiles/make_sunspec.py` makes it from SunSpec's model definitions, cited in [references.md](references.md), so every point of each model is at the offset the definition gives it, with its type and its scale-factor register. `profiles/check_sunspec.py` checks the file against the definitions again, point by point (address, type, size, scale-factor register, access, units, and what each gate value below means), that every point the definitions mark mandatory is served or has a value, writable where they say so, and that each fixed enumeration value is one they list, and checks the SMDX files' offsets for models 1 and 802; it last passed on all 201 points of the five models, 363 registers. 32-bit values go high word first. An optional point the simulator doesn't implement reads as SunSpec's "not implemented" value for its type; SunSpec allows that only for optional points.
 
 | Address | What |
 | --- | --- |
@@ -36,10 +36,19 @@ The points it implements:
 | 40294 | 713 `WHRtg` | uint16 | 40299 (0) | read | the energy rating in Wh |
 | 40295 | 713 `WHAvail` | uint16 | 40299 (0) | read | the energy stored now, in Wh |
 | 40296 | 713 `SoC` | uint16 | 40300 (-1) | read | the state of charge in tenths of a percent |
+| 40303 | 802 `AHRtg` | uint16 | 40353 (0) | read | the charge rating in Ah: the energy rating over the bank's 400 V |
 | 40304 | 802 `WHRtg` | uint16 | 40354 (0) | read | the energy rating in Wh |
 | 40305, 40306 | 802 `WChaRteMax`, `WDisChaRteMax` | uint16 | 40355 (0) | read | the charge and discharge rating in W |
 | 40312 | 802 `SoC` | uint16 | 40357 (-1) | read | the state of charge, as 713's |
+| 40321 | 802 `AlmRst` | uint16 | | read, write 0 or 1 | 1 resets latched alarms; nothing latches, so the reset is done at once and it reads 0 |
+| 40327 to 40328 | 802 `Evt1` | bitfield32 | | read | bit 0, `COMMUNICATION_ERROR`, while the heartbeat is lost (as `St` 2 below); no other bit is ever set |
+| 40335 | 802 `V` | uint16 | 40360 (0) | read | the bank's DC voltage: 400 V, fixed, since there's no cell model |
+| 40345 | 802 `A` | int16 | 40362 (-1) | read | the DC current in tenths of an amp, the output over 400 V, positive discharging |
 | 40348 | 802 `W` | int16 | 40364 (0) | read | the output, as 701's |
+| 40351 | 802 `SetOp` | enum16 | | read, write 1 or 2 | `CONNECT` or `DISCONNECT`: reads back what was written (1 at the start), and changes nothing in the simulation |
+| 40352 | 802 `SetInvState` | enum16 | | read, write 1 to 3 | `INVERTER_STOPPED`, `STANDBY` or `STARTED`: as `SetOp`, held and read back (1 at the start), changing nothing |
+
+The rest of 802's and 701's mandatory points hold fixed values: 701 `ACType` 0 (single phase, so no phase B or C point is served), 802 `LocRemCtl` 0 (remote), `Typ` 4 (lithium ion), `State` 3 (connected: the simulated bank never disconnects, even after a `SetOp` of `DISCONNECT`), `Evt2`, `EvtVnd1` and `EvtVnd2` 0, and the scale factors `AHRtg_SF`, `V_SF`, `CellV_SF` and `AMax_SF` 0 and `A_SF` -1 (no cell voltage or current rating is served).
 
 The vendor model, 64100, is the project's own design, in the range SunSpec leaves to vendors:
 

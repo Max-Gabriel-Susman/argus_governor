@@ -153,6 +153,20 @@ class CommandLine(unittest.TestCase):
             self.assertIn(f'{option} {value}', err.getvalue())
             self.assertIn(point, err.getvalue())
 
+    def test_a_dc_current_or_charge_rating_the_profile_cannot_show_is_refused(self):
+        # In milliamps and milliamp-hours, the most these can show is 32.767 A
+        # and 65.534 Ah: 13 kW and 26 kWh at the bank's 400 V.
+        tight = regmap.Profile({
+            'name': 'tight', 'unit_id': 1, 'word_order': 'high_first',
+            'ranges': [{'start': 0, 'count': 2}],
+            'points': [{'point': 'a_dc', 'address': 0, 'type': 'int16', 'sf': -3},
+                       {'point': 'ah_rating', 'address': 1, 'type': 'uint16', 'sf': -3}]})
+        check_fits(tight, Config(w_max=13_000, capacity_wh=26_000))
+        with self.assertRaisesRegex(ValueError, '--w-max 14000 .* point a_dc'):
+            check_fits(tight, Config(w_max=14_000, capacity_wh=26_000))
+        with self.assertRaisesRegex(ValueError, '--capacity-wh 27000 .* point ah_rating'):
+            check_fits(tight, Config(w_max=13_000, capacity_wh=27_000))
+
     def test_the_largest_settings_each_profile_can_show_are_accepted(self):
         for name, settings in (
                 ('sunspec.json', dict(capacity_wh=65534, heartbeat_timeout_ms=65534,

@@ -183,7 +183,8 @@ class TheProfiles(unittest.TestCase):
     def test_the_sunspec_profile_serves_every_point_the_simulator_needs(self):
         p = regmap.load(os.path.join(PROFILES, 'sunspec.json'))
         for name in ('w', 'var', 'soc', 'wset', 'wset_ena', 'wset_mod', 'varset', 'varset_ena',
-                     'varset_mod', 'heartbeat', 'enable', 'state'):
+                     'varset_mod', 'heartbeat', 'enable', 'state', 'ah_rating', 'v_dc', 'a_dc',
+                     'events', 'alarm_reset', 'set_op', 'set_inv_state'):
             self.assertTrue(p.has(name), name)
         self.assertEqual(p.word_order, 'high_first')
         self.assertIsNone(p.write_enable)

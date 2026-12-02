@@ -71,6 +71,10 @@ POINTS = {
     'var_max': MILLI,             # var: the reactive rating, either way
     'state': PLAIN,               # STATES below
     'heartbeat_timeout_ms': PLAIN,
+    'ah_rating': MILLI,           # Ah: the charge rating, at the bank's voltage
+    'v_dc': MILLI,                # V: the bank's DC voltage, which doesn't change
+    'a_dc': MILLI,                # A: the bank's DC current, positive discharges
+    'events': PLAIN,              # SunSpec 802 Evt1: bit 0 while the heartbeat is lost
     # Written by the master.
     'heartbeat': PLAIN,           # any change counts as a beat
     'enable': PLAIN,              # 1 runs; 0 holds at 0 W and 0 var
@@ -81,10 +85,14 @@ POINTS = {
     'varset_ena': PLAIN,          # 1 applies varset (704 VarSetEna)
     'varset_mod': PLAIN,          # 4 means varset is in vars (704 VarSetMod)
     'write_enable': PLAIN,        # the awkward map's unlock register
+    'alarm_reset': PLAIN,         # SunSpec 802 AlmRst: 1 resets latched alarms
+    'set_op': PLAIN,              # SunSpec 802 SetOp: held, changes nothing
+    'set_inv_state': PLAIN,       # SunSpec 802 SetInvState: held, changes nothing
 }
 
 WRITABLE = {'heartbeat', 'enable', 'wset', 'wset_ena', 'wset_mod', 'varset',
-            'varset_ena', 'varset_mod', 'write_enable'}
+            'varset_ena', 'varset_mod', 'write_enable', 'alarm_reset', 'set_op',
+            'set_inv_state'}
 
 
 class ProfileError(ValueError):
