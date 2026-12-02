@@ -504,6 +504,56 @@ mod tests {
         ));
     }
 
+    /// Waits, a few milliseconds at a time, until the stand-in's state meets
+    /// `done`, or fails the test after 5 s.
+    async fn until(state: &Arc<Mutex<State>>, what: &str, done: impl Fn(&State) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done(&state.lock().unwrap()) {
+            assert!(tokio::time::Instant::now() < deadline, "never saw {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The heartbeats the link has written, in order (the awkward map's
+    /// heartbeat is at 1010).
+    fn beats(s: &State) -> Vec<u16> {
+        s.writes
+            .iter()
+            .filter(|(a, _)| *a == 1010)
+            .map(|(_, w)| w[0])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_link_writes_the_control_loops_heartbeat_however_many_exchanges_it_makes() {
+        let state = Arc::new(Mutex::new(awkward_device()));
+        let address = device(state.clone()).await;
+        let profile = profile::parse(AWKWARD).unwrap();
+        let (mut battery, ends) = Battery::new();
+        battery.ask(2_500_000, 0);
+        let link = tokio::spawn(run(
+            address,
+            profile,
+            Clock::start().unwrap(),
+            Duration::from_millis(5),
+            ends,
+        ));
+        // The control loop asks nothing more for 10 of the link's periods:
+        // the heartbeat it last asked for goes out each time, unchanged, so
+        // the battery's own timeout would see a stalled loop.
+        until(&state, "10 exchanges", |s| beats(s).len() >= 10).await;
+        assert!(beats(&state.lock().unwrap()).iter().all(|&b| b == 1));
+        assert_eq!(battery.last_soc(), Some(Soc::from_permille(497)));
+        // One more step of the control loop: the next heartbeat.
+        battery.ask(2_500_000, 0);
+        until(&state, "heartbeat 2", |s| beats(s).contains(&2)).await;
+        link.abort();
+        let beats = beats(&state.lock().unwrap());
+        let first_2 = beats.iter().position(|&b| b == 2).unwrap();
+        assert!(beats[..first_2].iter().all(|&b| b == 1), "{beats:?}");
+        assert!(beats[first_2..].iter().all(|&b| b == 2), "{beats:?}");
+    }
+
     fn reading(at_ms: u64, soc: u16) -> Option<Reading> {
         Some(Reading {
             measured: Measured {
