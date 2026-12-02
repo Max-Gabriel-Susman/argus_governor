@@ -19,7 +19,10 @@
 #      the gateway follows it to 2500 W;
 #   5. the gateway stopped with Ctrl-C (SIGINT) leaves cleanly: it exits 0,
 #      and the host hears its NDEATH and stops leasing it;
-#   6. the host stopped with Ctrl-C publishes its STATE offline and exits 0;
+#   6. the host stopped with Ctrl-C leaves cleanly: it says it has left the
+#      broker, the broker logs a clean disconnect, and it exits 0 (nothing
+#      here watches its STATE: a_stopped_host_says_it_is_offline_and_its_sites_die
+#      shows that the offline STATE goes out first);
 #   7. the host's record file holds the gateway's stream from 1 on, each
 #      sequence once and none missing.
 #
@@ -192,12 +195,15 @@ if ((leases_now != leases_then)); then
 fi
 say "check 5, the gateway leaves cleanly: it exited 0 on Ctrl-C, the host heard its NDEATH and stopped leasing it: PASS"
 
-# 6. The host stopped with Ctrl-C: it publishes its STATE offline and exits 0.
+# 6. The host stopped with Ctrl-C: it exits 0, says it has left the broker,
+# and the broker logs a clean DISCONNECT. Nothing here subscribes to its
+# STATE, so whether the offline STATE went out is left to the host's unit
+# test.
 interrupt "$host_pid" host
 host_pid=
 await "$host_log" "offline, and left the broker" 1
 await "$broker_log" "Client host disconnected\.$" 1
-say "check 6, the host leaves cleanly: it published its STATE offline and exited 0 on Ctrl-C: PASS"
+say "check 6, the host leaves cleanly: it exited 0 on Ctrl-C, said it had left the broker, and the broker logged a clean disconnect: PASS"
 
 # 7. Every record kept once, in order, from 1 on.
 sequences=$(sed -nE 's/.*"sequence":([0-9]+).*/\1/p' "$records")
