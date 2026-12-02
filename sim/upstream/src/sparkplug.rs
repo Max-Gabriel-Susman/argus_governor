@@ -1265,13 +1265,7 @@ mod tests {
     async fn the_summaries_count_each_messages_topic_and_payload_bytes_by_kind() {
         use crate::tests::{Captured, field};
 
-        let log = Captured::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
+        let (log, _capturing) = Captured::start();
 
         let bench = Bench::start();
         let offers = fixed(3000, 1500);

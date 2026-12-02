@@ -1173,6 +1173,39 @@ mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
 
+    /// What keeps a capture going: dropped, the thread logs as before.
+    pub(crate) struct Capturing {
+        _default: tracing::subscriber::DefaultGuard,
+        _second: tracing::Dispatch,
+    }
+
+    impl Captured {
+        /// Sends what this thread logs, the tasks of a `#[tokio::test]`'s
+        /// runtime included, to a new capture until the guard is dropped.
+        ///
+        /// tracing caches, for each place that logs, whether anyone wants
+        /// it. While exactly one subscriber is registered, it works that out
+        /// from the default of whichever thread logs there first, so a test
+        /// running beside this one, with no subscriber of its own, could
+        /// mark the summary's `info!` as wanted by nobody, and every line
+        /// this test expects would go unlogged. A second subscriber, which
+        /// takes nothing, makes tracing ask every registered subscriber
+        /// instead, this one among them.
+        pub(crate) fn start() -> (Self, Capturing) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let capturing = Capturing {
+                _default: tracing::subscriber::set_default(subscriber),
+                _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            };
+            (log, capturing)
+        }
+    }
+
     impl Write for Captured {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(bytes);
@@ -1229,13 +1262,7 @@ mod tests {
     /// a second, so no lease is sent at the same instant as a summary.
     #[tokio::test(start_paused = true)]
     async fn each_summary_counts_the_bytes_each_way_by_kind_since_the_last() {
-        let log = Captured::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
+        let (log, _capturing) = Captured::start();
 
         let streams = Mutex::new(Streams::default());
         let fixed = watch::Sender::new(Offer {
