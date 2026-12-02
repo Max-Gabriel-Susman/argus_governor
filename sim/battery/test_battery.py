@@ -161,6 +161,50 @@ class Heartbeat(unittest.TestCase):
         b.advance(3000)
         self.assertEqual(b.state(), battery.HEARTBEAT_LOST)
 
+    def test_the_heartbeat_age_at_which_each_output_reached_zero_is_recorded(self):
+        b = running(w_mw=3 * KW, var_mvar=1_500_000)
+        keep_beating(b, 2000)
+        last = b.last_beat_ms
+        self.assertEqual((b.zero_w_age_ms, b.zero_var_age_ms), (None, None))
+        # Lost at 2 s; at 2 kW a second, 1500 var is gone 0.75 s later and
+        # 3000 W 1.5 s later, read in steps that don't land on either.
+        for t in range(last, last + 6000, 333):
+            b.advance(t)
+        self.assertEqual((b.zero_w_age_ms, b.zero_var_age_ms), (3500, 2750))
+
+    def test_a_charging_output_is_timed_the_same_way(self):
+        b = running(w_mw=-3 * KW)
+        keep_beating(b, 2000)
+        b.advance(b.last_beat_ms + 6000)
+        self.assertEqual(b.zero_w_age_ms, 3500)
+
+    def test_a_zero_age_is_rounded_up_to_the_millisecond_the_output_was_first_zero(self):
+        # 3001 W takes 1500.5 ms to ramp out: first 0 in the 1501st.
+        b = running(w_mw=3_001_000)
+        keep_beating(b, 2000)
+        b.advance(b.last_beat_ms + 6000)
+        self.assertEqual(b.zero_w_age_ms, 3501)
+
+    def test_an_output_already_zero_when_the_heartbeat_is_lost_counts_from_the_timeout(self):
+        b = running(w_mw=3 * KW)
+        keep_beating(b, 2000)
+        b.advance(b.last_beat_ms + 6000)
+        self.assertEqual(b.zero_var_age_ms, 2000)
+
+    def test_no_zero_age_is_recorded_while_the_heartbeat_is_alive(self):
+        b = running(w_mw=3 * KW)
+        b.set('wset_mw', 0, 0)
+        keep_beating(b, 6000)
+        self.assertEqual((b.output_mw, b.zero_w_age_ms), (0, None))
+
+    def test_a_beat_that_revives_the_battery_clears_the_zero_ages(self):
+        b = running(w_mw=3 * KW, var_mvar=KW)
+        keep_beating(b, 2000)
+        b.advance(b.last_beat_ms + 6000)
+        self.assertIsNotNone(b.zero_w_age_ms)
+        b.beat(b.heartbeat + 1, b.now_ms)
+        self.assertEqual((b.zero_w_age_ms, b.zero_var_age_ms), (None, None))
+
 
 class Energy(unittest.TestCase):
     def test_discharging_for_an_hour_takes_its_energy(self):
@@ -191,7 +235,8 @@ class Properties(unittest.TestCase):
     """Random runs against the promise the heartbeat makes, beside a plain
     model of it: once the timeout has passed since the last change, the
     output's magnitude never rises, and it reaches 0 within the timeout plus
-    its magnitude at that moment over the ramp rate."""
+    its magnitude at that moment over the ramp rate, at the zero age the
+    battery records."""
 
     def run_one(self, rng):
         config = Config(ramp_w_per_s=rng.choice([500, 2000, 7000]),
@@ -233,6 +278,19 @@ class Properties(unittest.TestCase):
                     self.assertLessEqual(abs(b.output_mw), prev[0])
                     self.assertLessEqual(abs(b.output_mvar), prev[1])
                 prev = (abs(b.output_mw), abs(b.output_mvar))
+                # The zero ages agree with what a reader sees: none while an
+                # output is above 0, and once it's 0, no later than now and
+                # no later than the model's bound.
+                age = b.now_ms - b.last_beat_ms
+                for output, zero in ((b.output_mw, b.zero_w_age_ms),
+                                     (b.output_mvar, b.zero_var_age_ms)):
+                    if output != 0:
+                        self.assertIsNone(zero)
+                    else:
+                        self.assertIsNotNone(zero)
+                        self.assertLessEqual(zero, age)
+                        self.assertGreaterEqual(zero, config.heartbeat_timeout_ms)
+                        self.assertLessEqual(b.last_beat_ms + zero, bound)
                 if b.now_ms >= bound:
                     self.assertEqual((b.output_mw, b.output_mvar), (0, 0))
                 if b.now_ms > bound + 1000:

@@ -180,10 +180,15 @@ class Device:
         b = self.battery
         b.advance(now_ms)
         age = 'none' if b.last_beat_ms is None else str(b.now_ms - b.last_beat_ms)
+
+        def ms(value):
+            return 'none' if value is None else str(value)
+
         return (f'battery t_ms={b.now_ms} output_w={to_raw(b.output_mw, 0, MILLI)} '
                 f'output_var={to_raw(b.output_mvar, 0, MILLI)} '
                 f'soc_permille={b.soc_milli_pct() // 100} '
-                f'state={STATE_NAMES[b.state()]} heartbeat_age_ms={age}')
+                f'state={STATE_NAMES[b.state()]} w_zero_age_ms={ms(b.zero_w_age_ms)} '
+                f'var_zero_age_ms={ms(b.zero_var_age_ms)} heartbeat_age_ms={age}')
 
 
 STATE_NAMES = {0: 'stopped', 1: 'running', 2: 'heartbeat_lost'}

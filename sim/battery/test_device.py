@@ -220,7 +220,21 @@ class Status(unittest.TestCase):
         dev = device('sunspec.json')
         line = dev.status(0)
         self.assertTrue(line.startswith('battery t_ms=0 output_w=0 output_var=0 soc_permille=500'))
-        self.assertIn('state=stopped heartbeat_age_ms=none', line)
+        self.assertIn('state=stopped w_zero_age_ms=none var_zero_age_ms=none heartbeat_age_ms=none',
+                      line)
+
+    def test_the_status_line_carries_the_ages_at_which_the_outputs_reached_zero(self):
+        dev = device('sunspec.json')
+        for point, raw in (('enable', 1), ('wset_ena', 1), ('varset_ena', 1)):
+            self.assertIsNone(dev.write(address(dev, point), [raw], 0))
+        self.assertIsNone(dev.write(address(dev, 'wset'), words(dev, 'int32', 3000), 0))
+        self.assertIsNone(dev.write(address(dev, 'varset'), words(dev, 'int32', 1500), 0))
+        for t in range(0, 2001, 500):
+            beat(dev, t)
+        # The last beat at 2 s: lost at 4 s, both outputs gone by 5.5 s.
+        line = dev.status(8000)
+        self.assertIn('state=heartbeat_lost w_zero_age_ms=3500 var_zero_age_ms=2750 '
+                      'heartbeat_age_ms=6000', line)
 
 
 if __name__ == '__main__':

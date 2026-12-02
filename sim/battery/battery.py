@@ -79,6 +79,13 @@ class Battery:
         self.enable = 0
         self.heartbeat = 0
         self.last_beat_ms = None
+        # How long after the last beat each output reached 0, once the
+        # heartbeat was lost, to the millisecond: None until it has, and
+        # again after a beat revives the battery. The status line carries
+        # them, so a check needn't judge from when the lines happened to be
+        # printed.
+        self.zero_w_age_ms = None
+        self.zero_var_age_ms = None
 
     # Time.
 
@@ -101,10 +108,23 @@ class Battery:
 
     def _step(self, dt_ms):
         target_mw, target_mvar = self.targets()
-        limit = self.config.ramp_w_per_s * dt_ms  # mW (and mvar) in dt
+        rate = self.config.ramp_w_per_s  # mW (and mvar) a millisecond
+        limit = rate * dt_ms
         before = self.output_mw
+        before_var = self.output_mvar
         self.output_mw = toward(self.output_mw, target_mw, limit)
         self.output_mvar = toward(self.output_mvar, target_mvar, limit)
+        if self.last_beat_ms is not None and not self.alive():
+            # Without a heartbeat the step runs straight down to 0 at the
+            # ramp rate, so an output that ends it at 0 got there
+            # |before| / rate into it, rounded up to the millisecond it was
+            # first 0 in. One already 0 when the heartbeat was lost counts
+            # from the first step after, which starts at the timeout.
+            age = self.now_ms - self.last_beat_ms
+            if self.output_mw == 0 and self.zero_w_age_ms is None:
+                self.zero_w_age_ms = age + -(-abs(before) // rate)
+            if self.output_mvar == 0 and self.zero_var_age_ms is None:
+                self.zero_var_age_ms = age + -(-abs(before_var) // rate)
         # The mean of the two ends: exact while the ramp runs straight.
         used_uj = (before + self.output_mw) * dt_ms // 2
         self.energy_uj = max(0, min(self.capacity_uj, self.energy_uj - used_uj))
@@ -144,6 +164,8 @@ class Battery:
         if value != self.heartbeat:
             self.heartbeat = value
             self.last_beat_ms = self.now_ms
+            self.zero_w_age_ms = None
+            self.zero_var_age_ms = None
 
     def set(self, name, value, now_ms):
         """Sets one of the controls: wset_mw, varset_mvar, wset_ena, wset_mod,

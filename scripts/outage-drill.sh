@@ -44,11 +44,13 @@
 # with --battery modbus, once for each device profile in profiles/. With the
 # gateway at full output, it gets kill -9, and nothing is left to write the
 # battery's heartbeat. Check 3 reads the simulator's own status lines, ten a
-# second, each with the time since the heartbeat last changed: from then on
-# neither output's magnitude ever rises, and each is 0 from the battery's
-# heartbeat timeout plus the output over the battery's ramp rate on (3.5 s
-# for the watts and 2.75 s for the vars on the bench). It needs the venv
-# .venv/ with pymodbus, which scripts/ci.sh makes.
+# second, each with the time since the heartbeat last changed and, once it's
+# lost, the time after the last beat at which each output reached 0, which
+# the simulator works out from its ramp: from the kill on neither output's
+# magnitude ever rises, and each reached 0 within the battery's heartbeat
+# timeout plus the output over the battery's ramp rate (3.5 s for the watts
+# and 2.75 s for the vars on the bench), with every line agreeing. It needs
+# the venv .venv/ with pymodbus, which scripts/ci.sh makes.
 #
 # It also measures the link's bandwidth, from the bytes the host counts as
 # they go through its socket and logs once a second: in steady state, over 20 s at full
@@ -410,15 +412,6 @@ centiseconds() {
     printf '%d.%02d' $(($1 / 1000)) $(($1 % 1000 / 10))
 }
 
-# A margin in milliseconds, before a bound or after it.
-before() {
-    if (($1 >= 0)); then
-        echo "$1 ms before"
-    else
-        echo "$((-$1)) ms after"
-    fi
-}
-
 # Check 3's results, one line per profile, and whether each passed.
 check3=
 check3_passed=true
@@ -427,8 +420,8 @@ check3_passed=true
 # running: the battery simulator, a gateway driving it over Modbus TCP until
 # the battery reads full output, then kill -9 for the gateway. Check 3 is
 # judged on the simulator's status lines from just before the kill, by the
-# time since the heartbeat last changed, which they carry: from then on
-# neither output's magnitude rises, and each is 0 from its bound on.
+# time since the heartbeat last changed and the zero ages, which they carry
+# (check3_judge below).
 battery_phase() {
     local name=$1
     local battery_log="$dir/battery-$name.log" log="$dir/gateway-modbus-$name.log" m
@@ -455,56 +448,97 @@ battery_phase() {
     sleep 1
     stop "$battery_pid"
     battery_pid=
-    # Each status line since the mark as "heartbeat age, watts, vars".
+    # Each status line since the mark as "heartbeat age, watts, vars, and
+    # the heartbeat ages at which the simulator says each output reached 0".
     tail -n "+$((m + 1))" "$battery_log" |
-        sed -nE 's/^battery t_ms=[0-9]+ output_w=(-?[0-9]+) output_var=(-?[0-9]+) .* heartbeat_age_ms=([0-9]+)$/\3 \1 \2/p' \
+        sed -nE 's/^battery t_ms=[0-9]+ output_w=(-?[0-9]+) output_var=(-?[0-9]+) .* w_zero_age_ms=([0-9]+|none) var_zero_age_ms=([0-9]+|none) heartbeat_age_ms=([0-9]+)$/\5 \1 \2 \3 \4/p' \
             >"$dir/battery-$name.txt"
-    local wrong lines past margin var_past var_margin
-    read -r wrong lines past margin var_past var_margin < <(
-        awk -v bound="$battery_bound_ms" -v var_bound="$battery_var_bound_ms" '
-            function complain(what) {
-                wrong++
-                if (wrong <= 5) print "    " what > "/dev/stderr"
-            }
-            {
-                age = $1 + 0
-                w = $2 + 0
-                v = $3 + 0
-                size = w < 0 ? -w : w
-                var_size = v < 0 ? -v : v
-                if (NR > 1) {
-                    if (size > before || (w != 0 && (w < 0) != (was < 0)))
-                        complain(sprintf("rising, %d W to %d W, %d ms after the last beat", was, w, age))
-                    if (var_size > var_before || (v != 0 && (v < 0) != (var_was < 0)))
-                        complain(sprintf("rising, %d var to %d var, %d ms after the last beat", var_was, v, age))
-                }
-                if (age >= bound) {
-                    past++
-                    if (w != 0) complain(sprintf("still at %d W %d ms after the last beat", w, age))
-                }
-                if (age >= var_bound) {
-                    var_past++
-                    if (v != 0) complain(sprintf("still at %d var %d ms after the last beat", v, age))
-                }
-                if (w != 0) last_on = age
-                if (v != 0) var_last_on = age
-                was = w
-                before = size
-                var_was = v
-                var_before = var_size
-            }
-            END {
-                printf "%d %d %d %d %d %d\n", wrong + 0, NR, past + 0, bound - last_on, var_past + 0, var_bound - var_last_on
-            }
-        ' "$dir/battery-$name.txt"
-    )
-    [[ -n "${var_margin:-}" ]] || fail "check 3 couldn't be worked out for $name"
-    local summary="over $lines status lines, the last above 0 W came $(before "$margin") the $(centiseconds "$battery_bound_ms") s bound and the last above 0 var $(before "$var_margin") the $(centiseconds "$battery_var_bound_ms") s bound, both counted from the last beat"
-    if ((wrong == 0 && past >= 3 && var_past >= 3 && margin >= 0 && var_margin >= 0)); then
+    local wrong lines past zero var_past var_zero
+    read -r wrong lines past zero var_past var_zero < <(check3_judge "$battery_bound_ms" "$battery_var_bound_ms" <"$dir/battery-$name.txt")
+    [[ -n "${var_zero:-}" ]] || fail "check 3 couldn't be worked out for $name"
+    local summary="over $lines status lines, the simulator says it reached 0 W $(zero_age "$zero" "$battery_bound_ms") and 0 var $(zero_age "$var_zero" "$battery_var_bound_ms"), counted from the last beat"
+    if ((wrong == 0 && past >= 3 && var_past >= 3)) && [[ $zero != none && $var_zero != none ]] &&
+        ((zero <= battery_bound_ms && var_zero <= battery_var_bound_ms)); then
         check3+="check 3, $name, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: $summary: PASS"$'\n'
     else
         check3+="check 3, $name, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: $summary, $wrong lines wrong, $past and $var_past past the bounds: FAIL"$'\n'
         check3_passed=false
+    fi
+}
+
+# Check 3 on the lines "heartbeat age, watts, vars, W's zero age, var's zero
+# age" on stdin, with the bounds for W ($1) and var ($2) in milliseconds.
+# Prints "wrong lines past zero var_past var_zero": the lines that broke a
+# rule (the first five described on stderr), the lines judged, how many came
+# at or after each bound, and each zero age (none if the simulator never gave
+# one). No magnitude may rise; each output is 0 on every line from its bound
+# on and from its zero age on, and above 0 on every line before its zero age;
+# and a zero age, once given, stays put.
+check3_judge() {
+    awk -v bound="$1" -v var_bound="$2" '
+        function complain(what) {
+            wrong++
+            if (wrong <= 5) print "    " what > "/dev/stderr"
+        }
+        # The zero age in column col, which must agree with any given
+        # before it, and once given, never go back to none.
+        function zero_of(col, unit, known) {
+            if ($col == "none") {
+                if (known != "none") complain(sprintf("the %s zero age went back to none", unit))
+                return known
+            }
+            if (known != "none" && $col != known)
+                complain(sprintf("the %s zero age moved from %s ms to %s ms", unit, known, $col))
+            return known == "none" ? $col : known
+        }
+        BEGIN { zero = "none"; var_zero = "none" }
+        {
+            age[NR] = $1 + 0
+            w[NR] = $2 + 0
+            v[NR] = $3 + 0
+            zero = zero_of(4, "W", zero)
+            var_zero = zero_of(5, "var", var_zero)
+        }
+        END {
+            for (i = 1; i <= NR; i++) {
+                size = w[i] < 0 ? -w[i] : w[i]
+                var_size = v[i] < 0 ? -v[i] : v[i]
+                if (i > 1) {
+                    if (size > before || (w[i] != 0 && (w[i] < 0) != (w[i - 1] < 0)))
+                        complain(sprintf("rising, %d W to %d W, %d ms after the last beat", w[i - 1], w[i], age[i]))
+                    if (var_size > var_before || (v[i] != 0 && (v[i] < 0) != (v[i - 1] < 0)))
+                        complain(sprintf("rising, %d var to %d var, %d ms after the last beat", v[i - 1], v[i], age[i]))
+                }
+                if (age[i] >= bound) {
+                    past++
+                    if (w[i] != 0) complain(sprintf("still at %d W %d ms after the last beat", w[i], age[i]))
+                }
+                if (age[i] >= var_bound) {
+                    var_past++
+                    if (v[i] != 0) complain(sprintf("still at %d var %d ms after the last beat", v[i], age[i]))
+                }
+                if (zero != "none" && (age[i] >= zero + 0) != (w[i] == 0))
+                    complain(sprintf("at %d W %d ms after the last beat, with 0 W said to come at %d ms", w[i], age[i], zero))
+                if (var_zero != "none" && (age[i] >= var_zero + 0) != (v[i] == 0))
+                    complain(sprintf("at %d var %d ms after the last beat, with 0 var said to come at %d ms", v[i], age[i], var_zero))
+                before = size
+                var_before = var_size
+            }
+            printf "%d %d %d %s %d %s\n", wrong + 0, NR, past + 0, zero, var_past + 0, var_zero
+        }
+    '
+}
+
+# A zero age $1 against its bound $2, both in milliseconds.
+zero_age() {
+    if [[ $1 == none ]]; then
+        echo "at no time it gave"
+    elif (($1 < $2)); then
+        echo "at $1 ms ($(($2 - $1)) ms inside the $(centiseconds "$2") s bound)"
+    elif (($1 == $2)); then
+        echo "at $1 ms (right at the $(centiseconds "$2") s bound)"
+    else
+        echo "at $1 ms ($(($1 - $2)) ms past the $(centiseconds "$2") s bound)"
     fi
 }
 

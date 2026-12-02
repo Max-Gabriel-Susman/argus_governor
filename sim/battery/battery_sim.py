@@ -20,11 +20,17 @@ than serve it held at the type's limit.
 Once a second it prints a status line on stdout, for whoever is watching:
 
     battery t_ms=12000 output_w=3000 output_var=1500 soc_permille=497
-        state=running heartbeat_age_ms=80
+        state=running w_zero_age_ms=none var_zero_age_ms=none
+        heartbeat_age_ms=80
 
 (one line; t_ms counts from the start, and state is stopped, running or
-heartbeat_lost). It listens only on a loopback address, and runs until
-stopped with Ctrl-C or SIGTERM.
+heartbeat_lost). Once the heartbeat is lost, w_zero_age_ms and
+var_zero_age_ms say how long after the last beat each output reached 0,
+to the millisecond, worked out from the ramp rather than from when a line
+was printed; they're none until it has, and again after a beat.
+
+It listens only on a loopback address, and runs until stopped with Ctrl-C
+or SIGTERM.
 
 Needs pymodbus, pinned in sim/battery/requirements.txt:
 
