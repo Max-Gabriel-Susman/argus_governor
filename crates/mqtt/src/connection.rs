@@ -600,6 +600,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn disconnect_waits_until_the_disconnect_is_written() {
+        // A 256-byte stream, filled by one publish of exactly 256 bytes
+        // that the broker doesn't read yet, so the DISCONNECT can't go out.
+        let (handle, mut events, mut broker) =
+            start_on(Config::new("site-1"), |theirs| theirs, 256);
+        broker.accept().await;
+        assert_eq!(events.recv().await, Some(Event::Connected));
+        // 1 byte of header, 2 of remaining length (253), 3 of topic.
+        let payload = [0; 250];
+        handle
+            .publish("a", &payload, QoS::AtMostOnce, false)
+            .await
+            .unwrap();
+        let disconnecting = tokio::spawn(async move { handle.disconnect().await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !disconnecting.is_finished(),
+            "disconnect returned before its DISCONNECT was written"
+        );
+        let Some(Packet::Publish(publish)) = broker.next().await else {
+            panic!("no PUBLISH");
+        };
+        assert_eq!(publish.payload, payload);
+        assert_eq!(broker.next().await, Some(Packet::Disconnect));
+        assert_eq!(broker.next().await, None);
+        disconnecting.await.unwrap();
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Closed(Closed::Disconnected))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dropping_every_handle_closes_without_a_disconnect() {
         let (handle, mut events, mut broker) = connected(Config::new("site-1")).await;
         let other = handle.clone();
