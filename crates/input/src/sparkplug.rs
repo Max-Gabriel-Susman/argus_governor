@@ -5,7 +5,9 @@
 //! decision; this module does the I/O it asks for:
 //!
 //! - it connects to the broker over TLS with the session's will (the
-//!   NDEATH), and connects again a second or two after each connection ends;
+//!   NDEATH), taking the next bdSeq only once the TLS connection is up, so
+//!   an attempt that never sends a CONNECT uses none; and it connects again
+//!   a second or two after each connection ends;
 //! - it hands the session what the broker delivers (the host's STATE and
 //!   NCMDs), and does the session's actions in order: subscribe, publish,
 //!   disconnect when the host goes offline;
@@ -204,7 +206,6 @@ impl Uplink {
             if *self.stop.borrow() {
                 return;
             }
-            let will = self.will();
             let address = self.broker;
             let name = address.ip().to_string();
             let connecting = timeout(
@@ -228,6 +229,10 @@ impl Uplink {
             match connected {
                 Ok(stream) => {
                     outage_logged = false;
+                    // The bdSeq is taken only now, for a connection that
+                    // will send a CONNECT: Sparkplug counts CONNECTs, not
+                    // attempts that never reach the broker.
+                    let will = self.will();
                     let mut config = MqttConfig::new(self.client_id.clone());
                     config.keep_alive_s = KEEP_ALIVE_S;
                     config.pingresp_timeout = PINGRESP_TIMEOUT;
@@ -518,12 +523,20 @@ mod tests {
     /// stopped when dropped.
     struct Bench {
         dir: PathBuf,
-        broker: Child,
+        broker: Option<Child>,
         address: SocketAddr,
     }
 
     impl Bench {
+        /// The certificates and the broker, started.
         fn start() -> Self {
+            let mut bench = Self::certificates();
+            bench.start_broker();
+            bench
+        }
+
+        /// The certificates and a free port for the broker, not yet started.
+        fn certificates() -> Self {
             static COUNT: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "governor-input-sparkplug-{}-{}",
@@ -545,32 +558,36 @@ mod tests {
                 .and_then(|l| l.local_addr())
                 .unwrap()
                 .port();
+            Self {
+                dir,
+                broker: None,
+                address: SocketAddr::from(([127, 0, 0, 1], port)),
+            }
+        }
+
+        /// Starts the broker on the bench's port, and waits for it to listen.
+        fn start_broker(&mut self) {
             let broker = Command::new(script("broker.sh"))
-                .arg(&dir)
-                .arg(port.to_string())
+                .arg(&self.dir)
+                .arg(self.address.port().to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(std::fs::File::create(dir.join("broker.log")).unwrap())
+                .stderr(std::fs::File::create(self.dir.join("broker.log")).unwrap())
                 .spawn()
                 .expect("scripts/broker.sh wouldn't run");
-            let mut bench = Self {
-                dir,
-                broker,
-                address: SocketAddr::from(([127, 0, 0, 1], port)),
-            };
+            self.broker = Some(broker);
             let started = std::time::Instant::now();
-            while std::net::TcpStream::connect(bench.address).is_err() {
-                if let Ok(Some(status)) = bench.broker.try_wait() {
+            while std::net::TcpStream::connect(self.address).is_err() {
+                if let Some(Ok(Some(status))) = self.broker.as_mut().map(Child::try_wait) {
                     panic!(
                         "the broker stopped ({status}); it needs mosquitto: sudo apt install \
                          mosquitto, then sudo systemctl disable --now mosquitto\n{}",
-                        bench.log()
+                        self.log()
                     );
                 }
-                assert!(started.elapsed() < NEVER, "no broker:\n{}", bench.log());
+                assert!(started.elapsed() < NEVER, "no broker:\n{}", self.log());
                 std::thread::sleep(Duration::from_millis(20));
             }
-            bench
         }
 
         fn log(&self) -> String {
@@ -637,9 +654,25 @@ mod tests {
 
     impl Drop for Bench {
         fn drop(&mut self) {
-            let _ = self.broker.kill();
-            let _ = self.broker.wait();
+            if let Some(broker) = &mut self.broker {
+                let _ = broker.kill();
+                let _ = broker.wait();
+            }
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Turns away the first `attempts` connections to `address`, before the
+    /// broker listens there: each TCP connection is taken and closed at
+    /// once, so its TLS handshake fails and no MQTT CONNECT is ever sent.
+    async fn turn_away(address: SocketAddr, attempts: usize) {
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        for _ in 0..attempts {
+            let (stream, _) = timeout(NEVER, listener.accept())
+                .await
+                .expect("no attempt to connect in time")
+                .unwrap();
+            drop(stream);
         }
     }
 
@@ -848,6 +881,24 @@ mod tests {
         assert_eq!(host.birth().await, (1, birth));
         assert_eq!(node.fire("reactive-up").await, Ok(2));
         assert_eq!(host.step().await, step(2, "reactive-up"));
+        node.stop().await;
+    }
+
+    #[tokio::test]
+    async fn attempts_that_never_send_a_connect_take_no_bdseq() {
+        // Sparkplug's bdSeq counts MQTT CONNECTs (tck-id-topics-nbirth-
+        // bdseq-increment): attempts that end before one take none.
+        let mut bench = Bench::certificates();
+        let node = bench.node();
+        turn_away(bench.address, 2).await;
+        bench.start_broker();
+        let mut host = bench.host().await;
+        host.state(true).await;
+        let birth = Birth {
+            run_nonce: RUN,
+            last_sequence: None,
+        };
+        assert_eq!(host.birth().await, (0, birth));
         node.stop().await;
     }
 
