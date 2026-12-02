@@ -336,7 +336,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The link to the primary host](#the-links-states): connecting, sending the birth, streaming and backing off, in `crates/gateway/src/link.rs`.
 - [The Sparkplug session](#the-sparkplug-sessions-states): down, connecting, waiting for the host and born, in `crates/sparkplug/src/session.rs`. The gateway runs it unless `--uplink json` says otherwise.
 - [The host's side of the session](#the-hosts-side-of-the-session): each node unknown, born, or not born with a rebirth asked for, in `crates/sparkplug/src/host.rs`.
-- [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. Nothing in the site uses it yet.
+- [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. The gateway, the stand-in host and the decoder adapter use it for their Sparkplug links.
 - [An update](docs/ota.md#the-updates-states), planned: from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state.
 - [The PLC's trip](docs/register-map.md#its-states), planned: tripped, starting, running and stopping, to be written in Structured Text as a CASE over an explicit state.
 
