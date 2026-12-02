@@ -565,6 +565,7 @@ where
                     "sending a lease"
                 );
                 counts.lease_bytes += governor_uplink::send(&mut write, &lease).await? as u64;
+                counts.leases += 1;
                 sequence = sequence.checked_add(1).ok_or_else(exhausted)?;
             }
             // New setpoints: a fresh lease now, with the next renewal a third
@@ -587,6 +588,7 @@ where
                     if let Some(through) = through {
                         let message = FromHost::Ack { stream: telemetry, through };
                         counts.ack_bytes += governor_uplink::send(&mut write, &message).await? as u64;
+                        counts.acks += 1;
                     }
                     acked = through;
                 }
@@ -672,8 +674,10 @@ struct Counts {
     live_bytes: u64,
     replay_bytes: u64,
     other_bytes: u64,
-    /// Bytes to the site: leases and acknowledgments.
+    /// Messages to the site, leases and acknowledgments, and their bytes.
+    leases: u32,
     lease_bytes: u64,
+    acks: u32,
     ack_bytes: u64,
 }
 
@@ -705,7 +709,9 @@ impl Counts {
             live_bytes = self.live_bytes,
             replay_bytes = self.replay_bytes,
             other_bytes = self.other_bytes,
+            leases = self.leases,
             lease_bytes = self.lease_bytes,
+            acks = self.acks,
             ack_bytes = self.ack_bytes,
             "telemetry: {last}"
         );
@@ -1347,7 +1353,9 @@ mod tests {
             assert_eq!(field(first, "live_bytes"), live_1 + live_2);
             assert_eq!(field(first, "replay_bytes"), replay_1);
             assert_eq!(field(first, "other_bytes"), birth + 5 + elsewhere);
+            assert_eq!(field(first, "leases"), 1);
             assert_eq!(field(first, "lease_bytes"), leases[0]);
+            assert_eq!(field(first, "acks"), 1);
             assert_eq!(field(first, "ack_bytes"), acks[0]);
 
             let second = &summaries[1];
@@ -1356,11 +1364,13 @@ mod tests {
             assert_eq!(field(second, "live_bytes"), live_3);
             assert_eq!(field(second, "replay_bytes"), 0, "counted afresh");
             assert_eq!(field(second, "other_bytes"), 0);
+            assert_eq!(field(second, "leases"), 2, "both since the first line");
             assert_eq!(
                 field(second, "lease_bytes"),
                 leases[1] + leases[2],
                 "carried over"
             );
+            assert_eq!(field(second, "acks"), 1);
             assert_eq!(field(second, "ack_bytes"), acks[1]);
         };
         let (served, ()) = tokio::join!(host, site);

@@ -42,7 +42,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -124,9 +123,32 @@ struct Site {
     lost_seen: u64,
     counts: Counts,
     born: tokio::time::Instant,
-    /// The bytes its leases carried since the last summary.
-    lease_bytes: Arc<AtomicU64>,
+    /// The leases sent since the last summary, which its lease task adds
+    /// to.
+    leases_sent: Arc<Mutex<Sent>>,
     leases: JoinHandle<()>,
+}
+
+/// Messages sent and their bytes, counted together so that a summary never
+/// has one without the other.
+#[derive(Default)]
+struct Sent {
+    count: u32,
+    bytes: u64,
+}
+
+impl Site {
+    /// The leases sent since the last summary, moved into its counts.
+    fn take_leases(&mut self) {
+        let sent = std::mem::take(
+            &mut *self
+                .leases_sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.counts.leases += sent.count;
+        self.counts.lease_bytes += sent.bytes;
+    }
 }
 
 impl Drop for Site {
@@ -443,7 +465,7 @@ impl Host {
                 if let Some(mut site) = sites.remove(&node) {
                     site.leases.abort();
                     let through = self.through(&node, &site);
-                    site.counts.lease_bytes += site.lease_bytes.swap(0, Ordering::Relaxed);
+                    site.take_leases();
                     site.counts.log(node.as_str(), through, site.born.elapsed());
                 }
             }
@@ -473,7 +495,7 @@ impl Host {
 
     /// A site just born: its leases start.
     fn born(&self, node: &Id, birth: &Birth, bytes: u64, handle: &Handle) -> Site {
-        let lease_bytes = Arc::new(AtomicU64::new(0));
+        let leases_sent = Arc::new(Mutex::new(Sent::default()));
         let leases = tokio::spawn(lease(
             handle.clone(),
             self.ncmd_topic(node),
@@ -481,7 +503,7 @@ impl Host {
             *birth,
             self.duration_ms,
             self.offers.clone(),
-            Arc::clone(&lease_bytes),
+            Arc::clone(&leases_sent),
         ));
         Site {
             stream: birth.stream,
@@ -492,7 +514,7 @@ impl Host {
                 ..Counts::default()
             },
             born: tokio::time::Instant::now(),
-            lease_bytes,
+            leases_sent,
             leases,
         }
     }
@@ -584,10 +606,11 @@ impl Host {
                 .sync()?;
             let topic = self.ncmd_topic(node);
             let payload = metrics::ack_command(unix_ms(), site.stream, through).encode();
+            site.counts.acks += 1;
             site.counts.ack_bytes += (topic.len() + payload.len()) as u64;
             ack = Some((through, topic, payload));
         }
-        site.counts.lease_bytes += site.lease_bytes.swap(0, Ordering::Relaxed);
+        site.take_leases();
         site.counts.log(node.as_str(), through, site.born.elapsed());
         if let Some((through, topic, payload)) = ack
             && handle
@@ -610,7 +633,7 @@ async fn lease(
     birth: Birth,
     duration_ms: u32,
     mut offers: watch::Receiver<Offer>,
-    bytes: Arc<AtomicU64>,
+    sent: Arc<Mutex<Sent>>,
 ) {
     let mut sequence = match birth.last_lease_sequence {
         Some(last) => match last.checked_add(1) {
@@ -654,7 +677,11 @@ async fn lease(
                     // The connection has gone; its end is on its way.
                     return;
                 }
-                bytes.fetch_add((topic.len() + payload.len()) as u64, Ordering::Relaxed);
+                {
+                    let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+                    sent.count += 1;
+                    sent.bytes += (topic.len() + payload.len()) as u64;
+                }
                 let Some(next) = sequence.checked_add(1) else {
                     warn!(site, "lease sequence numbers ran out");
                     return;
@@ -679,7 +706,7 @@ async fn lease(
 mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use governor_mqtt::client::Config as MqttConfig;
     use governor_sparkplug::adapter;
@@ -1572,8 +1599,10 @@ mod tests {
         assert_eq!(total("replay_bytes"), replay_1);
         assert_eq!(total("other_bytes"), birth + elsewhere);
         assert_eq!(site.leases_heard.len(), 1);
+        assert_eq!(total("leases"), 1);
         assert_eq!(total("lease_bytes"), site.leases_heard[0]);
         assert!(!site.acks_heard.is_empty());
+        assert_eq!(total("acks"), site.acks_heard.len() as u64);
         assert_eq!(total("ack_bytes"), site.acks_heard.iter().sum::<u64>());
     }
 

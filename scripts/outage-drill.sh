@@ -958,8 +958,9 @@ if [[ "$sparkplug" == true ]]; then
 fi
 
 # The bandwidth, measured rather than checked: it fails only if the drill
-# couldn't measure it. Each of the host's summary lines carries the bytes
-# since the line before, by kind, and the time since the site's birth.
+# couldn't measure it. Each of the host's summary lines carries the
+# messages and bytes since the line before, by kind, and the time since the
+# site's birth.
 # Steady: the lines of the steady stretch after its first, over the time
 # they cover. A replay: every line of the drill, since every replayed record
 # is counted in one. A field missing from a line, or one that isn't a whole
@@ -989,12 +990,10 @@ bandwidth() {
                     lb = f("live_bytes")
                     live_bytes += lb
                     up += lb + f("replay_bytes") + f("other_bytes")
-                    b = f("lease_bytes")
-                    if (b > 0) leases++
-                    lease_bytes += b
-                    b = f("ack_bytes")
-                    if (b > 0) acks++
-                    ack_bytes += b
+                    leases += f("leases")
+                    lease_bytes += f("lease_bytes")
+                    acks += f("acks")
+                    ack_bytes += f("ack_bytes")
                     replayed += f("replay_bytes")
                     span = ms - first
                 } else first = ms
