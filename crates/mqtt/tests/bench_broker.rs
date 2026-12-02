@@ -86,6 +86,13 @@ fn certificates(what: &str, clients: &[&str]) -> Scratch {
     scratch
 }
 
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("no free loopback port")
+        .port()
+}
+
 /// The bench's broker, run by `scripts/broker.sh`, which execs mosquitto, so
 /// stopping the child stops the broker.
 struct Broker {
@@ -96,10 +103,7 @@ struct Broker {
 
 impl Broker {
     fn start(certs: &Scratch) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("no free loopback port")
-            .port();
+        let port = free_port();
         let log = certs.path("broker.log");
         let child = Command::new(script("broker.sh"))
             .arg(&certs.0)
@@ -597,4 +601,78 @@ fn broker_sh_refuses_a_bad_port_and_a_directory_without_certificates() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't a directory"));
     assert!(!empty.path("mosquitto.conf").exists(), "nothing written");
+}
+
+/// The certificates' path goes into the config through sed, where `&` stands
+/// for the matched text, `|` ends the expression and `\` escapes, and the
+/// config is read a line at a time. broker.sh refuses such a path before it
+/// writes the config, rather than starting mosquitto on files that aren't
+/// there.
+#[test]
+fn broker_sh_refuses_a_certificates_path_the_config_cant_carry() {
+    let scratch = Scratch::new("bad-path");
+    let log = Scratch::new("bad-path-log");
+    std::fs::create_dir_all(&log.0).unwrap();
+    for name in ["x&y", "x|y", "x\\y", "x\ny"] {
+        let dir = scratch.0.join(name);
+        let out = make_certs(&dir, &[]);
+        assert!(
+            out.status.success(),
+            "{name:?}: make-certs.sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = log.path("broker.log");
+        let mut child = Command::new(script("broker.sh"))
+            .arg(&dir)
+            .arg(free_port().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .expect("scripts/broker.sh wouldn't run");
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > NEVER {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{name:?}: broker.sh started a broker on this path");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let said = std::fs::read_to_string(&stderr).unwrap();
+        assert_eq!(status.code(), Some(2), "{name:?}: {said}");
+        assert!(
+            said.contains("which the config can't carry"),
+            "{name:?}: {said}"
+        );
+        assert!(
+            !dir.join("mosquitto.conf").exists(),
+            "{name:?}: no config written"
+        );
+    }
+}
+
+/// mosquitto reads a file's path to the end of its line, so a space in the
+/// certificates' path is fine, and broker.sh doesn't refuse it.
+#[tokio::test]
+async fn a_certificates_path_with_a_space_in_it_works() {
+    let certs = certificates("with space", &[]);
+    assert!(certs.0.to_str().unwrap().contains(' '));
+    let broker = Broker::start(&certs);
+    let config = client_config(&certs, &certs, "bench-1");
+    let stream = tls::connect(broker.address, "127.0.0.1", config)
+        .await
+        .unwrap_or_else(|e| panic!("handshake: {e}\n{}", broker.log()));
+    let (handle, mut events) =
+        connection::spawn(Config::new("governor-test-space"), stream, clock()).unwrap();
+    assert_eq!(
+        first_event(&mut events).await,
+        Event::Connected,
+        "{}",
+        broker.log()
+    );
+    handle.disconnect().await;
 }

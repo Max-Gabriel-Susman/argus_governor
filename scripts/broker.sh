@@ -6,6 +6,7 @@
 #
 # CERTS is a directory made by scripts/make-certs.sh. PORT defaults to 8883.
 # The filled-in config goes in CERTS/mosquitto.conf. Stop it with Ctrl-C.
+# CERTS's path can't hold '&', '|', '\' or a newline (a space is fine).
 #
 # Run as root (as in CI's container), mosquitto runs as the owner of CERTS,
 # who can read the broker's key, rather than switching to its own mosquitto
@@ -21,7 +22,17 @@ if [[ ! -d "$1" ]]; then
     echo "broker: $1 isn't a directory; make one with scripts/make-certs.sh $1" >&2
     exit 2
 fi
-certs=$(cd "$1" && pwd -P)
+# Resolved with a marker after it, so that a newline ending the path isn't
+# dropped by the command substitution, and is refused below.
+certs=$(cd "$1" && pwd -P && echo .)
+certs=${certs%$'\n.'}
+# The path goes into the config through sed, where '&' stands for the matched
+# text, '|' ends the expression and '\' escapes, and the config is read a line
+# at a time. Spaces are fine: mosquitto reads a file's path to the line's end.
+if [[ "$certs" == *[\&\|\\$'\n']* ]]; then
+    echo "broker: $certs holds '&', '|', '\' or a newline, which the config can't carry; make the certificates in another directory" >&2
+    exit 2
+fi
 port=${2:-8883}
 if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
     echo "broker: $port isn't a port" >&2
