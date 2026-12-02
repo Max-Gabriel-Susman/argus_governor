@@ -505,6 +505,12 @@ mod tests {
         /// the ends the test keeps: the control loop's lease channel, the
         /// backlog, the samples' sender and the stop switch.
         fn site(&self, samples: usize) -> Site {
+            self.site_with(samples, Store::in_memory(100, STREAM))
+        }
+
+        /// The same, on the store given.
+        fn site_with(&self, samples: usize, store: Store) -> Site {
+            let clock = Clock::start().unwrap();
             let (sequence_tx, last_sequence) = watch::channel(None);
             let (leases, leases_rx) = mpsc::channel(16);
             let (samples_tx, samples_rx) = mpsc::channel(16);
@@ -522,20 +528,20 @@ mod tests {
                     },
                     0,
                 ),
-                clock: Clock::start().unwrap(),
+                clock,
                 last_sequence,
                 leases,
                 samples: samples_rx,
                 stop,
             };
             let (backlog_tx, backlog) = watch::channel(Backlog::default());
-            let mut telemetry =
-                Telemetry::new(Store::in_memory(100, STREAM), backlog_tx, Behind::default());
+            let mut telemetry = Telemetry::new(store, backlog_tx, Behind::default());
             for i in 0..samples {
                 telemetry.record(sample(i as i32));
             }
             let task = tokio::spawn(uplink.run(telemetry));
             Site {
+                clock,
                 last_sequence: sequence_tx,
                 leases: leases_rx,
                 backlog,
@@ -571,6 +577,8 @@ mod tests {
     }
 
     struct Site {
+        /// The control loop's clock, which stamps each lease.
+        clock: Clock,
         /// The control loop's word on the last lease it took.
         last_sequence: watch::Sender<Option<u32>>,
         leases: mpsc::Receiver<Received>,
@@ -737,6 +745,57 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_site_tells_the_broker_its_5_s_keepalive() {
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let _site = bench.site(0);
+        host.expect("NBIRTH").await;
+        // mosquitto logs each CONNECT's keepalive as `k` and its seconds.
+        let log = bench.log();
+        let connect = log
+            .lines()
+            .find(|line| line.contains(" as bench-bench-1 ("))
+            .unwrap_or_else(|| panic!("no CONNECT from the site:\n{log}"));
+        assert!(connect.contains(", k5,"), "{connect}");
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_stamped_when_its_ncmd_arrives_not_when_it_reaches_the_lease() {
+        // Every write to this store, deletes included, takes 200 ms.
+        const SLOW: Duration = Duration::from_millis(200);
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let mut store = Store::in_memory(100, STREAM);
+        store.slow_writes(SLOW);
+        let mut site = bench.site_with(1, store);
+        host.expect("NBIRTH").await;
+        host.expect("NDATA").await;
+
+        // One NCMD: an ack, whose delete takes SLOW, then a whole lease.
+        let lease = metrics::Lease {
+            issuer: 1,
+            boot_nonce: NONCE,
+            sequence: 1,
+            setpoint_w: 3000,
+            setpoint_var: 0,
+            duration_ms: 6000,
+        };
+        let mut command = metrics::ack_command(1);
+        command
+            .metrics
+            .extend(metrics::lease_command(&lease).metrics);
+        host.command(command).await;
+        let received = tokio::time::timeout(NEVER, site.leases.recv())
+            .await
+            .expect("no lease reached the control loop")
+            .unwrap();
+        assert_eq!(site.backlog.borrow().waiting, 0, "the ack came first");
+        // Stamped before the delete, so at least SLOW before now.
+        let age = site.clock.now().saturating_duration_since(received.at);
+        assert!(age >= SLOW, "stamped only {age:?} ago");
     }
 
     #[tokio::test]
