@@ -377,7 +377,7 @@ fn run(session: &mut Session, step: &Step, sent: &mut u64) -> Vec<Action> {
             receive(session, NCMD, &ncmd(vec![rebirth]))
         }
         Step::Lease { lease, present } => {
-            let metrics = metrics::lease_command(lease)
+            let metrics = metrics::lease_command(1_764_500_000_000, lease)
                 .metrics
                 .into_iter()
                 .enumerate()
@@ -1129,9 +1129,11 @@ fn adapter_run(session: &mut adapter::Session, step: &AdapterStep) -> Vec<adapte
             };
             receive(session, STATE_TOPIC, &state.encode())
         }
-        AdapterStep::Rebirth => {
-            receive(session, ADAPTER_NCMD, &metrics::rebirth_command().encode())
-        }
+        AdapterStep::Rebirth => receive(
+            session,
+            ADAPTER_NCMD,
+            &metrics::rebirth_command(1_764_500_000_000).encode(),
+        ),
         AdapterStep::Fire(command) => {
             session.handle(NOW, adapter::Event::Fire(command.unwrap_or("")))
         }

@@ -144,7 +144,9 @@ def vectors(Payload):
             setattr(m, value[0] + "_value", value[1])
     out.append(("data_seq_255_replay_unleased", p))
 
-    # metrics::lease_command(&lease)
+    # A lease the way a host may send it, by name with each metric's datatype
+    # and no timestamp (metrics::lease_command adds a timestamp and leaves the
+    # datatypes out).
     p = Payload()
     lease = [UINT16, 65535], [UINT64, 2**64 - 2], [UINT32, 42], \
         [INT32, bits32(-5000)], [INT32, bits32(-2200)], [UINT32, 6000]

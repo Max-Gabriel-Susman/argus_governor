@@ -138,7 +138,15 @@ fn a_lease_command_matches_and_reads_as_the_lease() {
         setpoint_var: -2200,
         duration_ms: 6000,
     };
-    let payload = metrics::lease_command(&lease);
+    // The vector is a lease the way a host may send it: by name, with each
+    // metric's datatype and no timestamp. The stand-in host's own leases
+    // leave the datatypes out and carry a timestamp; otherwise they're the
+    // same.
+    let mut payload = metrics::lease_command(NOW, &lease);
+    payload.timestamp = None;
+    for (metric, name) in payload.metrics.iter_mut().zip(metrics::Name::LEASE) {
+        metric.datatype = Some(name.datatype() as u32);
+    }
     both_ways("lease_command", &payload);
     assert_eq!(metrics::commands(&payload), [Command::Lease(lease)]);
 }

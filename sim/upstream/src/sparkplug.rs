@@ -5,10 +5,14 @@
 //! this module does the I/O:
 //!
 //! - it connects to the broker with its STATE, offline and retained, as the
-//!   will; subscribes to its group's NBIRTH, NDATA and NDEATH; then
-//!   publishes its STATE online and retained, with the same timestamp as the
-//!   will, so a site that has seen one never takes the other for stale. It
-//!   connects again a second or two after each connection ends;
+//!   will; subscribes to its group's NBIRTH, NDATA and NDEATH and to its own
+//!   STATE; then publishes its STATE online and retained, with the same
+//!   timestamp as the will, so a site that has seen one never takes the
+//!   other for stale. An offline STATE in its own name, while it's
+//!   connected, has it publish online again. It connects again a second or
+//!   two after each connection ends;
+//! - its NCMDs go at QoS 0, each with the time it was sent as the payload's
+//!   timestamp and no datatypes, as Sparkplug says;
 //! - for each site born, it sends leases as NCMD, numbered from just above
 //!   the NBIRTH's `Site/last_lease_sequence`, on the same schedule as the
 //!   JSON-lines mode: three times per duration, and at once when a command
@@ -17,13 +21,16 @@
 //!   the JSON-lines mode does, and writes `Telemetry/Ack` once a second with
 //!   the highest sequence kept, after syncing the record file;
 //! - it asks a site for a new NBIRTH when the site's messages come out of
-//!   order, or come from a site it hasn't seen born;
+//!   order, or come from a site it hasn't seen born, and asks again every
+//!   [`REBIRTH_RETRY_MS`](governor_sparkplug::host::REBIRTH_RETRY_MS) while
+//!   they keep coming unborn, since a request at QoS 0 can be lost;
 //! - with `--input-node`, it takes the decoder adapter's steps from that
 //!   node (`governor_input --sparkplug`): each step `host::Nodes` passes on
 //!   is one command to the desk, N1's stepping, the same as a line on the
 //!   command port, and every site gets a fresh lease at once. It asks that
 //!   node for a new NBIRTH by the same rules as a site;
-//! - when it stops, it publishes its STATE offline and disconnects, so the
+//! - when it stops, it unsubscribes from its own STATE, publishes its STATE
+//!   offline and disconnects once the broker has acknowledged both, so the
 //!   sites hear of it at once rather than when the broker notices.
 //!
 //! Each second it logs the same summary as the JSON-lines mode for each
@@ -69,6 +76,10 @@ const PINGRESP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a clean stop may take to publish the STATE and disconnect.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a clean stop waits for the broker to acknowledge the host's
+/// unsubscribe and its offline STATE.
+const LEAVE_WAIT: Duration = Duration::from_millis(500);
 
 /// Where the host meets the sites.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +225,70 @@ impl Host {
             .await;
     }
 
+    /// Answers a STATE in the host's own name that says it's offline, while
+    /// it's connected: a will left over from an earlier connection, say, or
+    /// one some other client published. The host publishes itself online
+    /// again, with this connection's timestamp, the same as its will's, so
+    /// a site sees it online
+    /// (tck-id-message-flow-hid-sparkplug-state-message-delivered). Its
+    /// own online STATE comes back too, and is left alone.
+    async fn own_state(&self, handle: &Handle, payload: &[u8], timestamp: u64) {
+        match State::decode(payload) {
+            Some(State { online: false, .. }) => {
+                warn!("the broker has the host offline in its name: online again");
+                self.state(handle, true, timestamp).await;
+            }
+            Some(_) => {}
+            None => warn!("skipped a STATE in the host's name that isn't one"),
+        }
+    }
+
+    /// Leaves the broker cleanly, with nothing left for the broker to send
+    /// the host when it goes. First off its own STATE topic, or the broker
+    /// would send the offline STATE back to it; then the STATE offline; and
+    /// the DISCONNECT once the broker has acknowledged both, or after
+    /// `LEAVE_WAIT` without, which leaves the rest of `STOP_TIMEOUT` for the
+    /// DISCONNECT. A host that disconnected while the broker still owed it
+    /// those was logged by mosquitto 2.0.18, on a loaded machine, as
+    /// "disconnected due to out of memory" rather than as a clean
+    /// disconnect.
+    async fn leave(
+        &self,
+        handle: &Handle,
+        events: &mut mpsc::UnboundedReceiver<MqttEvent>,
+        timestamp: u64,
+    ) {
+        let own = self.state_topic();
+        let mut unsubscribed = handle.unsubscribe(&[own.as_str()]).await.ok();
+        let state = State {
+            online: false,
+            timestamp,
+        };
+        let mut published = handle
+            .publish(&own, &state.encode(), QoS::AtLeastOnce, true)
+            .await
+            .ok()
+            .flatten();
+        let _ = timeout(LEAVE_WAIT, async {
+            while unsubscribed.is_some() || published.is_some() {
+                match events.recv().await {
+                    Some(MqttEvent::Unsubscribed { packet_id })
+                        if Some(packet_id) == unsubscribed =>
+                    {
+                        unsubscribed = None;
+                    }
+                    Some(MqttEvent::Published { packet_id }) if Some(packet_id) == published => {
+                        published = None;
+                    }
+                    Some(MqttEvent::Closed(_)) | None => return,
+                    Some(_) => {}
+                }
+            }
+        })
+        .await;
+        handle.disconnect().await;
+    }
+
     /// One connection, from the CONNECT until it ends.
     async fn connection(
         &mut self,
@@ -227,6 +302,8 @@ impl Host {
             None => Nodes::new(group),
         };
         let mut sites: HashMap<Id, Site> = HashMap::new();
+        // The clock `Nodes` times its rebirth retries by.
+        let started = std::time::Instant::now();
         let mut ack = tokio::time::interval(ACK_PERIOD);
         ack.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -234,25 +311,35 @@ impl Host {
                 biased;
                 _ = self.stop.changed() => {
                     sites.clear();
-                    self.state(&handle, false, timestamp).await;
-                    handle.disconnect().await;
+                    self.leave(&handle, &mut events, timestamp).await;
                     info!("offline, and left the broker");
                     return Ended::Stopped;
                 }
                 event = events.recv() => match event {
                     Some(MqttEvent::Connected) => {
                         // Subscribed before the STATE goes online, so no
-                        // site's birth comes before the host is listening.
-                        let filters = nodes.subscriptions();
-                        let filters: Vec<_> =
-                            filters.iter().map(|f| (f.as_str(), QoS::AtLeastOnce)).collect();
+                        // site's birth comes before the host is listening,
+                        // and to its own STATE too, so it hears when the
+                        // broker says it's offline in its name
+                        // (tck-id-payloads-state-subscribe).
+                        let own = self.state_topic();
+                        let nodes_filters = nodes.subscriptions();
+                        let filters: Vec<_> = nodes_filters
+                            .iter()
+                            .chain([&own])
+                            .map(|f| (f.as_str(), QoS::AtLeastOnce))
+                            .collect();
                         let _ = handle.subscribe(&filters).await;
                         self.state(&handle, true, timestamp).await;
                         info!(broker = %self.options.broker, host = %self.options.host_id, "connected to the broker, online");
                     }
+                    Some(MqttEvent::Message(publish)) if publish.topic == self.state_topic() => {
+                        self.own_state(&handle, &publish.payload, timestamp).await;
+                    }
                     Some(MqttEvent::Message(publish)) => {
                         let bytes = (publish.topic.len() + publish.payload.len()) as u64;
-                        let heard = nodes.heard(&publish.topic, &publish.payload);
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        let heard = nodes.heard_at(now_ms, &publish.topic, &publish.payload);
                         self.heard(heard, bytes, &handle, &mut sites).await;
                     }
                     Some(MqttEvent::Subscribed { results, .. }) => {
@@ -370,8 +457,8 @@ impl Host {
                 let _ = handle
                     .publish(
                         &self.ncmd_topic(&node),
-                        &metrics::rebirth_command().encode(),
-                        QoS::AtLeastOnce,
+                        &metrics::rebirth_command(unix_ms()).encode(),
+                        QoS::AtMostOnce,
                         false,
                     )
                     .await;
@@ -493,7 +580,7 @@ impl Host {
                 .unwrap_or_else(PoisonError::into_inner)
                 .sync()?;
             let topic = self.ncmd_topic(node);
-            let payload = metrics::ack_command(through).encode();
+            let payload = metrics::ack_command(unix_ms(), through).encode();
             site.counts.ack_bytes += (topic.len() + payload.len()) as u64;
             ack = Some((through, topic, payload));
         }
@@ -501,7 +588,7 @@ impl Host {
         site.counts.log(node.as_str(), through, site.born.elapsed());
         if let Some((through, topic, payload)) = ack
             && handle
-                .publish(&topic, &payload, QoS::AtLeastOnce, false)
+                .publish(&topic, &payload, QoS::AtMostOnce, false)
                 .await
                 .is_ok()
         {
@@ -559,8 +646,8 @@ async fn lease(
                     setpoint_var = offer.setpoint_var,
                     "sending a lease"
                 );
-                let payload = metrics::lease_command(&lease).encode();
-                if handle.publish(&topic, &payload, QoS::AtLeastOnce, false).await.is_err() {
+                let payload = metrics::lease_command(sent_ms, &lease).encode();
+                if handle.publish(&topic, &payload, QoS::AtMostOnce, false).await.is_err() {
                     // The connection has gone; its end is on its way.
                     return;
                 }
@@ -1183,6 +1270,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let sent_after = unix_ms();
         let request = loop {
             let event = tokio::time::timeout(NEVER, events.recv())
                 .await
@@ -1190,11 +1278,96 @@ mod tests {
                 .expect("the connection ended");
             if let MqttEvent::Message(publish) = event {
                 assert_eq!(publish.topic, ncmd);
-                break Payload::decode(&publish.payload).unwrap();
+                break publish;
             }
         };
-        assert_eq!(request, metrics::rebirth_command());
+        let payload = assert_an_ncmd(&request, sent_after);
+        assert_eq!(metrics::commands(&payload), [metrics::Command::Rebirth]);
         assert_eq!(held(&desk), (3000, 0), "the step wasn't taken");
+    }
+
+    /// Checks one NCMD as Sparkplug has the host send it, delivered to a
+    /// subscriber at QoS 1: at QoS 0 (tck-id-payloads-ncmd-qos), with a
+    /// timestamp no earlier than `sent_after` and no later than now
+    /// (tck-id-payloads-ncmd-timestamp), and no datatypes
+    /// (tck-id-payloads-metric-datatype-not-req). Returns its payload.
+    fn assert_an_ncmd(publish: &governor_mqtt::packet::Publish, sent_after: u64) -> Payload {
+        assert_eq!(publish.qos, QoS::AtMostOnce, "on {}", publish.topic);
+        let payload = Payload::decode(&publish.payload).unwrap();
+        let timestamp = payload.timestamp.expect("an NCMD with no timestamp");
+        assert!(
+            (sent_after..=unix_ms()).contains(&timestamp),
+            "{timestamp} isn't when it was sent"
+        );
+        assert!(
+            payload.metrics.iter().all(|m| m.datatype.is_none()),
+            "{payload:?}"
+        );
+        payload
+    }
+
+    #[tokio::test]
+    async fn the_hosts_leases_and_acks_go_at_qos_0_with_when_they_were_sent() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        // A listener on the site's NCMD at QoS 1, so a command published
+        // at QoS 1 would come at QoS 1.
+        let (listener, mut ncmds) = watch_topic(&bench, "spBv1.0/bench/NCMD/bench-1").await;
+        let sent_after = unix_ms();
+        let _host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        site.send(1, false).await;
+        site.until(|action| matches!(action, Action::Ack { .. }).then_some(()))
+            .await;
+        let (mut leases, mut acks) = (0, 0);
+        while leases == 0 || acks == 0 {
+            let event = tokio::time::timeout(NEVER, ncmds.recv())
+                .await
+                .expect("no NCMD in time")
+                .expect("the listener's connection ended");
+            if let MqttEvent::Message(publish) = event {
+                let payload = assert_an_ncmd(&publish, sent_after);
+                match metrics::commands(&payload).as_slice() {
+                    [metrics::Command::Lease(_)] => leases += 1,
+                    [metrics::Command::Ack { .. }] => acks += 1,
+                    other => panic!("not a lease or an ack: {other:?}"),
+                }
+            }
+        }
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn the_host_says_it_is_online_again_when_its_state_is_made_offline() {
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let _host = bench.host(60_000, offers.subscribe());
+        let mut site = bench.site(None).await;
+        site.lease().await;
+        let (watcher, mut states) = watch_state(&bench).await;
+        let online = next_state(&mut states).await;
+        assert!(online.online);
+        // Another client says the host is offline, retained, as a will
+        // left over from an earlier connection would.
+        let offline = State {
+            online: false,
+            timestamp: online.timestamp,
+        };
+        watcher
+            .publish(
+                "spBv1.0/STATE/host",
+                &offline.encode(),
+                QoS::AtLeastOnce,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_state(&mut states).await, offline);
+        // The host answers in its own name, with its will's timestamp.
+        assert_eq!(next_state(&mut states).await, online);
+        let (_late, mut late) = watch_state(&bench).await;
+        assert_eq!(next_state(&mut late).await, online, "retained, online");
     }
 
     fn sample(sequence: u64) -> Sample {
@@ -1460,16 +1633,31 @@ mod tests {
 
     /// A watcher of the host's STATE: its retained value, then each change.
     async fn watch_state(bench: &Bench) -> (Handle, mpsc::UnboundedReceiver<MqttEvent>) {
+        watch_topic(bench, "spBv1.0/STATE/host").await
+    }
+
+    /// A bare client subscribed to `topic` at QoS 1, under a client id of
+    /// its own.
+    async fn watch_topic(
+        bench: &Bench,
+        topic: &str,
+    ) -> (Handle, mpsc::UnboundedReceiver<MqttEvent>) {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
         let stream = tls::connect(bench.address, "127.0.0.1", bench.tls("bench-1"))
             .await
             .unwrap();
+        let client = format!("watcher-{}", COUNT.fetch_add(1, Ordering::Relaxed));
         let (handle, mut events) =
-            connection::spawn(MqttConfig::new("watcher"), stream, mqtt_clock()).unwrap();
+            connection::spawn(MqttConfig::new(&client), stream, mqtt_clock()).unwrap();
         assert!(matches!(events.recv().await, Some(MqttEvent::Connected)));
         handle
-            .subscribe(&[("spBv1.0/STATE/host", QoS::AtLeastOnce)])
+            .subscribe(&[(topic, QoS::AtLeastOnce)])
             .await
             .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(MqttEvent::Subscribed { .. })
+        ));
         (handle, events)
     }
 
@@ -1604,12 +1792,15 @@ mod tests {
         theirs.write_all(&connack).await.unwrap();
 
         // First the subscription to the group's births, data and deaths
-        // (tck-id-message-flow-phid-sparkplug-subscription), and only
-        // then the online STATE.
+        // (tck-id-message-flow-phid-sparkplug-subscription) and to its own
+        // STATE (tck-id-payloads-state-subscribe), and only then the
+        // online STATE.
         match next(&mut theirs).await {
             Packet::Subscribe { filters, .. } => {
                 let filters: Vec<_> = filters.into_iter().map(|(f, _)| f).collect();
-                assert_eq!(filters, Nodes::new(id("bench")).subscriptions());
+                let mut expected = Nodes::new(id("bench")).subscriptions().to_vec();
+                expected.push("spBv1.0/STATE/host".to_string());
+                assert_eq!(filters, expected);
             }
             other => panic!("before subscribing: {other:?}"),
         }

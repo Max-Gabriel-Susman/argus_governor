@@ -675,14 +675,18 @@ mod tests {
     #[test]
     fn a_whole_lease_in_an_ncmd_reaches_the_controller() {
         let mut session = born();
-        let actions = receive(&mut session, NCMD, &metrics::lease_command(&LEASE).encode());
+        let actions = receive(
+            &mut session,
+            NCMD,
+            &metrics::lease_command(NOW, &LEASE).encode(),
+        );
         assert_eq!(actions, [Action::Lease(LEASE)]);
     }
 
     #[test]
     fn part_of_a_lease_reaches_nothing() {
         let mut session = born();
-        let mut payload = metrics::lease_command(&LEASE);
+        let mut payload = metrics::lease_command(NOW, &LEASE);
         payload.metrics.pop();
         let actions = receive(&mut session, NCMD, &payload.encode());
         assert_eq!(
@@ -747,7 +751,11 @@ mod tests {
         let mut session = Session::new(config(true), 0);
         session.handle(NOW, Event::Connect);
         session.handle(NOW, Event::Connected);
-        for payload in [metrics::lease_command(&LEASE).encode(), ack(1), rebirth()] {
+        for payload in [
+            metrics::lease_command(NOW, &LEASE).encode(),
+            ack(1),
+            rebirth(),
+        ] {
             assert_eq!(
                 receive(&mut session, NCMD, &payload),
                 [Action::Refused(Refused::NotBorn)]

@@ -685,7 +685,7 @@ mod tests {
             setpoint_var: -1500,
             duration_ms: 6000,
         };
-        host.command(metrics::lease_command(&lease)).await;
+        host.command(metrics::lease_command(now_ms(), &lease)).await;
         let received = tokio::time::timeout(NEVER, site.leases.recv())
             .await
             .expect("no lease reached the control loop")
@@ -698,7 +698,7 @@ mod tests {
         assert_eq!(received.lease.duration, Duration::from_secs(6));
 
         assert_eq!(site.backlog.borrow().waiting, 2);
-        host.command(metrics::ack_command(2)).await;
+        host.command(metrics::ack_command(now_ms(), 2)).await;
         tokio::time::timeout(NEVER, site.backlog.wait_for(|b| b.waiting == 0))
             .await
             .expect("the ack never emptied the store")
@@ -739,7 +739,7 @@ mod tests {
         // what's retained before anything published after the SUBACK, so
         // the first thing this one hears must be the marker.
         let mut late = bench.listener("late-host").await;
-        late.command(metrics::ack_command(1)).await;
+        late.command(metrics::ack_command(now_ms(), 1)).await;
         loop {
             if let MqttEvent::Message(publish) = late.event().await {
                 assert_eq!(publish.topic, NCMD, "{publish:?}");
@@ -784,10 +784,10 @@ mod tests {
             setpoint_var: 0,
             duration_ms: 6000,
         };
-        let mut command = metrics::ack_command(1);
+        let mut command = metrics::ack_command(now_ms(), 1);
         command
             .metrics
-            .extend(metrics::lease_command(&lease).metrics);
+            .extend(metrics::lease_command(now_ms(), &lease).metrics);
         host.command(command).await;
         let received = tokio::time::timeout(NEVER, site.leases.recv())
             .await

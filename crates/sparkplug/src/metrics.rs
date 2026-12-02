@@ -518,9 +518,12 @@ pub fn commands(payload: &Payload) -> Vec<Command> {
     out
 }
 
-/// The NCMD a host sends for a lease: its six metrics by name, with their
-/// datatypes. For the stand-in host and the tests.
-pub fn lease_command(lease: &Lease) -> Payload {
+/// The NCMD a host sends for a lease: its six metrics by name, without
+/// datatypes, which an NCMD needn't carry since the NBIRTH declared them
+/// (tck-id-payloads-metric-datatype-not-req), and the payload stamped with
+/// when it was sent (tck-id-payloads-ncmd-timestamp). For the stand-in host
+/// and the tests.
+pub fn lease_command(timestamp_ms: u64, lease: &Lease) -> Payload {
     let values = [
         uint16(lease.issuer),
         Value::Long(lease.boot_nonce),
@@ -530,13 +533,12 @@ pub fn lease_command(lease: &Lease) -> Payload {
         Value::Int(lease.duration_ms),
     ];
     Payload {
-        timestamp: None,
+        timestamp: Some(timestamp_ms),
         metrics: Name::LEASE
             .into_iter()
             .zip(values)
             .map(|(name, value)| Metric {
                 name: Some(name.as_str().to_owned()),
-                datatype: Some(name.datatype() as u32),
                 value: Some(value),
                 ..Metric::default()
             })
@@ -546,14 +548,13 @@ pub fn lease_command(lease: &Lease) -> Payload {
 }
 
 /// The NCMD a host sends to acknowledge every record through `through`:
-/// `Telemetry/Ack` by name, with its datatype. For the stand-in host and
-/// the tests.
-pub fn ack_command(through: u64) -> Payload {
+/// `Telemetry/Ack` by name, stamped as [`lease_command`] is. For the
+/// stand-in host and the tests.
+pub fn ack_command(timestamp_ms: u64, through: u64) -> Payload {
     Payload {
-        timestamp: None,
+        timestamp: Some(timestamp_ms),
         metrics: vec![Metric {
             name: Some(Name::Ack.as_str().to_owned()),
-            datatype: Some(Name::Ack.datatype() as u32),
             value: Some(Value::Long(through)),
             ..Metric::default()
         }],
@@ -562,14 +563,13 @@ pub fn ack_command(through: u64) -> Payload {
 }
 
 /// The NCMD a host sends to ask for a new NBIRTH: `Node Control/Rebirth`
-/// written true, by name, with its datatype. For the stand-in host and the
-/// tests.
-pub fn rebirth_command() -> Payload {
+/// written true, by name, stamped as [`lease_command`] is. For the stand-in
+/// host and the tests.
+pub fn rebirth_command(timestamp_ms: u64) -> Payload {
     Payload {
-        timestamp: None,
+        timestamp: Some(timestamp_ms),
         metrics: vec![Metric {
             name: Some(Name::Rebirth.as_str().to_owned()),
-            datatype: Some(Name::Rebirth.datatype() as u32),
             value: Some(Value::Boolean(true)),
             ..Metric::default()
         }],
@@ -652,6 +652,9 @@ pub fn read_data(payload: &Payload) -> Option<Telemetry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When the host sent a command.
+    const SENT_MS: u64 = 1_764_500_001_000;
 
     const LEASE: Lease = Lease {
         issuer: 7,
@@ -819,23 +822,35 @@ mod tests {
 
     #[test]
     fn an_ack_command_reads_as_an_ack() {
-        let bytes = ack_command(12_345_678_901).encode();
+        let bytes = ack_command(SENT_MS, 12_345_678_901).encode();
         let payload = Payload::decode(&bytes).unwrap();
         assert_eq!(commands(&payload), [Command::Ack(12_345_678_901)]);
         assert_eq!(payload.metrics[0].name.as_deref(), Some("Telemetry/Ack"));
-        assert_eq!(payload.metrics[0].datatype, Some(8));
     }
 
     #[test]
     fn a_rebirth_command_reads_as_a_rebirth() {
-        let bytes = rebirth_command().encode();
+        let bytes = rebirth_command(SENT_MS).encode();
         let payload = Payload::decode(&bytes).unwrap();
         assert_eq!(commands(&payload), [Command::Rebirth]);
         assert_eq!(
             payload.metrics[0].name.as_deref(),
             Some("Node Control/Rebirth")
         );
-        assert_eq!(payload.metrics[0].datatype, Some(11));
+    }
+
+    #[test]
+    fn a_hosts_commands_carry_when_they_were_sent_and_no_datatypes() {
+        for payload in [
+            lease_command(SENT_MS, &LEASE),
+            ack_command(SENT_MS, 1),
+            rebirth_command(SENT_MS),
+        ] {
+            let payload = Payload::decode(&payload.encode()).unwrap();
+            assert_eq!(payload.timestamp, Some(SENT_MS));
+            assert!(payload.metrics.iter().all(|m| m.datatype.is_none()));
+            assert!(payload.metrics.iter().all(|m| m.name.is_some()));
+        }
     }
 
     #[test]
@@ -1056,7 +1071,10 @@ mod tests {
 
     #[test]
     fn a_whole_lease_in_one_command_is_a_lease() {
-        assert_eq!(commands(&lease_command(&LEASE)), [Command::Lease(LEASE)]);
+        assert_eq!(
+            commands(&lease_command(SENT_MS, &LEASE)),
+            [Command::Lease(LEASE)]
+        );
         let extremes = Lease {
             issuer: u16::MAX,
             boot_nonce: u64::MAX,
@@ -1066,14 +1084,14 @@ mod tests {
             duration_ms: u32::MAX,
         };
         assert_eq!(
-            commands(&lease_command(&extremes)),
+            commands(&lease_command(SENT_MS, &extremes)),
             [Command::Lease(extremes)]
         );
     }
 
     #[test]
     fn a_lease_may_come_by_alias_in_any_order_without_datatypes() {
-        let mut payload = lease_command(&LEASE);
+        let mut payload = lease_command(SENT_MS, &LEASE);
         payload.metrics.reverse();
         for metric in &mut payload.metrics {
             let name = Name::of(metric).unwrap();
@@ -1087,7 +1105,7 @@ mod tests {
     #[test]
     fn part_of_a_lease_is_never_applied() {
         for drop in 0..6 {
-            let mut payload = lease_command(&LEASE);
+            let mut payload = lease_command(SENT_MS, &LEASE);
             payload.metrics.remove(drop);
             assert_eq!(
                 commands(&payload),
@@ -1097,7 +1115,7 @@ mod tests {
             );
         }
         let only = Payload {
-            metrics: vec![lease_command(&LEASE).metrics[3].clone()],
+            metrics: vec![lease_command(SENT_MS, &LEASE).metrics[3].clone()],
             ..Payload::default()
         };
         let [Command::Refused(Refusal::IncompleteLease { missing })] = &commands(&only)[..] else {
@@ -1122,7 +1140,7 @@ mod tests {
             (5, |m| m.alias = Some(99)), // name and alias disagree
         ];
         for (n, spoil) in spoil {
-            let mut payload = lease_command(&LEASE);
+            let mut payload = lease_command(SENT_MS, &LEASE);
             spoil(&mut payload.metrics[n]);
             let result = commands(&payload);
             assert!(!result.is_empty());
@@ -1135,7 +1153,7 @@ mod tests {
 
     #[test]
     fn a_lease_metric_given_twice_is_refused() {
-        let mut payload = lease_command(&LEASE);
+        let mut payload = lease_command(SENT_MS, &LEASE);
         let again = payload.metrics[2].clone();
         payload.metrics.push(again);
         assert_eq!(
@@ -1152,7 +1170,9 @@ mod tests {
             metrics: vec![by_name("Telemetry/Ack", Value::Long(55))],
             ..Payload::default()
         };
-        payload.metrics.extend(lease_command(&LEASE).metrics);
+        payload
+            .metrics
+            .extend(lease_command(SENT_MS, &LEASE).metrics);
         payload
             .metrics
             .push(by_name("Node Control/Rebirth", Value::Boolean(true)));

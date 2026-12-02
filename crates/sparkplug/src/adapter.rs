@@ -385,7 +385,7 @@ mod tests {
     }
 
     fn rebirth() -> Vec<u8> {
-        metrics::rebirth_command().encode()
+        metrics::rebirth_command(NOW).encode()
     }
 
     /// The published messages' topics and decoded payloads.

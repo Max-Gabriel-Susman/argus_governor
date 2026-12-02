@@ -9,7 +9,8 @@
 //! | born | an NDATA with the next seq | `Data`, if it holds a record | born, the next seq one up |
 //! | born | an NDATA with another seq | `Rebirth` (out of order) | not born, a rebirth asked for |
 //! | not born, nothing asked | an NDATA | `Rebirth` (not born) | not born, a rebirth asked for |
-//! | not born, a rebirth asked for | an NDATA | ignored | unchanged |
+//! | not born, a rebirth asked for under 5 s ago | an NDATA | ignored | unchanged |
+//! | not born, a rebirth asked for 5 s ago or more | an NDATA | `Rebirth` (not born) | not born, a rebirth asked for again |
 //! | born | an NDEATH with the NBIRTH's bdSeq | `Death` | not born |
 //! | any | an NDEATH with another bdSeq, or none | ignored | unchanged |
 //!
@@ -34,9 +35,13 @@
 //!   one is set. The node's unacknowledged records come again after that
 //!   birth, so nothing is lost by dropping the message that showed the gap.
 //! - An NDATA from a node that isn't born (one born before the host was
-//!   listening, say) also gets a rebirth request. Only one is asked for until
-//!   the node is born again, so a node that keeps sending isn't answered
-//!   with a request per message.
+//!   listening, say) also gets a rebirth request. Then no other is asked for
+//!   for [`REBIRTH_RETRY_MS`], so a node that keeps sending isn't answered
+//!   with a request per message; after that, the next NDATA asks again. The
+//!   host sends its NCMDs at QoS 0, as Sparkplug says
+//!   (tck-id-payloads-ncmd-qos), so a request can be lost, and asking only
+//!   once would leave the node unborn for good. The time comes from the
+//!   caller ([`Nodes::heard_at`]); [`Nodes::heard`] never asks twice.
 //! - An NDEATH ends the birth with the same bdSeq, and only that one
 //!   (tck-id-topics-ndeath-payload, tck-id-payloads-ndeath-bdseq): a will
 //!   from an older connection, published late, leaves the newer birth alone.
@@ -64,12 +69,16 @@
 //!
 //! Its other rows are the table's above.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::codec::{DecodeError, Payload};
 use crate::input;
 use crate::metrics::{self, Birth, Telemetry};
 use crate::topic::{Id, Kind, Topic};
+
+/// How long the host waits after asking a node for a new NBIRTH before it
+/// asks again, if the node's messages still come unborn.
+pub const REBIRTH_RETRY_MS: u64 = 5_000;
 
 /// What the host made of one message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,8 +159,9 @@ struct Born {
 pub struct Nodes {
     group: Id,
     born: HashMap<Id, Born>,
-    /// Nodes that aren't born and have been asked for a new NBIRTH.
-    asked: HashSet<Id>,
+    /// Nodes that aren't born and have been asked for a new NBIRTH, with
+    /// when they were last asked.
+    asked: HashMap<Id, u64>,
     /// The decoder adapter's node, if the host takes its steps, and what it
     /// has taken from it.
     input: Option<(Id, input::Steps)>,
@@ -167,7 +177,7 @@ impl Nodes {
         Self {
             group,
             born: HashMap::new(),
-            asked: HashSet::new(),
+            asked: HashMap::new(),
             input: None,
         }
     }
@@ -221,8 +231,17 @@ impl Nodes {
         self.asked.clear();
     }
 
-    /// Reads one message the broker delivered.
+    /// Reads one message the broker delivered, with no clock: a node that
+    /// isn't born is asked for a new NBIRTH once, and never again until
+    /// it's born. [`Nodes::heard_at`] asks again.
     pub fn heard(&mut self, topic: &str, payload: &[u8]) -> Heard {
+        self.heard_at(0, topic, payload)
+    }
+
+    /// Reads one message the broker delivered at `now_ms`, on any clock
+    /// that only goes forward: a node still unborn [`REBIRTH_RETRY_MS`]
+    /// after it was asked for a new NBIRTH is asked again.
+    pub fn heard_at(&mut self, now_ms: u64, topic: &str, payload: &[u8]) -> Heard {
         let (kind, node) = match Topic::parse(topic) {
             Some(Topic::Node {
                 group,
@@ -237,7 +256,7 @@ impl Nodes {
         };
         match kind {
             Kind::NBirth => self.birth(node, &payload),
-            Kind::NData => self.data(node, &payload),
+            Kind::NData => self.data(now_ms, node, &payload),
             _ => self.death(node, &payload),
         }
     }
@@ -277,12 +296,17 @@ impl Nodes {
         heard
     }
 
-    fn data(&mut self, node: Id, payload: &Payload) -> Heard {
+    fn data(&mut self, now_ms: u64, node: Id, payload: &Payload) -> Heard {
         let Some(got) = seq(payload) else {
             return Heard::Ignored(Ignored::NoSeq(node));
         };
         let Some(born) = self.born.get_mut(&node) else {
-            if self.asked.insert(node.clone()) {
+            let due = match self.asked.get(&node) {
+                None => true,
+                Some(&asked) => now_ms.saturating_sub(asked) >= REBIRTH_RETRY_MS,
+            };
+            if due {
+                self.asked.insert(node.clone(), now_ms);
                 return Heard::Rebirth {
                     node,
                     why: Lost::NotBorn,
@@ -296,7 +320,7 @@ impl Nodes {
                 next_seq: expected,
             } = *born;
             self.born.remove(&node);
-            self.asked.insert(node.clone());
+            self.asked.insert(node.clone(), now_ms);
             // The adapter's birth ends with it, so its step isn't taken.
             if let Some(steps) = self.steps(&node) {
                 steps.death(bd_seq);
@@ -539,6 +563,30 @@ mod tests {
             nodes.heard(&topic("NDATA", "bench-2"), &data(6, 2)),
             Heard::Rebirth { .. }
         ));
+    }
+
+    #[test]
+    fn a_node_still_unborn_is_asked_again_once_the_retry_time_has_passed() {
+        const RETRY: u64 = REBIRTH_RETRY_MS;
+        let ndata = topic("NDATA", "bench-1");
+        // Whether an NDATA with `seq` at `now_ms` brings a rebirth request.
+        let asks = |nodes: &mut Nodes, now_ms: u64, seq: u8| {
+            let heard = nodes.heard_at(now_ms, &ndata, &data(seq, u64::from(seq)));
+            matches!(heard, Heard::Rebirth { .. })
+        };
+        let mut nodes = nodes();
+        assert!(asks(&mut nodes, 1_000, 5));
+        assert!(!asks(&mut nodes, 1_000 + RETRY - 1, 6));
+        // The request may have been lost: ask again, then wait as long again.
+        assert!(asks(&mut nodes, 1_000 + RETRY, 7));
+        assert!(!asks(&mut nodes, 1_000 + RETRY + 1, 8));
+        assert!(asks(&mut nodes, 1_000 + 2 * RETRY, 9));
+        // A node out of order is timed from when it was asked, too.
+        let mut nodes = self::nodes();
+        born(&mut nodes, "bench-1", 0, 0);
+        assert!(asks(&mut nodes, 1_000, 9));
+        assert!(!asks(&mut nodes, 2_000, 10));
+        assert!(asks(&mut nodes, 1_000 + RETRY, 11));
     }
 
     #[test]

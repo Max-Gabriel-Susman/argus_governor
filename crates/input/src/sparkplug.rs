@@ -793,7 +793,7 @@ mod tests {
         host.handle
             .publish(
                 NCMD,
-                &metrics::rebirth_command().encode(),
+                &metrics::rebirth_command(now_ms()).encode(),
                 MqttQoS::AtLeastOnce,
                 false,
             )
