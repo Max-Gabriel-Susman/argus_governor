@@ -5,8 +5,12 @@
 //! then sends telemetry by alias alone, without the datatype, as Sparkplug
 //! 3.0 recommends. An NCMD may name a metric or give its alias, and may leave
 //! its datatype out; if it gives one, it must be the metric's. Every reader
-//! here finds a metric by [`Metric::refers_to`]'s rule, so a name and an
-//! alias that disagree are neither metric.
+//! here but one finds a metric by [`Metric::refers_to`]'s rule, so a name
+//! and an alias that disagree are neither metric. The exception is
+//! [`read_bd_seq`], which goes by the name `bdSeq` alone and takes it
+//! whatever alias it carries: a host reads an NDEATH without the NBIRTH's
+//! aliases in mind, so it has no alias to hold one against, and reads an
+//! NBIRTH's `bdSeq` the same way so that a birth and its death match.
 //!
 //! | Metric | Alias | Datatype | Written by the host |
 //! | --- | --- | --- | --- |
@@ -263,8 +267,10 @@ pub(crate) fn bd_seq_metric(bd_seq: u8) -> Metric {
     declared(Name::BdSeq, Some(Value::Long(u64::from(bd_seq))))
 }
 
-/// Reads the `bdSeq` of an NBIRTH or an NDEATH, by name. For the hosts and
-/// the tests. None if it's missing, null, in the wrong field or above 255.
+/// Reads the `bdSeq` of an NBIRTH or an NDEATH, by name alone, whatever
+/// alias it gives: the one reader that doesn't use [`Metric::refers_to`]
+/// (see the module doc). For the hosts and the tests. None if it's missing,
+/// null, in the wrong field or above 255.
 pub fn read_bd_seq(payload: &Payload) -> Option<u8> {
     let metric = payload
         .metrics
@@ -897,6 +903,20 @@ mod tests {
         ];
         for payload in spoiled {
             assert_eq!(read_bd_seq(&payload), None, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn a_bdseq_is_read_by_its_name_whatever_alias_it_gives() {
+        for alias in [0, 1, 7] {
+            let payload = Payload {
+                metrics: vec![Metric {
+                    alias: Some(alias),
+                    ..by_name("bdSeq", Value::Long(3))
+                }],
+                ..Payload::default()
+            };
+            assert_eq!(read_bd_seq(&payload), Some(3), "alias {alias}");
         }
     }
 
