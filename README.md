@@ -40,6 +40,8 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
+| 5 to 7 Control on the node | The core on bare-metal Embassy with Modbus RTU to the gateway and the field (5), the kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md), with the UEFI handoff that comes first and milestone 5's RTU checklist. Nothing in it is built |
+| DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
 
 Next: the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
 
@@ -178,6 +180,7 @@ argus_governor/
 │   └── test_front_end.py       its tests, with small models made in the test and no ROS
 ├── docs/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
+│   ├── dnp3.md                 DNP3: how store-and-forward would map onto it, planned, no code
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
 │   ├── inventory/
@@ -186,6 +189,7 @@ argus_governor/
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip, planned
 │   ├── remote-access.md        remote access and the threat model: the specification, planned
+│   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist, planned
 │   └── sparkplug.md            Sparkplug B: the topics, birth and death, the session rules, the metrics
 ├── scada/                      Ignition and its broker, for the bench, brought up by hand
 │   ├── compose.yaml            Ignition Maker Edition and Mosquitto, on 127.0.0.1 only
@@ -935,6 +939,8 @@ The host CPU lacks one of the model's features, SHA-NI on older Intel CPUs for e
 Check that the cable is a null-modem one, that the adapter is `/dev/ttyUSB0` (`ls /dev/ttyUSB*`), that the terminal is at 115200 8N1, and that setup has console redirection on COM1 and COM1 in RS-232 mode.
 
 ## Later
+
+[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7 and the boot work before them. The pieces, in short:
 
 - The rest of the hardware inventory: the ACPI tables and a PCI scan (H1.2 and H1.3).
 - The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE. Then `cargo xtask usb` and `cargo xtask console`, and PXE from the dev box over a direct cable to one I210 port.
