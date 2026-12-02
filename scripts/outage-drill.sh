@@ -165,11 +165,13 @@ bound_ms=$((duration_ms + setpoint_w * 1000 / ramp_w_per_s + sample_ms))
 var_bound_ms=$((duration_ms + setpoint_var * 1000 / ramp_w_per_s + sample_ms))
 # The simulated battery's own numbers, passed to it below: its heartbeat
 # timeout and its ramp rate, in W a second and var a second. Check 3's bounds
-# are worked out from them, counted from the last beat.
+# are worked out from them, counted from the last beat, and rounded up to a
+# whole millisecond: an output off the ramp's grid reaches 0 part way through
+# a millisecond, and a bound cut short of that could fail a correct battery.
 battery_timeout_ms=2000
 battery_ramp_w_per_s=2000
-battery_bound_ms=$((battery_timeout_ms + setpoint_w * 1000 / battery_ramp_w_per_s))
-battery_var_bound_ms=$((battery_timeout_ms + setpoint_var * 1000 / battery_ramp_w_per_s))
+battery_bound_ms=$((battery_timeout_ms + (setpoint_w * 1000 + battery_ramp_w_per_s - 1) / battery_ramp_w_per_s))
+battery_var_bound_ms=$((battery_timeout_ms + (setpoint_var * 1000 + battery_ramp_w_per_s - 1) / battery_ramp_w_per_s))
 
 # A status line at full output, real and reactive, with at most one sample
 # waiting: the one taken that second.
