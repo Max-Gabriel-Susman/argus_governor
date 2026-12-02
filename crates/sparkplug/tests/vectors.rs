@@ -80,10 +80,20 @@ fn the_birth_matches() {
         boot_nonce: 0xFEED_FACE_CAFE_0042,
         last_lease_sequence: Some(41),
         acked: Some(77),
+        stream: 9,
     };
     let payload = metrics::birth(NOW, 4, 0, &site);
-    both_ways("birth_bdseq_4_acked_77_lease_41", &payload);
     assert_eq!(metrics::read_birth(&payload), Some(site));
+    // The vector was made before the NBIRTH declared
+    // `Telemetry/ack_stream`, and hasn't been made again: everything else
+    // in the birth must match it. The metric left out is a UInt64 with a
+    // name, an alias and a value, like `Telemetry/Ack` beside it.
+    let mut without = payload.clone();
+    without
+        .metrics
+        .retain(|m| m.name.as_deref() != Some(metrics::Name::AckStream.as_str()));
+    assert_eq!(without.metrics.len(), payload.metrics.len() - 1);
+    both_ways("birth_bdseq_4_acked_77_lease_41", &without);
 }
 
 #[test]
@@ -152,12 +162,19 @@ fn a_lease_command_matches_and_reads_as_the_lease() {
 }
 
 #[test]
-fn a_hosts_rebirth_and_ack_read_as_commands() {
+fn a_hosts_rebirth_reads_as_a_command_and_an_ack_without_its_stream_is_refused() {
     let payload = Payload::decode(&vector("rebirth_and_ack_command")).unwrap();
     assert_eq!((payload.timestamp, payload.seq), (Some(NOW), Some(3)));
+    // The vector's ack is `Telemetry/Ack` alone, by alias, as a host sent
+    // it before an ack named its stream.
     assert_eq!(
         metrics::commands(&payload),
-        [Command::Rebirth, Command::Ack(12345)]
+        [
+            Command::Rebirth,
+            Command::Refused(metrics::Refusal::IncompleteAck {
+                missing: metrics::Name::AckStream
+            })
+        ]
     );
     assert_eq!(payload.encode(), vector("rebirth_and_ack_command"));
 }

@@ -67,7 +67,12 @@ def bits32(value):
 
 
 # The site's metrics, as in crates/sparkplug/src/metrics.rs: name, alias
-# (None for bdSeq) and datatype, in the NBIRTH's order.
+# (None for bdSeq) and datatype, in the NBIRTH's order. The NBIRTH now
+# declares Telemetry/ack_stream (alias 5, UInt64) after Telemetry/Ack, and
+# a host's ack carries it. payloads.txt was made before that and hasn't
+# been made again, so this list and the vectors leave it out, and
+# tests/vectors.rs compares the birth vector with the birth less that
+# metric.
 METRICS = [
     ("bdSeq", None, INT64),
     ("Node Control/Rebirth", 1, BOOLEAN),

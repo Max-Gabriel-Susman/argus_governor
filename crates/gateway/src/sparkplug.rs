@@ -525,6 +525,7 @@ mod tests {
                         edge_node: Id::new("bench-1").unwrap(),
                         primary_host: Some(Id::new("host").unwrap()),
                         boot_nonce: NONCE,
+                        stream: store.stream(),
                     },
                     0,
                 ),
@@ -698,7 +699,8 @@ mod tests {
         assert_eq!(received.lease.duration, Duration::from_secs(6));
 
         assert_eq!(site.backlog.borrow().waiting, 2);
-        host.command(metrics::ack_command(now_ms(), 2)).await;
+        host.command(metrics::ack_command(now_ms(), STREAM, 2))
+            .await;
         tokio::time::timeout(NEVER, site.backlog.wait_for(|b| b.waiting == 0))
             .await
             .expect("the ack never emptied the store")
@@ -712,6 +714,34 @@ mod tests {
             .await
             .expect("the uplink didn't end")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ack_for_another_stream_deletes_nothing_and_the_birth_names_the_stores() {
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let site = bench.site(2);
+        let birth = host.expect("NBIRTH").await;
+        let read = metrics::read_birth(&birth).expect("a birth the host can read");
+        assert_eq!(read.stream, STREAM);
+        host.expect("NDATA").await;
+        host.expect("NDATA").await;
+
+        // An ack meant for the stream of a store the site no longer has,
+        // through more than this store holds, then a marker: an ack of this
+        // stream through 1, in an NCMD of its own. Once the marker's delete
+        // shows, the first NCMD has been read, and it deleted nothing.
+        host.command(metrics::ack_command(now_ms(), STREAM + 1, 2))
+            .await;
+        host.command(metrics::ack_command(now_ms(), STREAM, 1))
+            .await;
+        let mut backlog = site.backlog.clone();
+        let waiting = tokio::time::timeout(NEVER, backlog.wait_for(|b| b.waiting < 2))
+            .await
+            .expect("the ack of this stream never reached the store")
+            .unwrap()
+            .waiting;
+        assert_eq!(waiting, 1, "the other stream's ack deleted a record");
     }
 
     #[tokio::test]
@@ -739,7 +769,8 @@ mod tests {
         // what's retained before anything published after the SUBACK, so
         // the first thing this one hears must be the marker.
         let mut late = bench.listener("late-host").await;
-        late.command(metrics::ack_command(now_ms(), 1)).await;
+        late.command(metrics::ack_command(now_ms(), STREAM, 1))
+            .await;
         loop {
             if let MqttEvent::Message(publish) = late.event().await {
                 assert_eq!(publish.topic, NCMD, "{publish:?}");
@@ -784,7 +815,7 @@ mod tests {
             setpoint_var: 0,
             duration_ms: 6000,
         };
-        let mut command = metrics::ack_command(now_ms(), 1);
+        let mut command = metrics::ack_command(now_ms(), STREAM, 1);
         command
             .metrics
             .extend(metrics::lease_command(now_ms(), &lease).metrics);

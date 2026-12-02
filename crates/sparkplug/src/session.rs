@@ -55,6 +55,9 @@ pub struct Config {
     pub primary_host: Option<Id>,
     /// The nonce this run drew at its start, for every NBIRTH.
     pub boot_nonce: u64,
+    /// The stream the store holds: every NBIRTH names it, and an
+    /// acknowledgment for any other is refused.
+    pub stream: u64,
 }
 
 /// MQTT's delivery levels, as far as Sparkplug uses them.
@@ -129,6 +132,9 @@ pub enum Refused {
     StaleState { timestamp: u64, newest: u64 },
     /// An NCMD before the NBIRTH, or after the host went offline.
     NotBorn,
+    /// An acknowledgment for a stream other than the store's, as from a
+    /// host that still has the store before this one in mind.
+    AckForAnotherStream { stream: u64 },
     /// Part of an NCMD.
     Command(Refusal),
 }
@@ -218,6 +224,7 @@ impl Session {
                     boot_nonce: self.config.boot_nonce,
                     last_lease_sequence: self.last_lease_sequence,
                     acked: self.acked,
+                    stream: self.config.stream,
                 },
             )
             .encode(),
@@ -345,9 +352,12 @@ impl Session {
         for command in metrics::commands(&payload) {
             match command {
                 Command::Lease(lease) => actions.push(Action::Lease(lease)),
-                Command::Ack(through) => {
+                Command::Ack { stream, through } if stream == self.config.stream => {
                     self.acked = self.acked.max(Some(through));
                     actions.push(Action::Ack { through });
+                }
+                Command::Ack { stream, .. } => {
+                    actions.push(Action::Refused(Refused::AckForAnotherStream { stream }));
                 }
                 Command::Rebirth => self.birth(now_ms, bd_seq, actions),
                 Command::Refused(refusal) => {
@@ -366,6 +376,7 @@ mod tests {
     use governor_uplink::Sample;
 
     const NOW: u64 = 1_764_500_000_000;
+    const STREAM: u64 = 1;
     const NCMD: &str = "spBv1.0/bench/NCMD/site-1";
     const STATE: &str = "spBv1.0/STATE/host-a";
     const LEASE: Lease = Lease {
@@ -383,12 +394,13 @@ mod tests {
             edge_node: Id::new("site-1").unwrap(),
             primary_host: primary.then(|| Id::new("host-a").unwrap()),
             boot_nonce: 99,
+            stream: STREAM,
         }
     }
 
     fn record(sequence: u64) -> Telemetry {
         Telemetry {
-            stream: 1,
+            stream: STREAM,
             sequence,
             historical: false,
             lost: 0,
@@ -424,11 +436,7 @@ mod tests {
     }
 
     fn ack(through: u64) -> Vec<u8> {
-        ncmd(vec![crate::codec::Metric {
-            name: Some("Telemetry/Ack".into()),
-            value: Some(Value::Long(through)),
-            ..Default::default()
-        }])
+        metrics::ack_command(NOW, STREAM, through).encode()
     }
 
     /// The published messages' topics and decoded payloads.
@@ -720,6 +728,21 @@ mod tests {
             .find(|m| m.name.as_deref() == Some("Telemetry/Ack"))
             .unwrap();
         assert_eq!(ack_metric.value, Some(Value::Long(40)));
+    }
+
+    #[test]
+    fn an_ack_for_another_stream_is_refused_and_the_next_nbirth_names_the_stores() {
+        let mut session = born();
+        let other = metrics::ack_command(NOW, STREAM + 1, 40).encode();
+        assert_eq!(
+            receive(&mut session, NCMD, &other),
+            [Action::Refused(Refused::AckForAnotherStream {
+                stream: STREAM + 1
+            })]
+        );
+        let actions = receive(&mut session, NCMD, &rebirth());
+        let birth = metrics::read_birth(&published(&actions)[0].1).unwrap();
+        assert_eq!((birth.stream, birth.acked), (STREAM, None), "nothing taken");
     }
 
     #[test]

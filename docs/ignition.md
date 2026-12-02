@@ -161,7 +161,7 @@ These are the points the files depend on that couldn't be checked without Igniti
 
 ## Not done yet
 
-- `Telemetry/Ack`. Ignition doesn't acknowledge the site's telemetry, so the gateway keeps every record in its store and, once that's full, refuses new ones and counts them as dropped. The stand-in host acknowledges the highest sequence it has stored in order, once a second. Doing the same from Ignition depends on how MQTT Engine hands over the records the site sends with `is_historical`, its replays and an outage's backlog (to the historian, or as tag changes), which needs checking on the bench first.
+- `Telemetry/Ack`. Ignition doesn't acknowledge the site's telemetry, so the gateway keeps every record in its store and, once that's full, refuses new ones and counts them as dropped. The stand-in host acknowledges the highest sequence it has stored in order, once a second. Doing the same from Ignition depends on how MQTT Engine hands over the records the site sends with `is_historical`, its replays and an outage's backlog (to the historian, or as tag changes), which needs checking on the bench first. When it does acknowledge, it writes `Telemetry/ack_stream` in the same NCMD as `Telemetry/Ack`, with the stream from the site's latest NBIRTH: the site refuses an acknowledgment without it, and deletes nothing for one that names another stream.
 - An export of the Ignition project (the tags, the view and the alarms). It comes after the Designer work, from the running gateway.
 
 ## What it isn't

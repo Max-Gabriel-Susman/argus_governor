@@ -386,6 +386,7 @@ mod tests {
         boot_nonce: 77,
         last_lease_sequence: Some(4),
         acked: None,
+        stream: 3,
     };
 
     fn birth(bd_seq: u8, seq: u8) -> Vec<u8> {

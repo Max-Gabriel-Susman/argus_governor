@@ -54,6 +54,8 @@ const MAX_EVENTS: usize = 120;
 const NOW: u64 = 1_764_500_000_000;
 const NCMD: &str = "spBv1.0/bench/NCMD/site-1";
 const STATE_TOPIC: &str = "spBv1.0/STATE/host-a";
+/// The stream the session's store holds.
+const STREAM: u64 = 7;
 
 fn config() -> ProptestConfig {
     ProptestConfig {
@@ -218,7 +220,7 @@ proptest! {
 
 // ---- The session ----
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Step {
     Connect,
     Connected,
@@ -234,7 +236,12 @@ enum Step {
         lease: Lease,
         present: u8,
     },
-    Ack(u64),
+    /// An acknowledgment through `through`, of `stream`, or with no
+    /// `Telemetry/ack_stream` at all when that's None.
+    Ack {
+        through: u64,
+        stream: Option<u64>,
+    },
     /// This many records in a row.
     Send(u16),
     Shutdown,
@@ -276,7 +283,13 @@ fn step() -> impl Strategy<Value = Step> {
         // A whole lease half the time.
         2 => (lease(), prop_oneof![Just(0b11_1111u8), 0u8..64])
             .prop_map(|(lease, present)| Step::Lease { lease, present }),
-        1 => any::<u64>().prop_map(Step::Ack),
+        // Mostly the store's stream, sometimes another or none.
+        1 => (any::<u64>(), prop_oneof![
+            4 => Just(Some(STREAM)),
+            1 => any::<u64>().prop_map(Some),
+            1 => Just(None),
+        ])
+            .prop_map(|(through, stream)| Step::Ack { through, stream }),
         6 => prop_oneof![1u16..4, 1u16..600].prop_map(Step::Send),
         1 => Just(Step::Shutdown),
         1 => (any::<bool>(), proptest::collection::vec(any::<u8>(), 0..12))
@@ -386,13 +399,15 @@ fn run(session: &mut Session, step: &Step, sent: &mut u64) -> Vec<Action> {
                 .collect();
             receive(session, NCMD, &ncmd(metrics))
         }
-        Step::Ack(through) => {
-            let ack = Metric {
-                alias: Some(2),
-                value: Some(Value::Long(*through)),
+        Step::Ack { through, stream } => {
+            let by_alias = |alias: u64, value: u64| Metric {
+                alias: Some(alias),
+                value: Some(Value::Long(value)),
                 ..Metric::default()
             };
-            receive(session, NCMD, &ncmd(vec![ack]))
+            let mut ack = vec![by_alias(2, *through)];
+            ack.extend(stream.map(|stream| by_alias(5, stream)));
+            receive(session, NCMD, &ncmd(ack))
         }
         Step::Send(n) => {
             let mut actions = Vec::new();
@@ -451,6 +466,7 @@ fn session_config(primary: bool) -> Config {
         edge_node: Id::new("site-1").unwrap(),
         primary_host: primary.then(|| Id::new("host-a").unwrap()),
         boot_nonce: 99,
+        stream: STREAM,
     }
 }
 
@@ -468,6 +484,8 @@ proptest! {
         let mut connection = Connection::default();
         let mut last_will: Option<u64> = None;
         let mut sent = 0;
+        // The highest acknowledgment of the store's stream taken so far.
+        let mut acked: Option<u64> = None;
         let mut accepted: Option<u32> = None;
         for step in &steps {
             let born_before = model.phase == Phase::Born;
@@ -517,6 +535,10 @@ proptest! {
                                 let birth = metrics::read_birth(&payload).expect("an NBIRTH the host can read");
                                 prop_assert_eq!(birth.boot_nonce, 99);
                                 prop_assert_eq!(birth.last_lease_sequence, accepted);
+                                // And the store's stream, with the highest
+                                // acknowledgment taken for it.
+                                prop_assert_eq!(birth.stream, STREAM);
+                                prop_assert_eq!(birth.acked, acked);
                                 connection.born = Some(bd_seq(&payload));
                                 connection.seq = Some(0);
                             }
@@ -544,12 +566,27 @@ proptest! {
                         prop_assert_eq!(*present, 0b11_1111);
                         prop_assert_eq!(applied, lease);
                     }
-                    Action::Ack { .. } => prop_assert!(born_before && matches!(step, Step::Ack(_))),
+                    Action::Ack { through } => {
+                        // Only from a born node's ack of the store's stream.
+                        prop_assert!(born_before);
+                        prop_assert_eq!(
+                            step,
+                            &Step::Ack { through: *through, stream: Some(STREAM) }
+                        );
+                    }
                     _ => {}
                 }
             }
             let leases = actions.iter().filter(|a| matches!(a, Action::Lease(_))).count();
             prop_assert_eq!(leases, usize::from(lease_expected), "leases from {:?}", step);
+            // A born node takes every ack of its store's stream, and refuses
+            // one of another stream or with no stream.
+            let acks = actions.iter().filter(|a| matches!(a, Action::Ack { .. })).count();
+            let ack_expected = born_before && matches!(step, Step::Ack { stream: Some(STREAM), .. });
+            prop_assert_eq!(acks, usize::from(ack_expected), "acks from {:?}", step);
+            if let (true, Step::Ack { through, .. }) = (ack_expected, step) {
+                acked = acked.max(Some(*through));
+            }
             // The controller takes every lease handed on, as the gateway
             // then tells the session.
             if let Some(Action::Lease(lease)) = actions.iter().find(|a| matches!(a, Action::Lease(_))) {
@@ -781,7 +818,7 @@ proptest! {
         messages in proptest::collection::vec(from_node(), 0..MAX_EVENTS * 2),
     ) {
         use governor_sparkplug::host::{Heard as Host, Ignored, Lost, Nodes};
-        let birth_of = metrics::Birth { boot_nonce: 77, last_lease_sequence: None, acked: None };
+        let birth_of = metrics::Birth { boot_nonce: 77, last_lease_sequence: None, acked: None, stream: 5 };
         let mut nodes = Nodes::new(Id::new("bench").unwrap());
         let mut known = [Known::Unknown; 3];
         // The seq each node would send next, and the record numbers sent.
@@ -928,7 +965,7 @@ proptest! {
         let adapter = Id::new("argus-input").unwrap();
         let mut nodes = Nodes::with_input(group.clone(), adapter.clone());
         let mut sites_only = Nodes::new(group);
-        let birth_of = metrics::Birth { boot_nonce: 77, last_lease_sequence: None, acked: None };
+        let birth_of = metrics::Birth { boot_nonce: 77, last_lease_sequence: None, acked: None, stream: 5 };
         let mut site_sending = 0u8;
         let mut sent = 0u64;
         // The model of the adapter: what the host knows of it, the run it

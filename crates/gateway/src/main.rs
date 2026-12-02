@@ -248,6 +248,7 @@ async fn main() -> ExitCode {
                         edge_node,
                         primary_host: Some(sparkplug.primary_host),
                         boot_nonce: boot_nonce.0,
+                        stream: store.stream(),
                     },
                     0,
                 ),

@@ -16,7 +16,8 @@
 //! | --- | --- | --- | --- |
 //! | `bdSeq` | none | Int64 | no |
 //! | `Node Control/Rebirth` | 1 | Boolean | yes: true asks for a new NBIRTH |
-//! | `Telemetry/Ack` | 2 | UInt64 | yes: the highest sequence the host has stored |
+//! | `Telemetry/Ack` | 2 | UInt64 | yes: the highest sequence the host has stored, with `Telemetry/ack_stream` |
+//! | `Telemetry/ack_stream` | 5 | UInt64 | yes: the stream an ack is for, with `Telemetry/Ack` |
 //! | `Site/boot_nonce` | 3 | UInt64 | no: the nonce this run's leases must quote |
 //! | `Site/last_lease_sequence` | 4 | UInt32, null before the first lease | no |
 //! | `Lease/issuer` | 10 | UInt16 | yes, as part of a whole lease |
@@ -43,6 +44,12 @@
 //! integer or a double quotes it back unchanged),
 //! and the last lease sequence the site accepted, so a host that restarted
 //! numbers its leases above it. Only the NBIRTH carries them.
+//!
+//! An acknowledgment is `Telemetry/Ack` and `Telemetry/ack_stream` together,
+//! in one NCMD, each once: the highest sequence the host has stored and the
+//! stream it's of, since a sequence means nothing without its stream. The
+//! NBIRTH declares `Telemetry/ack_stream` with the stream the site's store
+//! holds, and `Telemetry/Ack` with the last acknowledgment it took for it.
 
 use governor_uplink::Sample;
 
@@ -68,6 +75,7 @@ pub enum Name {
     BdSeq,
     Rebirth,
     Ack,
+    AckStream,
     BootNonce,
     LastLeaseSequence,
     LeaseIssuer,
@@ -88,10 +96,11 @@ pub enum Name {
 
 impl Name {
     /// Every metric, in the order the NBIRTH declares them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::BdSeq,
         Self::Rebirth,
         Self::Ack,
+        Self::AckStream,
         Self::BootNonce,
         Self::LastLeaseSequence,
         Self::LeaseIssuer,
@@ -120,6 +129,9 @@ impl Name {
         Self::LeaseDurationMs,
     ];
 
+    /// The two that make up an acknowledgment.
+    pub const ACK: [Self; 2] = [Self::Ack, Self::AckStream];
+
     /// The eight in each telemetry record's NDATA.
     pub const TELEMETRY: [Self; 8] = [
         Self::OutputW,
@@ -137,6 +149,7 @@ impl Name {
             Self::BdSeq => "bdSeq",
             Self::Rebirth => "Node Control/Rebirth",
             Self::Ack => "Telemetry/Ack",
+            Self::AckStream => "Telemetry/ack_stream",
             Self::BootNonce => "Site/boot_nonce",
             Self::LastLeaseSequence => "Site/last_lease_sequence",
             Self::LeaseIssuer => "Lease/issuer",
@@ -162,6 +175,7 @@ impl Name {
             Self::BdSeq => return None,
             Self::Rebirth => 1,
             Self::Ack => 2,
+            Self::AckStream => 5,
             Self::BootNonce => 3,
             Self::LastLeaseSequence => 4,
             Self::LeaseIssuer => 10,
@@ -196,6 +210,7 @@ impl Name {
             | Self::LeaseW
             | Self::LeaseVar => DataType::Int32,
             Self::Ack
+            | Self::AckStream
             | Self::BootNonce
             | Self::LeaseBootNonce
             | Self::Lost
@@ -206,7 +221,7 @@ impl Name {
 
     /// Whether the host may write it in an NCMD.
     pub fn writable(self) -> bool {
-        matches!(self, Self::Rebirth | Self::Ack) || Self::LEASE.contains(&self)
+        self == Self::Rebirth || Self::ACK.contains(&self) || Self::LEASE.contains(&self)
     }
 
     /// Which metric this is, by [`Metric::refers_to`].
@@ -291,13 +306,17 @@ pub struct Birth {
     pub boot_nonce: u64,
     /// The last lease sequence the site accepted, if it has accepted one.
     pub last_lease_sequence: Option<u32>,
-    /// The highest sequence the host has acknowledged, if it has.
+    /// The highest sequence the host has acknowledged of `stream`, if it
+    /// has.
     pub acked: Option<u64>,
+    /// The stream the site's store holds: an acknowledgment must name it.
+    pub stream: u64,
 }
 
 /// The NBIRTH: `bdSeq`, then every other metric with its alias and
 /// datatype. The rebirth flag is false, `Telemetry/Ack` holds the last
-/// sequence the host acknowledged, the `Site/` metrics hold the boot nonce
+/// sequence the host acknowledged and `Telemetry/ack_stream` the stream
+/// the store holds, the `Site/` metrics hold the boot nonce
 /// and the last lease sequence accepted (each null if there isn't one), and
 /// the lease and telemetry metrics are null: the NDATA that follows carries
 /// telemetry, and a lease is the host's to send.
@@ -308,6 +327,7 @@ pub fn birth(timestamp_ms: u64, bd_seq: u8, seq: u8, site: &Birth) -> Payload {
             Name::BdSeq => bd_seq_metric(bd_seq),
             Name::Rebirth => declared(name, Some(Value::Boolean(false))),
             Name::Ack => declared(name, site.acked.map(Value::Long)),
+            Name::AckStream => declared(name, Some(Value::Long(site.stream))),
             Name::BootNonce => declared(name, Some(Value::Long(site.boot_nonce))),
             Name::LastLeaseSequence => declared(name, site.last_lease_sequence.map(Value::Int)),
             _ => declared(name, None),
@@ -375,8 +395,8 @@ pub fn data(timestamp_ms: u64, seq: u8, record: &Telemetry) -> Payload {
 pub enum Command {
     /// A new NBIRTH.
     Rebirth,
-    /// The host has stored every record through this sequence.
-    Ack(u64),
+    /// The host has stored every record of `stream` through `through`.
+    Ack { stream: u64, through: u64 },
     /// A whole lease.
     Lease(Lease),
     /// Something the node won't act on.
@@ -400,6 +420,10 @@ pub enum Refusal {
     IncompleteLease { missing: Vec<Name> },
     /// A lease metric given twice in one NCMD.
     RepeatedLeaseMetric(Name),
+    /// One of an acknowledgment's two metrics without the other.
+    IncompleteAck { missing: Name },
+    /// An acknowledgment's metric given twice in one NCMD.
+    RepeatedAckMetric(Name),
     /// `Node Control/Rebirth` written false: nothing to do.
     RebirthFalse,
 }
@@ -416,8 +440,11 @@ impl std::fmt::Display for Refusal {
                 let missing: Vec<_> = missing.iter().map(|n| n.as_str()).collect();
                 write!(f, "a lease without {}", missing.join(", "))
             }
-            Self::RepeatedLeaseMetric(name) => {
+            Self::RepeatedLeaseMetric(name) | Self::RepeatedAckMetric(name) => {
                 write!(f, "{} given twice in one command", name.as_str())
+            }
+            Self::IncompleteAck { missing } => {
+                write!(f, "an acknowledgment without {}", missing.as_str())
             }
             Self::RebirthFalse => f.write_str("Node Control/Rebirth written false"),
         }
@@ -443,14 +470,19 @@ fn checked(name: Name, metric: &Metric) -> Option<u64> {
 
 /// Reads an NCMD's metrics. A lease counts only when all six of its metrics
 /// come in this one NCMD, each once and each with a good value; otherwise
-/// the whole lease is refused, never applied in part. The rest is acted on
-/// metric by metric. The lease, if any, goes where its first metric was.
+/// the whole lease is refused, never applied in part. An acknowledgment
+/// counts the same way, only with both of its metrics. The rest is acted on
+/// metric by metric. The lease and the acknowledgment, if any, each go
+/// where their first metric was.
 pub fn commands(payload: &Payload) -> Vec<Command> {
     let mut out = Vec::new();
     let mut lease: [Option<u64>; 6] = [None; 6];
     let mut lease_at = None;
     let mut lease_bad = None;
-    for metric in &payload.metrics {
+    let mut ack: [Option<u64>; 2] = [None; 2];
+    let mut ack_at = None;
+    let mut ack_bad = None;
+    for (i, metric) in payload.metrics.iter().enumerate() {
         let Some(name) = Name::of(metric) else {
             out.push(Command::Refused(Refusal::Unknown {
                 name: metric.name.clone(),
@@ -464,7 +496,7 @@ pub fn commands(payload: &Payload) -> Vec<Command> {
         }
         let value = checked(name, metric);
         if let Some(slot) = Name::LEASE.iter().position(|&n| n == name) {
-            lease_at.get_or_insert(out.len());
+            lease_at.get_or_insert((out.len(), i));
             if lease[slot].is_some() {
                 lease_bad.get_or_insert(Refusal::RepeatedLeaseMetric(name));
             }
@@ -476,12 +508,36 @@ pub fn commands(payload: &Payload) -> Vec<Command> {
             }
             continue;
         }
+        if let Some(slot) = Name::ACK.iter().position(|&n| n == name) {
+            ack_at.get_or_insert((out.len(), i));
+            if ack[slot].is_some() {
+                ack_bad.get_or_insert(Refusal::RepeatedAckMetric(name));
+            }
+            match value {
+                Some(value) => ack[slot] = Some(value),
+                None => {
+                    ack_bad.get_or_insert(Refusal::BadValue(name));
+                }
+            }
+            continue;
+        }
         out.push(match (name, value) {
             (Name::Rebirth, Some(1)) => Command::Rebirth,
             (Name::Rebirth, Some(_)) => Command::Refused(Refusal::RebirthFalse),
-            (Name::Ack, Some(through)) => Command::Ack(through),
             _ => Command::Refused(Refusal::BadValue(name)),
         });
+    }
+    let mut placed = Vec::new();
+    if let Some(at) = ack_at {
+        let command = match (ack_bad, ack) {
+            (Some(refusal), _) => Command::Refused(refusal),
+            (None, [Some(through), Some(stream)]) => Command::Ack { stream, through },
+            (None, [None, _]) => Command::Refused(Refusal::IncompleteAck { missing: Name::Ack }),
+            (None, [_, None]) => Command::Refused(Refusal::IncompleteAck {
+                missing: Name::AckStream,
+            }),
+        };
+        placed.push((at, command));
     }
     if let Some(at) = lease_at {
         let command = match (lease_bad, lease) {
@@ -513,6 +569,12 @@ pub fn commands(payload: &Payload) -> Vec<Command> {
                     .collect(),
             }),
         };
+        placed.push((at, command));
+    }
+    // Each goes in where its first metric came, the later one first, so
+    // putting it in doesn't move where the earlier one goes.
+    placed.sort_by_key(|&(at, _)| std::cmp::Reverse(at));
+    for ((at, _), command) in placed {
         out.insert(at, command);
     }
     out
@@ -547,17 +609,21 @@ pub fn lease_command(timestamp_ms: u64, lease: &Lease) -> Payload {
     }
 }
 
-/// The NCMD a host sends to acknowledge every record through `through`:
-/// `Telemetry/Ack` by name, stamped as [`lease_command`] is. For the
-/// stand-in host and the tests.
-pub fn ack_command(timestamp_ms: u64, through: u64) -> Payload {
+/// The NCMD a host sends to acknowledge every record of `stream` through
+/// `through`: `Telemetry/Ack` and `Telemetry/ack_stream` by name, stamped
+/// as [`lease_command`] is. For the stand-in host and the tests.
+pub fn ack_command(timestamp_ms: u64, stream: u64, through: u64) -> Payload {
+    let by_name = |name: Name, value: u64| Metric {
+        name: Some(name.as_str().to_owned()),
+        value: Some(Value::Long(value)),
+        ..Metric::default()
+    };
     Payload {
         timestamp: Some(timestamp_ms),
-        metrics: vec![Metric {
-            name: Some(Name::Ack.as_str().to_owned()),
-            value: Some(Value::Long(through)),
-            ..Metric::default()
-        }],
+        metrics: vec![
+            by_name(Name::Ack, through),
+            by_name(Name::AckStream, stream),
+        ],
         seq: None,
     }
 }
@@ -578,8 +644,8 @@ pub fn rebirth_command(timestamp_ms: u64) -> Payload {
 }
 
 /// Reads what an NBIRTH says about the site. For the stand-in host and the
-/// tests. None if the boot nonce is missing or null, or any of the three is
-/// malformed.
+/// tests. None if the boot nonce or the stream is missing or null, or any
+/// of the four is malformed.
 pub fn read_birth(payload: &Payload) -> Option<Birth> {
     let find = |name: Name| payload.metrics.iter().find(|m| name.is(m));
     // A metric that may be null: Some(None) when it is.
@@ -605,10 +671,15 @@ pub fn read_birth(payload: &Payload) -> Option<Birth> {
         Some(Value::Long(v)) => Some(*v),
         Some(_) => return None,
     };
+    let stream = match nullable(Name::AckStream)? {
+        Some(Value::Long(v)) => *v,
+        _ => return None,
+    };
     Some(Birth {
         boot_nonce,
         last_lease_sequence,
         acked,
+        stream,
     })
 }
 
@@ -734,7 +805,7 @@ mod tests {
     #[test]
     fn only_the_rebirth_the_ack_and_the_lease_are_writable() {
         let writable: Vec<_> = Name::ALL.into_iter().filter(|n| n.writable()).collect();
-        let mut expected = vec![Name::Rebirth, Name::Ack];
+        let mut expected = vec![Name::Rebirth, Name::Ack, Name::AckStream];
         expected.extend(Name::LEASE);
         assert_eq!(writable, expected);
     }
@@ -743,6 +814,7 @@ mod tests {
         boot_nonce: u64::MAX - 5,
         last_lease_sequence: Some(4_000_000_000),
         acked: Some(77),
+        stream: u64::MAX - 9,
     };
 
     #[test]
@@ -761,9 +833,10 @@ mod tests {
         assert_eq!(value(0), (&Some(Value::Long(4)), false));
         assert_eq!(value(1), (&Some(Value::Boolean(false)), false));
         assert_eq!(value(2), (&Some(Value::Long(77)), false));
-        assert_eq!(value(3), (&Some(Value::Long(u64::MAX - 5)), false));
-        assert_eq!(value(4), (&Some(Value::Int(4_000_000_000)), false));
-        for n in 5..Name::ALL.len() {
+        assert_eq!(value(3), (&Some(Value::Long(u64::MAX - 9)), false));
+        assert_eq!(value(4), (&Some(Value::Long(u64::MAX - 5)), false));
+        assert_eq!(value(5), (&Some(Value::Int(4_000_000_000)), false));
+        for n in 6..Name::ALL.len() {
             assert_eq!(value(n), (&None, true), "{:?}", Name::ALL[n]);
         }
     }
@@ -774,12 +847,18 @@ mod tests {
             boot_nonce: 1,
             last_lease_sequence: None,
             acked: None,
+            stream: 2,
         };
         let birth = birth(1000, 0, 0, &first);
         let value = |n: usize| (&birth.metrics[n].value, birth.metrics[n].is_null);
         assert_eq!(value(2), (&None, true), "Telemetry/Ack");
-        assert_eq!(value(3), (&Some(Value::Long(1)), false), "Site/boot_nonce");
-        assert_eq!(value(4), (&None, true), "Site/last_lease_sequence");
+        assert_eq!(
+            value(3),
+            (&Some(Value::Long(2)), false),
+            "Telemetry/ack_stream"
+        );
+        assert_eq!(value(4), (&Some(Value::Long(1)), false), "Site/boot_nonce");
+        assert_eq!(value(5), (&None, true), "Site/last_lease_sequence");
     }
 
     #[test]
@@ -789,6 +868,7 @@ mod tests {
             boot_nonce: 0,
             last_lease_sequence: None,
             acked: None,
+            stream: 0,
         };
         assert_eq!(read_birth(&birth(1000, 4, 0, &first)), Some(first));
         // Through the wire format too.
@@ -797,35 +877,114 @@ mod tests {
     }
 
     #[test]
-    fn a_birth_without_a_usable_boot_nonce_cant_be_read() {
+    fn a_birth_without_a_usable_boot_nonce_or_stream_cant_be_read() {
         let spoil = |n: usize, f: &dyn Fn(&mut Metric)| {
             let mut payload = birth(1000, 4, 0, &SITE);
             f(&mut payload.metrics[n]);
             read_birth(&payload)
         };
-        // The boot nonce null, missing, in the wrong field, or null with a value.
-        assert_eq!(
-            spoil(3, &|m| {
-                m.value = None;
-                m.is_null = true;
-            }),
-            None
-        );
-        assert_eq!(spoil(3, &|m| m.name = Some("Site/nonce".into())), None);
-        assert_eq!(spoil(3, &|m| m.value = Some(Value::Int(5))), None);
-        assert_eq!(spoil(3, &|m| m.is_null = true), None);
+        // The boot nonce or the stream null, missing, in the wrong field, or
+        // null with a value.
+        for n in [3, 4] {
+            assert_eq!(
+                spoil(n, &|m| {
+                    m.value = None;
+                    m.is_null = true;
+                }),
+                None
+            );
+            assert_eq!(spoil(n, &|m| m.name = Some("Site/nonce".into())), None);
+            assert_eq!(spoil(n, &|m| m.value = Some(Value::Int(5))), None);
+            assert_eq!(spoil(n, &|m| m.is_null = true), None);
+        }
         // The other two in the wrong field, or with neither a value nor null.
-        assert_eq!(spoil(4, &|m| m.value = Some(Value::Long(5))), None);
+        assert_eq!(spoil(5, &|m| m.value = Some(Value::Long(5))), None);
         assert_eq!(spoil(2, &|m| m.value = Some(Value::Int(5))), None);
-        assert_eq!(spoil(4, &|m| m.value = None), None);
+        assert_eq!(spoil(5, &|m| m.value = None), None);
     }
 
     #[test]
-    fn an_ack_command_reads_as_an_ack() {
-        let bytes = ack_command(SENT_MS, 12_345_678_901).encode();
+    fn an_ack_command_reads_as_an_ack_of_its_stream() {
+        let bytes = ack_command(SENT_MS, u64::MAX, 12_345_678_901).encode();
         let payload = Payload::decode(&bytes).unwrap();
-        assert_eq!(commands(&payload), [Command::Ack(12_345_678_901)]);
+        assert_eq!(
+            commands(&payload),
+            [Command::Ack {
+                stream: u64::MAX,
+                through: 12_345_678_901
+            }]
+        );
         assert_eq!(payload.metrics[0].name.as_deref(), Some("Telemetry/Ack"));
+        assert_eq!(
+            payload.metrics[1].name.as_deref(),
+            Some("Telemetry/ack_stream")
+        );
+    }
+
+    #[test]
+    fn an_ack_counts_only_with_both_its_metrics_each_once_and_good() {
+        let ack = |metrics: Vec<Metric>| {
+            commands(&Payload {
+                metrics,
+                ..Payload::default()
+            })
+        };
+        let by_name = |name: Name, value: Value| Metric {
+            name: Some(name.as_str().into()),
+            value: Some(value),
+            ..Metric::default()
+        };
+        let through = || by_name(Name::Ack, Value::Long(9));
+        let stream = || by_name(Name::AckStream, Value::Long(3));
+        // Either way round, by name or by alias.
+        let both = [Command::Ack {
+            stream: 3,
+            through: 9,
+        }];
+        assert_eq!(ack(vec![through(), stream()]), both);
+        assert_eq!(ack(vec![stream(), through()]), both);
+        let by_alias = |name: Name, value: u64| Metric {
+            alias: name.alias(),
+            value: Some(Value::Long(value)),
+            ..Metric::default()
+        };
+        assert_eq!(
+            ack(vec![by_alias(Name::AckStream, 3), by_alias(Name::Ack, 9)]),
+            both
+        );
+        // One without the other.
+        assert_eq!(
+            ack(vec![through()]),
+            [Command::Refused(Refusal::IncompleteAck {
+                missing: Name::AckStream
+            })]
+        );
+        assert_eq!(
+            ack(vec![stream()]),
+            [Command::Refused(Refusal::IncompleteAck {
+                missing: Name::Ack
+            })]
+        );
+        // Either given twice, even with the same value.
+        assert_eq!(
+            ack(vec![through(), stream(), stream()]),
+            [Command::Refused(Refusal::RepeatedAckMetric(
+                Name::AckStream
+            ))]
+        );
+        assert_eq!(
+            ack(vec![through(), through(), stream()]),
+            [Command::Refused(Refusal::RepeatedAckMetric(Name::Ack))]
+        );
+        // A bad value in either.
+        assert_eq!(
+            ack(vec![through(), by_name(Name::AckStream, Value::Int(3))]),
+            [Command::Refused(Refusal::BadValue(Name::AckStream))]
+        );
+        assert_eq!(
+            ack(vec![by_name(Name::Ack, Value::Boolean(true)), stream()]),
+            [Command::Refused(Refusal::BadValue(Name::Ack))]
+        );
     }
 
     #[test]
@@ -843,7 +1002,7 @@ mod tests {
     fn a_hosts_commands_carry_when_they_were_sent_and_no_datatypes() {
         for payload in [
             lease_command(SENT_MS, &LEASE),
-            ack_command(SENT_MS, 1),
+            ack_command(SENT_MS, 2, 1),
             rebirth_command(SENT_MS),
         ] {
             let payload = Payload::decode(&payload.encode()).unwrap();
@@ -887,6 +1046,7 @@ mod tests {
             boot_nonce: 1,
             last_lease_sequence: None,
             acked: None,
+            stream: 1,
         };
         for bd_seq in [0, 1, 254, 255] {
             assert_eq!(read_bd_seq(&death(bd_seq)), Some(bd_seq));
@@ -1026,6 +1186,7 @@ mod tests {
             boot_nonce: 77,
             last_lease_sequence: Some(5),
             acked: Some(9),
+            stream: 3,
         };
         let mut payload = birth(5, 0, 0, &site);
         assert_eq!(read_birth(&payload), Some(site));
@@ -1166,6 +1327,8 @@ mod tests {
 
     #[test]
     fn rebirth_and_ack_are_read_beside_a_lease_in_order() {
+        // The ack's two metrics either side of the lease's six: the ack
+        // goes where its first metric was, before the lease.
         let mut payload = Payload {
             metrics: vec![by_name("Telemetry/Ack", Value::Long(55))],
             ..Payload::default()
@@ -1175,10 +1338,33 @@ mod tests {
             .extend(lease_command(SENT_MS, &LEASE).metrics);
         payload
             .metrics
+            .push(by_name("Telemetry/ack_stream", Value::Long(4)));
+        payload
+            .metrics
             .push(by_name("Node Control/Rebirth", Value::Boolean(true)));
+        let ack = Command::Ack {
+            stream: 4,
+            through: 55,
+        };
         assert_eq!(
             commands(&payload),
-            [Command::Ack(55), Command::Lease(LEASE), Command::Rebirth]
+            [ack.clone(), Command::Lease(LEASE), Command::Rebirth]
+        );
+        // And the other way round: the lease's first metric before the
+        // ack's, with a rebirth between.
+        let mut payload = lease_command(SENT_MS, &LEASE);
+        payload
+            .metrics
+            .insert(1, by_name("Telemetry/ack_stream", Value::Long(4)));
+        payload
+            .metrics
+            .insert(2, by_name("Node Control/Rebirth", Value::Boolean(true)));
+        payload
+            .metrics
+            .push(by_name("Telemetry/Ack", Value::Long(55)));
+        assert_eq!(
+            commands(&payload),
+            [Command::Lease(LEASE), ack, Command::Rebirth]
         );
     }
 
@@ -1197,11 +1383,6 @@ mod tests {
                     ..Metric::default()
                 },
                 Metric::default(),
-                Metric {
-                    alias: Some(2),
-                    value: Some(Value::Long(8)),
-                    ..Metric::default()
-                },
             ],
             ..Payload::default()
         };
@@ -1226,7 +1407,6 @@ mod tests {
                     name: None,
                     alias: None
                 }),
-                Command::Ack(8),
             ]
         );
     }
@@ -1243,6 +1423,13 @@ mod tests {
         assert_eq!(
             Refusal::NotWritable(Name::OutputW).to_string(),
             "Telemetry/output_w can't be written"
+        );
+        assert_eq!(
+            Refusal::IncompleteAck {
+                missing: Name::AckStream
+            }
+            .to_string(),
+            "an acknowledgment without Telemetry/ack_stream"
         );
     }
 }

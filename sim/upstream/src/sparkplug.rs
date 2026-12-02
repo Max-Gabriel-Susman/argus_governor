@@ -18,8 +18,10 @@
 //!   JSON-lines mode: three times per duration, and at once when a command
 //!   changes the setpoints. A site's NDEATH stops them;
 //! - it keeps each record from NDATA once, by (site, stream, sequence), as
-//!   the JSON-lines mode does, and writes `Telemetry/Ack` once a second with
-//!   the highest sequence kept, after syncing the record file;
+//!   the JSON-lines mode does, taking only the stream the NBIRTH names, and
+//!   writes `Telemetry/Ack` once a second with the highest sequence kept,
+//!   and `Telemetry/ack_stream` with that stream, after syncing the record
+//!   file;
 //! - it asks a site for a new NBIRTH when the site's messages come out of
 //!   order, or come from a site it hasn't seen born, and asks again every
 //!   [`REBIRTH_RETRY_MS`](governor_sparkplug::host::REBIRTH_RETRY_MS) while
@@ -114,8 +116,9 @@ enum Ended {
 
 /// A site that is born, as far as this connection knows.
 struct Site {
-    /// The stream its records come from: the first one's after the birth.
-    stream: Option<u64>,
+    /// The stream its store holds, as its NBIRTH said: records of any other
+    /// are skipped, and every ack names it.
+    stream: u64,
     /// What this birth has acknowledged.
     acked: Option<u64>,
     lost_seen: u64,
@@ -481,7 +484,7 @@ impl Host {
             Arc::clone(&lease_bytes),
         ));
         Site {
-            stream: None,
+            stream: birth.stream,
             acked: None,
             lost_seen: 0,
             counts: Counts {
@@ -497,7 +500,7 @@ impl Host {
     /// Keeps one record, if it's the next of the site's stream.
     fn record(&self, node: &Id, site: &mut Site, record: Telemetry, bytes: u64) {
         let counts = &mut site.counts;
-        let stream = *site.stream.get_or_insert(record.stream);
+        let stream = site.stream;
         if record.stream != stream {
             counts.other_bytes += bytes;
             warn!(
@@ -556,7 +559,7 @@ impl Host {
     }
 
     fn through(&self, node: &Id, site: &Site) -> Option<u64> {
-        let stream = site.stream?;
+        let stream = site.stream;
         self.streams
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -580,7 +583,7 @@ impl Host {
                 .unwrap_or_else(PoisonError::into_inner)
                 .sync()?;
             let topic = self.ncmd_topic(node);
-            let payload = metrics::ack_command(unix_ms(), through).encode();
+            let payload = metrics::ack_command(unix_ms(), site.stream, through).encode();
             site.counts.ack_bytes += (topic.len() + payload.len()) as u64;
             ack = Some((through, topic, payload));
         }
@@ -828,6 +831,7 @@ mod tests {
                     edge_node: id("bench-1"),
                     primary_host: Some(id("host")),
                     boot_nonce: NONCE,
+                    stream: STREAM,
                 },
                 0,
             );
@@ -1330,7 +1334,10 @@ mod tests {
                 let payload = assert_an_ncmd(&publish, sent_after);
                 match metrics::commands(&payload).as_slice() {
                     [metrics::Command::Lease(_)] => leases += 1,
-                    [metrics::Command::Ack { .. }] => acks += 1,
+                    [metrics::Command::Ack { stream, .. }] => {
+                        assert_eq!(*stream, STREAM, "the stream the birth named");
+                        acks += 1;
+                    }
                     other => panic!("not a lease or an ack: {other:?}"),
                 }
             }
@@ -1450,8 +1457,10 @@ mod tests {
             _ => None,
         };
 
-        // The birth's stream is the first record's. Record 2 of another
-        // stream is skipped, so record 3 of this one is past a gap.
+        // The birth's stream is the one its NBIRTH names, even when a
+        // record of another comes first. Record 2 of another stream is
+        // skipped too, so record 3 of this one is past a gap.
+        site.send_from(STREAM + 1, 1, false).await;
         site.send_from(STREAM, 1, false).await;
         site.send_from(STREAM + 1, 2, false).await;
         site.send_from(STREAM, 3, false).await;
