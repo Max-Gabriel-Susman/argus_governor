@@ -13,19 +13,32 @@
 //! | born | an NDEATH with the NBIRTH's bdSeq | `Death` | not born |
 //! | any | an NDEATH with another bdSeq, or none | ignored | unchanged |
 //!
-//! The rules behind it, from Sparkplug 3.0:
+//! The rules behind it, from Sparkplug 3.0, with the conformance points they
+//! match:
 //!
-//! - An NBIRTH's seq may be any value from 0 to 255, and each NDATA after it
-//!   is one more, wrapping after 255. A message out of that order means
+//! - An NBIRTH's seq may be any value from 0 to 255. The specification says
+//!   both that it is 0 (tck-id-topics-nbirth-seq-num) and that it is
+//!   anything from 0 to 255 (tck-id-payloads-nbirth-seq,
+//!   tck-id-message-flow-edge-node-birth-publish-nbirth-payload-seq); the
+//!   host takes the wider reading, and the site always sends 0.
+//! - Each NDATA after the NBIRTH is one more, wrapping after 255
+//!   (tck-id-payloads-sequence-num-incrementing,
+//!   tck-id-payloads-ndata-seq-inc). A message out of that order means
 //!   something went missing, and the host asks the node for a new NBIRTH
-//!   (`Node Control/Rebirth`) rather than carry on with a gap. The node's
-//!   unacknowledged records come again after that birth, so nothing is lost
-//!   by dropping the message that showed the gap.
+//!   (`Node Control/Rebirth`, written true in an NCMD:
+//!   tck-id-operational-behavior-data-commands-ncmd-rebirth-verb, -name and
+//!   -value) rather than carry on with a gap. It asks at once: waiting for a
+//!   late message first is only a SHOULD, with a timeout the host may set
+//!   (tck-id-operational-behavior-host-reordering-param), and
+//!   tck-id-operational-behavior-host-reordering-rebirth applies only when
+//!   one is set. The node's unacknowledged records come again after that
+//!   birth, so nothing is lost by dropping the message that showed the gap.
 //! - An NDATA from a node that isn't born (one born before the host was
 //!   listening, say) also gets a rebirth request. Only one is asked for until
 //!   the node is born again, so a node that keeps sending isn't answered
 //!   with a request per message.
-//! - An NDEATH ends the birth with the same bdSeq, and only that one: a will
+//! - An NDEATH ends the birth with the same bdSeq, and only that one
+//!   (tck-id-topics-ndeath-payload, tck-id-payloads-ndeath-bdseq): a will
 //!   from an older connection, published late, leaves the newer birth alone.
 //! - An NBIRTH replaces whatever the host knew of the node, whether it's a
 //!   rebirth on the same connection or a birth on a new one.
