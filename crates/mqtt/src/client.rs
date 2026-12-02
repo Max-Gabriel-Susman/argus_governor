@@ -19,12 +19,13 @@
 //! | any but Down | bytes that aren't a packet | `Closed(Malformed)` | Down |
 //!
 //! Whenever the session goes down, each QoS 1 publish still waiting for its
-//! PUBACK is reported as `Undelivered`, oldest identifier first, before the
-//! `Closed` event. Sessions are always clean (3.1.2.4), so the broker keeps
-//! nothing for the next connection and the client resends nothing: what to
-//! do with an undelivered message is the caller's decision. Subscriptions
-//! end with the connection for the same reason, so the caller subscribes
-//! again after each `Connected`.
+//! PUBACK is reported as `Undelivered`, in the order they were sent (not
+//! by identifier, which wraps round), before the `Closed` event. Sessions
+//! are always clean (3.1.2.4), so the broker keeps nothing for the next
+//! connection and the client resends nothing: what to do with an
+//! undelivered message is the caller's decision. Subscriptions end with
+//! the connection for the same reason, so the caller subscribes again
+//! after each `Connected`.
 //!
 //! The keepalive counts from the last packet queued: the I/O writes out
 //! what [`Client::take_outgoing`] returns as soon as it can, so queued is
@@ -195,8 +196,14 @@ enum Phase {
 
 #[derive(Clone, Debug)]
 enum Pending {
-    Publish(Publish),
-    Subscribe { filters: usize },
+    /// A QoS 1 publish, with its place in the order publishes were sent.
+    Publish {
+        publish: Publish,
+        sent: u64,
+    },
+    Subscribe {
+        filters: usize,
+    },
     Unsubscribe,
 }
 
@@ -211,6 +218,8 @@ pub struct Client {
     /// Everything waiting for an acknowledgment, by packet identifier.
     pending: BTreeMap<u16, Pending>,
     last_packet_id: u16,
+    /// How many QoS 1 publishes have been sent, to order those pending.
+    publishes_sent: u64,
     last_sent: Instant,
     ping_sent: Option<Instant>,
 }
@@ -225,6 +234,7 @@ impl Client {
             events: VecDeque::new(),
             pending: BTreeMap::new(),
             last_packet_id: 0,
+            publishes_sent: 0,
             last_sent: Instant::ZERO,
             ping_sent: None,
         }
@@ -293,7 +303,9 @@ impl Client {
         };
         self.queue(&Packet::Publish(publish.clone()), now)?;
         if let Some(id) = packet_id {
-            self.pending.insert(id, Pending::Publish(publish));
+            self.publishes_sent += 1;
+            let sent = self.publishes_sent;
+            self.pending.insert(id, Pending::Publish { publish, sent });
         }
         Ok(packet_id)
     }
@@ -491,7 +503,7 @@ impl Client {
                 self.events.push_back(Event::Message(publish));
             }
             Packet::PubAck { packet_id } => {
-                if let Some(Pending::Publish(_)) = self.pending.get(&packet_id) {
+                if let Some(Pending::Publish { .. }) = self.pending.get(&packet_id) {
                     self.pending.remove(&packet_id);
                     self.events.push_back(Event::Published { packet_id });
                 } else {
@@ -544,11 +556,19 @@ impl Client {
         self.incoming.clear();
         self.ping_sent = None;
         self.phase = Phase::Down;
-        for (_, pending) in std::mem::take(&mut self.pending) {
-            if let Pending::Publish(publish) = pending {
-                self.events.push_back(Event::Undelivered(publish));
-            }
-        }
+        let mut undelivered: Vec<(u64, Publish)> = std::mem::take(&mut self.pending)
+            .into_values()
+            .filter_map(|pending| match pending {
+                Pending::Publish { publish, sent } => Some((sent, publish)),
+                Pending::Subscribe { .. } | Pending::Unsubscribe => None,
+            })
+            .collect();
+        undelivered.sort_unstable_by_key(|(sent, _)| *sent);
+        self.events.extend(
+            undelivered
+                .into_iter()
+                .map(|(_, publish)| Event::Undelivered(publish)),
+        );
         self.events.push_back(Event::Closed(reason));
     }
 }
@@ -830,6 +850,44 @@ mod tests {
             .unwrap();
         client.connection_lost();
         assert!(client.take_outgoing().is_empty());
+    }
+
+    #[test]
+    fn undelivered_publishes_come_out_in_send_order_after_identifiers_wrap() {
+        let mut client = connected(config());
+        client.last_packet_id = u16::MAX - 2;
+        let mut ids = Vec::new();
+        for topic in ["first", "second", "third", "fourth"] {
+            let id = client
+                .publish(topic, b"x", QoS::AtLeastOnce, false, at(1))
+                .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(
+            ids,
+            [Some(u16::MAX - 1), Some(u16::MAX), Some(1), Some(2)],
+            "the identifiers should wrap past 65,535 to 1"
+        );
+        feed(
+            &mut client,
+            Packet::PubAck {
+                packet_id: u16::MAX,
+            },
+            at(2),
+        );
+        client.connection_lost();
+        assert_eq!(
+            events(&mut client),
+            [
+                Event::Published {
+                    packet_id: u16::MAX
+                },
+                Event::Undelivered(message("first", QoS::AtLeastOnce, ids[0])),
+                Event::Undelivered(message("third", QoS::AtLeastOnce, ids[2])),
+                Event::Undelivered(message("fourth", QoS::AtLeastOnce, ids[3])),
+                Event::Closed(Closed::Lost),
+            ]
+        );
     }
 
     #[test]
