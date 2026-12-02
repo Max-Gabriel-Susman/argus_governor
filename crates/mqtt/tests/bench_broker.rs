@@ -433,6 +433,76 @@ fn make_certs_gives_each_client_a_certificate_from_the_authority_and_keeps_keys_
     assert!(!certs.path("host.crt").exists());
 }
 
+/// What openssl prints of a certificate's basic constraints, key usage and
+/// extended key usage, a trimmed line each.
+fn extensions(certs: &Scratch, name: &str) -> Vec<String> {
+    let out = Command::new("openssl")
+        .args([
+            "x509",
+            "-noout",
+            "-ext",
+            "basicConstraints,keyUsage,extendedKeyUsage",
+            "-in",
+        ])
+        .arg(certs.path(&format!("{name}.crt")))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Only the authority may sign certificates. A client certificate that could
+/// would let its holder issue one for any name, `host` say, which the broker
+/// would take as that user.
+#[test]
+fn make_certs_lets_only_the_authority_sign_and_gives_each_certificate_its_role() {
+    let certs = certificates("bench-extensions", &["site-7", "argus-input"]);
+    assert_eq!(
+        extensions(&certs, "ca"),
+        [
+            "X509v3 Basic Constraints: critical",
+            "CA:TRUE",
+            "X509v3 Key Usage: critical",
+            "Certificate Sign, CRL Sign",
+        ]
+    );
+    assert_eq!(
+        extensions(&certs, "broker"),
+        [
+            "X509v3 Basic Constraints: critical",
+            "CA:FALSE",
+            "X509v3 Key Usage: critical",
+            "Digital Signature",
+            "X509v3 Extended Key Usage:",
+            "TLS Web Server Authentication",
+        ]
+    );
+    for client in ["site-7", "argus-input"] {
+        assert_eq!(
+            extensions(&certs, client),
+            [
+                "X509v3 Basic Constraints: critical",
+                "CA:FALSE",
+                "X509v3 Key Usage: critical",
+                "Digital Signature",
+                "X509v3 Extended Key Usage:",
+                "TLS Web Client Authentication",
+            ],
+            "{client}"
+        );
+    }
+}
+
 #[test]
 fn make_certs_makes_the_site_and_the_host_by_default() {
     let certs = certificates("bench-certs", &[]);
