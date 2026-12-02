@@ -724,6 +724,16 @@ mod tests {
 
     const NEVER: Duration = Duration::from_secs(10);
     const NONCE: u64 = 77;
+
+    /// Waits for `wait` at most `NEVER`, and fails naming what it waited
+    /// for. Each message is waited for at most that long already, but a
+    /// wait that keeps hearing other messages, as a site hears leases while
+    /// it waits for an ack, would otherwise never end.
+    async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
+        timeout(NEVER, wait)
+            .await
+            .unwrap_or_else(|_| panic!("no {what} in time"))
+    }
     const STREAM: u64 = 9;
     /// The decoder adapter's node, and the nonce of its run.
     const INPUT: &str = "argus-input";
@@ -893,9 +903,12 @@ mod tests {
                 leases_heard: Vec::new(),
                 acks_heard: Vec::new(),
             };
-            while !site.session.is_born() {
-                site.pump().await;
-            }
+            within("birth of the site", async {
+                while !site.session.is_born() {
+                    site.pump().await;
+                }
+            })
+            .await;
             site
         }
     }
@@ -994,25 +1007,31 @@ mod tests {
 
         /// The next lease the host sends.
         async fn lease(&mut self) -> metrics::Lease {
-            loop {
-                for action in self.pump().await {
-                    if let Action::Lease(lease) = action {
-                        return lease;
+            within("lease", async {
+                loop {
+                    for action in self.pump().await {
+                        if let Action::Lease(lease) = action {
+                            return lease;
+                        }
                     }
                 }
-            }
+            })
+            .await
         }
 
         /// Waits for the next of the session's own actions that `want`
         /// picks out, doing the ones it asks of the connection on the way.
         async fn until<T>(&mut self, want: impl Fn(&Action) -> Option<T>) -> T {
-            loop {
-                for action in self.pump().await {
-                    if let Some(found) = want(&action) {
-                        return found;
+            within("action the test waits for", async {
+                loop {
+                    for action in self.pump().await {
+                        if let Some(found) = want(&action) {
+                            return found;
+                        }
                     }
                 }
-            }
+            })
+            .await
         }
 
         async fn send(&mut self, sequence: u64, historical: bool) {
@@ -1078,9 +1097,12 @@ mod tests {
                 handle,
                 events,
             };
-            while !node.session.is_born() {
-                node.pump().await;
-            }
+            within("birth of the adapter", async {
+                while !node.session.is_born() {
+                    node.pump().await;
+                }
+            })
+            .await;
             node
         }
     }
@@ -1243,20 +1265,23 @@ mod tests {
             )
             .await
             .unwrap();
-        let birth = loop {
-            let published = node.pump().await;
-            let birth = published.iter().find_map(|action| match action {
-                adapter::Action::Publish(Message { topic, payload, .. })
-                    if topic.contains("/NBIRTH/") =>
-                {
-                    Some(payload.clone())
+        let birth = within("new NBIRTH from the adapter", async {
+            loop {
+                let published = node.pump().await;
+                let birth = published.iter().find_map(|action| match action {
+                    adapter::Action::Publish(Message { topic, payload, .. })
+                        if topic.contains("/NBIRTH/") =>
+                    {
+                        Some(payload.clone())
+                    }
+                    _ => None,
+                });
+                if let Some(birth) = birth {
+                    break birth;
                 }
-                _ => None,
-            });
-            if let Some(birth) = birth {
-                break birth;
             }
-        };
+        })
+        .await;
         let birth = input::read_birth(&Payload::decode(&birth).unwrap()).unwrap();
         assert_eq!(birth.last_sequence, Some(1));
         // After the new birth, the next step is taken, once.
@@ -1305,16 +1330,19 @@ mod tests {
             .await
             .unwrap();
         let sent_after = unix_ms();
-        let request = loop {
-            let event = tokio::time::timeout(NEVER, events.recv())
-                .await
-                .expect("no NCMD in time")
-                .expect("the connection ended");
-            if let MqttEvent::Message(publish) = event {
-                assert_eq!(publish.topic, ncmd);
-                break publish;
+        let request = within("NCMD", async {
+            loop {
+                let event = tokio::time::timeout(NEVER, events.recv())
+                    .await
+                    .expect("no NCMD in time")
+                    .expect("the connection ended");
+                if let MqttEvent::Message(publish) = event {
+                    assert_eq!(publish.topic, ncmd);
+                    break publish;
+                }
             }
-        };
+        })
+        .await;
         let payload = assert_an_ncmd(&request, sent_after);
         assert_eq!(metrics::commands(&payload), [metrics::Command::Rebirth]);
         assert_eq!(held(&desk), (3000, 0), "the step wasn't taken");
@@ -1355,24 +1383,27 @@ mod tests {
         site.send(1, false).await;
         site.until(|action| matches!(action, Action::Ack { .. }).then_some(()))
             .await;
-        let (mut leases, mut acks) = (0, 0);
-        while leases == 0 || acks == 0 {
-            let event = tokio::time::timeout(NEVER, ncmds.recv())
-                .await
-                .expect("no NCMD in time")
-                .expect("the listener's connection ended");
-            if let MqttEvent::Message(publish) = event {
-                let payload = assert_an_ncmd(&publish, sent_after);
-                match metrics::commands(&payload).as_slice() {
-                    [metrics::Command::Lease(_)] => leases += 1,
-                    [metrics::Command::Ack { stream, .. }] => {
-                        assert_eq!(*stream, STREAM, "the stream the birth named");
-                        acks += 1;
+        within("lease and ack on the listener", async {
+            let (mut leases, mut acks) = (0, 0);
+            while leases == 0 || acks == 0 {
+                let event = tokio::time::timeout(NEVER, ncmds.recv())
+                    .await
+                    .expect("no NCMD in time")
+                    .expect("the listener's connection ended");
+                if let MqttEvent::Message(publish) = event {
+                    let payload = assert_an_ncmd(&publish, sent_after);
+                    match metrics::commands(&payload).as_slice() {
+                        [metrics::Command::Lease(_)] => leases += 1,
+                        [metrics::Command::Ack { stream, .. }] => {
+                            assert_eq!(*stream, STREAM, "the stream the birth named");
+                            acks += 1;
+                        }
+                        other => panic!("not a lease or an ack: {other:?}"),
                     }
-                    other => panic!("not a lease or an ack: {other:?}"),
                 }
             }
-        }
+        })
+        .await;
         drop(listener);
     }
 
@@ -1744,16 +1775,19 @@ mod tests {
 
     /// The same, with the QoS it was delivered at.
     async fn next_state_and_qos(events: &mut mpsc::UnboundedReceiver<MqttEvent>) -> (State, QoS) {
-        loop {
-            let event = tokio::time::timeout(NEVER, events.recv())
-                .await
-                .expect("no STATE in time")
-                .expect("the watcher's connection ended");
-            if let MqttEvent::Message(publish) = event {
-                let state = State::decode(&publish.payload).expect("a STATE payload");
-                return (state, publish.qos);
+        within("STATE", async {
+            loop {
+                let event = tokio::time::timeout(NEVER, events.recv())
+                    .await
+                    .expect("no STATE in time")
+                    .expect("the watcher's connection ended");
+                if let MqttEvent::Message(publish) = event {
+                    let state = State::decode(&publish.payload).expect("a STATE payload");
+                    return (state, publish.qos);
+                }
             }
-        }
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1781,9 +1815,12 @@ mod tests {
             .expect("the host didn't stop")
             .unwrap();
         // The site takes it, publishes its NDEATH and disconnects.
-        while site.session.is_born() {
-            site.pump().await;
-        }
+        within("death of the site", async {
+            while site.session.is_born() {
+                site.pump().await;
+            }
+        })
+        .await;
         // Retained: whoever looks next sees offline.
         let (_late, mut late) = watch_state(&bench).await;
         assert!(!next_state(&mut late).await.online);
@@ -1800,13 +1837,16 @@ mod tests {
         // the will, with the online STATE's timestamp, so the site doesn't
         // take it for stale.
         host.task.abort();
-        while site.session.is_born() {
-            let refused = site.pump().await;
-            assert!(
-                !refused.iter().any(|a| matches!(a, Action::Refused(_))),
-                "{refused:?}"
-            );
-        }
+        within("death of the site", async {
+            while site.session.is_born() {
+                let refused = site.pump().await;
+                assert!(
+                    !refused.iter().any(|a| matches!(a, Action::Refused(_))),
+                    "{refused:?}"
+                );
+            }
+        })
+        .await;
         // Retained at the will's QoS, 1, as Sparkplug asks
         // (tck-id-payloads-state-will-message-qos): a watcher subscribed
         // at QoS 1 gets it at QoS 1.
@@ -1929,17 +1969,20 @@ mod tests {
         let commands = |publish: &governor_mqtt::packet::Publish| {
             metrics::commands(&Payload::decode(&publish.payload).unwrap())
         };
-        loop {
-            let event = timeout(NEVER, site.events.recv())
-                .await
-                .expect("no rebirth request in time")
-                .unwrap();
-            if let MqttEvent::Message(publish) = event
-                && commands(&publish) == [metrics::Command::Rebirth]
-            {
-                break;
+        within("rebirth request", async {
+            loop {
+                let event = timeout(NEVER, site.events.recv())
+                    .await
+                    .expect("no rebirth request in time")
+                    .unwrap();
+                if let MqttEvent::Message(publish) = event
+                    && commands(&publish) == [metrics::Command::Rebirth]
+                {
+                    break;
+                }
             }
-        }
+        })
+        .await;
         let quiet = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(quiet);
         loop {
