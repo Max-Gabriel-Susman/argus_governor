@@ -69,6 +69,11 @@ class Device:
             return self.local[name]
         return getattr(b, name)
 
+    def raw(self, name):
+        """The raw value the point named reads as, before encoding."""
+        point = self.profile.point(name)
+        return to_raw(self.value(name), self.profile.scale(point), POINTS[name])
+
     def registers(self, point):
         quantity = POINTS[point.name]
         raw = to_raw(self.value(point.name), self.profile.scale(point), quantity)
@@ -113,7 +118,7 @@ class Device:
         rule = self.profile.write_enable
         if rule is not None:
             unlock, unlock_value, guards = rule
-            if any(p.name in guards for p, _ in writes) and self.local[unlock] != unlock_value:
+            if any(p.name in guards for p, _ in writes) and self.raw(unlock) != unlock_value:
                 return ILLEGAL_VALUE
         self.battery.advance(now_ms)
         for point, raw in writes:

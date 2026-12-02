@@ -23,7 +23,7 @@ The format, field by field:
   at each.
 - `write_enable` (optional): `{"point": p, "value": v, "guards": [...]}`. A
   write to a guarded point is refused with an illegal value unless point p
-  holds v.
+  reads as the raw value v.
 
 Registers inside a range that nothing covers read as 0.
 """

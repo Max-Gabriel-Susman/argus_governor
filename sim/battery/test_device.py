@@ -5,6 +5,7 @@ Modbus master would, on a fake clock.
     .venv/bin/python -m unittest discover -s sim/battery -v
 """
 
+import json
 import os
 import sys
 import unittest
@@ -157,6 +158,19 @@ class Awkward(unittest.TestCase):
         self.assertIsNone(dev.write(unlock, [0], 0))
         self.assertEqual(dev.write(address(dev, 'varset'), words(dev, 'int32', 10), 0), ILLEGAL_VALUE)
         self.assertEqual(read_value(dev, 'wset', 0), 3000)
+
+    def test_a_write_enable_rule_may_name_another_writable_point(self):
+        with open(os.path.join(PROFILES, 'vendor-awkward.json'), encoding='utf-8') as f:
+            data = json.load(f)
+        data['write_enable'] = {'point': 'enable', 'value': 1, 'guards': ['wset', 'varset']}
+        dev = Device(regmap.Profile(data), Config(), 0)
+        wset = address(dev, 'wset')
+        self.assertEqual(dev.write(wset, words(dev, 'int32', 300), 0), ILLEGAL_VALUE)
+        self.assertIsNone(dev.write(address(dev, 'enable'), [1], 0))
+        self.assertIsNone(dev.write(wset, words(dev, 'int32', 300), 0))
+        self.assertEqual(read_value(dev, 'wset', 0), 3000)
+        self.assertIsNone(dev.write(address(dev, 'enable'), [0], 0))
+        self.assertEqual(dev.write(wset, words(dev, 'int32', 100), 0), ILLEGAL_VALUE)
 
     def test_the_heartbeat_and_enable_are_not_guarded(self):
         dev = device('vendor-awkward.json')
