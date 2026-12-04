@@ -9,7 +9,7 @@
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -93,6 +93,49 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// How many times a broker is started on a fresh port before its test
+/// gives up, when another process keeps taking the port first.
+const TRIES: u32 = 5;
+
+/// How mosquitto's start went, read from its log.
+enum Start {
+    /// It said it's running, which it says only once its listener is open,
+    /// so a client that connects now reaches it.
+    Running,
+    /// It exited with "Address already in use": another test took the port
+    /// between the pick and mosquitto's bind. A TCP connect alone can't
+    /// tell this from a start, since it may reach that test's listener.
+    PortTaken,
+    /// It exited for any other reason, with this status.
+    Stopped(ExitStatus),
+}
+
+/// Waits for mosquitto, run by `child` and logging to `log`, to start or
+/// stop, for `NEVER` at most.
+fn start_of(child: &mut Child, log: &Path) -> Start {
+    let started = std::time::Instant::now();
+    loop {
+        // The log is read after the exit is seen, so it holds the last lines.
+        let exited = child.try_wait().unwrap();
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if text.lines().any(|line| line.ends_with(" running")) {
+            return Start::Running;
+        }
+        if let Some(status) = exited {
+            return if text.contains("Address already in use") {
+                Start::PortTaken
+            } else {
+                Start::Stopped(status)
+            };
+        }
+        assert!(
+            started.elapsed() < NEVER,
+            "mosquitto didn't start within {NEVER:?}:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The bench's broker, run by `scripts/broker.sh`, which execs mosquitto, so
 /// stopping the child stops the broker.
 struct Broker {
@@ -103,38 +146,34 @@ struct Broker {
 
 impl Broker {
     fn start(certs: &Scratch) -> Self {
-        let port = free_port();
         let log = certs.path("broker.log");
-        let child = Command::new(script("broker.sh"))
-            .arg(&certs.0)
-            .arg(port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .expect("scripts/broker.sh wouldn't run");
-        let mut broker = Self {
-            child,
-            address: SocketAddr::from(([127, 0, 0, 1], port)),
-            log,
-        };
-        let started = std::time::Instant::now();
-        while std::net::TcpStream::connect(broker.address).is_err() {
-            if let Ok(Some(status)) = broker.child.try_wait() {
-                panic!(
+        for _ in 0..TRIES {
+            let port = free_port();
+            let mut child = Command::new(script("broker.sh"))
+                .arg(&certs.0)
+                .arg(port.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .expect("scripts/broker.sh wouldn't run");
+            match start_of(&mut child, &log) {
+                Start::Running => {
+                    return Self {
+                        child,
+                        address: SocketAddr::from(([127, 0, 0, 1], port)),
+                        log,
+                    };
+                }
+                Start::PortTaken => continue,
+                Start::Stopped(status) => panic!(
                     "the broker stopped ({status}); it needs mosquitto: sudo apt install \
                      mosquitto, then sudo systemctl disable --now mosquitto\n{}",
-                    broker.log()
-                );
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                ),
             }
-            assert!(
-                started.elapsed() < NEVER,
-                "the broker didn't listen within {NEVER:?}:\n{}",
-                broker.log()
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
-        broker
+        panic!("another process took the broker's port {TRIES} times running");
     }
 
     fn log(&self) -> String {

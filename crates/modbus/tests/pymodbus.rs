@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use governor_modbus::rtu;
@@ -31,6 +32,10 @@ fn python() -> PathBuf {
     python
 }
 
+/// How many times the simulator is started on a fresh port before its test
+/// gives up, when another process keeps taking the port first.
+const TRIES: u32 = 5;
+
 /// The battery simulator, killed when dropped.
 struct Simulator {
     child: Child,
@@ -38,33 +43,58 @@ struct Simulator {
     /// Its stdout, kept open: it prints a status line at once, and a
     /// closed pipe would end it.
     _stdout: BufReader<ChildStdout>,
+    /// Its stderr, a file, removed when dropped.
+    stderr: PathBuf,
 }
 
 impl Simulator {
+    /// Starts the simulator on a free port. Another test may take the port
+    /// between the pick and the simulator's bind; pymodbus then says it
+    /// "Could not start listen" and the simulator exits, and it's started
+    /// again on another port.
     fn start(profile: &str) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut child = Command::new(python())
-            .current_dir(root())
-            .args(["-I", "sim/battery/battery_sim.py", "--profile", profile])
-            .args(["--listen", &format!("127.0.0.1:{port}")])
-            .args(["--status-ms", "600000"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // It says so once it's listening.
-        let mut line = String::new();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdout.read_line(&mut line).unwrap();
-        assert!(line.contains("listening on"), "the simulator said {line:?}");
-        Self {
-            child,
-            port,
-            _stdout: stdout,
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let stderr = std::env::temp_dir().join(format!(
+            "governor-modbus-simulator-{}-{}.log",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        for _ in 0..TRIES {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut child = Command::new(python())
+                .current_dir(root())
+                .args(["-I", "sim/battery/battery_sim.py", "--profile", profile])
+                .args(["--listen", &format!("127.0.0.1:{port}")])
+                .args(["--status-ms", "600000"])
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap();
+            // It says so once it's listening, and exits if it can't.
+            let mut line = String::new();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            stdout.read_line(&mut line).unwrap();
+            if line.contains("listening on") {
+                return Self {
+                    child,
+                    port,
+                    _stdout: stdout,
+                    stderr,
+                };
+            }
+            let status = child.wait().unwrap();
+            let errors = std::fs::read_to_string(&stderr).unwrap_or_default();
+            if !errors.contains("Could not start listen") {
+                let _ = std::fs::remove_file(&stderr);
+                panic!("the simulator said {line:?} and stopped ({status}):\n{errors}");
+            }
         }
+        let _ = std::fs::remove_file(&stderr);
+        panic!("another process took the simulator's port {TRIES} times running");
     }
 
     fn connect(&self) -> Client {
@@ -83,6 +113,7 @@ impl Drop for Simulator {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.stderr);
     }
 }
 

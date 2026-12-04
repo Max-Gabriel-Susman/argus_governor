@@ -364,7 +364,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use governor_mqtt::client::Config as MqttConfig;
@@ -390,6 +390,56 @@ mod tests {
             .join(name)
     }
 
+    /// How many times a broker is started on a fresh port before its test
+    /// gives up, when another process keeps taking the port first.
+    const TRIES: u32 = 5;
+
+    /// How mosquitto's start went, read from its log.
+    enum Start {
+        /// It said it's running, which it says only once its listener is open,
+        /// so a client that connects now reaches it.
+        Running,
+        /// It exited with "Address already in use": another test took the port
+        /// between the pick and mosquitto's bind. A TCP connect alone can't
+        /// tell this from a start, since it may reach that test's listener.
+        PortTaken,
+        /// It exited for any other reason, with this status.
+        Stopped(ExitStatus),
+    }
+
+    /// Waits for mosquitto, run by `child` and logging to `log`, to start or
+    /// stop, for `NEVER` at most.
+    fn start_of(child: &mut Child, log: &Path) -> Start {
+        let started = std::time::Instant::now();
+        loop {
+            // The log is read after the exit is seen, so it holds the last lines.
+            let exited = child.try_wait().unwrap();
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            if text.lines().any(|line| line.ends_with(" running")) {
+                return Start::Running;
+            }
+            if let Some(status) = exited {
+                return if text.contains("Address already in use") {
+                    Start::PortTaken
+                } else {
+                    Start::Stopped(status)
+                };
+            }
+            assert!(
+                started.elapsed() < NEVER,
+                "mosquitto didn't start within {NEVER:?}:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port()
+    }
+
     /// Certificates for the site and the host, and the broker, removed and
     /// stopped when dropped.
     struct Bench {
@@ -402,8 +452,15 @@ mod tests {
         /// The certificates and the broker, started.
         fn start() -> Self {
             let mut bench = Self::certificates();
-            bench.start_broker();
-            bench
+            for _ in 0..TRIES {
+                match bench.launch_broker() {
+                    Start::Running => return bench,
+                    // Nothing has the port yet, so take another.
+                    Start::PortTaken => bench.address.set_port(free_port()),
+                    Start::Stopped(status) => bench.stopped(status),
+                }
+            }
+            panic!("another process took the broker's port {TRIES} times running");
         }
 
         /// The certificates and a free port for the broker, not yet started.
@@ -424,40 +481,54 @@ mod tests {
                 "make-certs.sh failed (it needs openssl: sudo apt install openssl): {}",
                 String::from_utf8_lossy(&made.stderr)
             );
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .unwrap()
-                .port();
             Self {
                 dir,
                 broker: None,
-                address: SocketAddr::from(([127, 0, 0, 1], port)),
+                address: SocketAddr::from(([127, 0, 0, 1], free_port())),
             }
         }
 
-        /// Starts the broker on the bench's port, and waits for it to listen.
+        /// Starts the broker on the bench's port, which a site may have been
+        /// given already, so if another process holds the port, it waits for
+        /// the port to come free and starts the broker on it again.
         fn start_broker(&mut self) {
+            let started = std::time::Instant::now();
+            loop {
+                match self.launch_broker() {
+                    Start::Running => return,
+                    Start::PortTaken => {
+                        assert!(
+                            started.elapsed() < NEVER,
+                            "another process held the broker's port for {NEVER:?}"
+                        );
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Start::Stopped(status) => self.stopped(status),
+                }
+            }
+        }
+
+        /// Starts mosquitto on the bench's port once, and waits until it's
+        /// running or has stopped.
+        fn launch_broker(&mut self) -> Start {
+            let log = self.dir.join("broker.log");
             let broker = Command::new(script("broker.sh"))
                 .arg(&self.dir)
                 .arg(self.address.port().to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(std::fs::File::create(self.dir.join("broker.log")).unwrap())
+                .stderr(std::fs::File::create(&log).unwrap())
                 .spawn()
                 .expect("scripts/broker.sh wouldn't run");
-            self.broker = Some(broker);
-            let started = std::time::Instant::now();
-            while std::net::TcpStream::connect(self.address).is_err() {
-                if let Some(Ok(Some(status))) = self.broker.as_mut().map(Child::try_wait) {
-                    panic!(
-                        "the broker stopped ({status}); it needs mosquitto: sudo apt install \
-                         mosquitto, then sudo systemctl disable --now mosquitto\n{}",
-                        self.log()
-                    );
-                }
-                assert!(started.elapsed() < NEVER, "no broker:\n{}", self.log());
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            start_of(self.broker.insert(broker), &log)
+        }
+
+        fn stopped(&self, status: ExitStatus) -> ! {
+            panic!(
+                "the broker stopped ({status}); it needs mosquitto: sudo apt install \
+                 mosquitto, then sudo systemctl disable --now mosquitto\n{}",
+                self.log()
+            );
         }
 
         fn log(&self) -> String {

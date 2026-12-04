@@ -9,7 +9,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -27,6 +27,49 @@ const NEVER: Duration = Duration::from_secs(10);
 
 /// A mosquitto of the test's own. Dropping it stops mosquitto and removes
 /// its directory.
+/// How many times a broker is started on a fresh port before its test
+/// gives up, when another process keeps taking the port first.
+const TRIES: u32 = 5;
+
+/// How mosquitto's start went, read from its log.
+enum Start {
+    /// It said it's running, which it says only once its listener is open,
+    /// so a client that connects now reaches it.
+    Running,
+    /// It exited with "Address already in use": another test took the port
+    /// between the pick and mosquitto's bind. A TCP connect alone can't
+    /// tell this from a start, since it may reach that test's listener.
+    PortTaken,
+    /// It exited for any other reason, with this status.
+    Stopped(ExitStatus),
+}
+
+/// Waits for mosquitto, run by `child` and logging to `log`, to start or
+/// stop, for `NEVER` at most.
+fn start_of(child: &mut Child, log: &Path) -> Start {
+    let started = std::time::Instant::now();
+    loop {
+        // The log is read after the exit is seen, so it holds the last lines.
+        let exited = child.try_wait().unwrap();
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if text.lines().any(|line| line.ends_with(" running")) {
+            return Start::Running;
+        }
+        if let Some(status) = exited {
+            return if text.contains("Address already in use") {
+                Start::PortTaken
+            } else {
+                Start::Stopped(status)
+            };
+        }
+        assert!(
+            started.elapsed() < NEVER,
+            "mosquitto didn't start within {NEVER:?}:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 struct Mosquitto {
     child: Child,
     dir: PathBuf,
@@ -43,52 +86,51 @@ impl Mosquitto {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("no free loopback port")
-            .port();
         let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mosquitto.conf");
-        let config = std::fs::read_to_string(template)
-            .unwrap()
-            .replace("@PORT@", &port.to_string());
-        std::fs::write(dir.join("mosquitto.conf"), config).unwrap();
-        let log = std::fs::File::create(dir.join("mosquitto.log")).unwrap();
-        let child = ["mosquitto", "/usr/sbin/mosquitto"]
-            .iter()
-            .find_map(|program| {
-                Command::new(program)
-                    .arg("-c")
-                    .arg(dir.join("mosquitto.conf"))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(log.try_clone().unwrap())
-                    .spawn()
-                    .ok()
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "this test needs mosquitto, which wouldn't run: sudo apt install \
-                     mosquitto, then sudo systemctl disable --now mosquitto"
-                )
-            });
-        let mut broker = Self {
-            child,
-            dir,
-            address: SocketAddr::from(([127, 0, 0, 1], port)),
-        };
-        let started = std::time::Instant::now();
-        while std::net::TcpStream::connect(broker.address).is_err() {
-            if let Ok(Some(status)) = broker.child.try_wait() {
-                panic!("mosquitto stopped ({status}):\n{}", broker.log());
+        let template = std::fs::read_to_string(template).unwrap();
+        let log = dir.join("mosquitto.log");
+        for _ in 0..TRIES {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .expect("no free loopback port")
+                .port();
+            let config = template.replace("@PORT@", &port.to_string());
+            std::fs::write(dir.join("mosquitto.conf"), config).unwrap();
+            let file = std::fs::File::create(&log).unwrap();
+            let mut child = ["mosquitto", "/usr/sbin/mosquitto"]
+                .iter()
+                .find_map(|program| {
+                    Command::new(program)
+                        .arg("-c")
+                        .arg(dir.join("mosquitto.conf"))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(file.try_clone().unwrap())
+                        .spawn()
+                        .ok()
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "this test needs mosquitto, which wouldn't run: sudo apt install \
+                         mosquitto, then sudo systemctl disable --now mosquitto"
+                    )
+                });
+            match start_of(&mut child, &log) {
+                Start::Running => {
+                    return Self {
+                        child,
+                        dir,
+                        address: SocketAddr::from(([127, 0, 0, 1], port)),
+                    };
+                }
+                Start::PortTaken => continue,
+                Start::Stopped(status) => panic!(
+                    "mosquitto stopped ({status}):\n{}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                ),
             }
-            assert!(
-                started.elapsed() < NEVER,
-                "mosquitto didn't listen within {NEVER:?}:\n{}",
-                broker.log()
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
-        broker
+        panic!("another process took mosquitto's port {TRIES} times running");
     }
 
     fn log(&self) -> String {
