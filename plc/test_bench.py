@@ -9,6 +9,7 @@ else), so nothing here needs the board.
 import asyncio
 import contextlib
 import io
+import json
 import logging
 import os
 import socket
@@ -104,6 +105,16 @@ class Bench(unittest.TestCase):
         self.assertIn(f'map: {len(bench.CHECKS)} of {len(bench.CHECKS)} as expected', text)
         self.assertIn('map: coil 0: exception 2, as expected', text)
         self.assertEqual(opta.writes, [])
+
+    def test_the_map_it_checks_is_the_one_the_projects_modbus_server_publishes(self):
+        with open(os.path.join(HERE, 'governor_plc', 'devices', 'servers', 'modbus.json')) as f:
+            mapping = json.load(f)['modbusSlaveConfig']['bufferMapping']
+        self.assertEqual(mapping, {
+            'holdingRegisters': {'qwCount': 0, 'mwCount': bench.HOLDING_COUNT, 'mdCount': 0, 'mlCount': 0},
+            'coils': {'qxBits': 0, 'mxBits': 0},
+            'discreteInputs': {'ixBits': 0},
+            'inputRegisters': {'iwCount': 0},
+        })
 
     def test_a_coil_that_answers_is_a_mismatch_and_fails_the_run(self):
         with SimulatedOpta(extra=[1]) as opta:

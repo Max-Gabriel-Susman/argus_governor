@@ -27,8 +27,13 @@
 //      passes: headerFileName generated.hpp, debug, lineMapping, every
 //      bundled .stlib (sorted by file name), no provided headers, no POU
 //      includes, and the MD5 of program.st.
-// A byte-for-byte comparison with the editor's own code is in
-// scripts/plc-check.sh's editor mode.
+// Before that, it checks the project files against the shapes the editor's
+// schemas accept, narrowed to what this project uses, and that every
+// located variable is backed, as the editor's I/O image check does: a bit
+// by a channel in the board's I/O mapping, a %MW word by the Modbus
+// server's %MW count. When this was written, its output was compared byte
+// for byte with the editor's own pipeline run on this project; nothing
+// here runs the editor's code.
 
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -322,12 +327,28 @@ for (const i of resource.instances) {
   if (!resource.tasks.some((t) => t.name === i.task)) fail(`project.json: instance ${i.name} names task ${i.task}, which isn't there`)
 }
 
-// Every bit the program locates in %IX or %QX has to be one of the board's
-// channels, as the I/O mapping screen lists them.
-const channels = new Map(device.vendorScreenDataByBoard['Arduino Opta']['io-mapping'].entries.map((e) => [e.iecAddress, e.channelName]))
+// The board's channels, as the I/O mapping screen lists them. The editor
+// builds from vendorScreenData, which always mirrors its copy for the board
+// in vendorScreenDataByBoard, so the two have to agree.
+const screens = device.vendorScreenData
+if (JSON.stringify(screens) !== JSON.stringify(device.vendorScreenDataByBoard['Arduino Opta'])) {
+  fail("devices/configuration.json: vendorScreenData differs from vendorScreenDataByBoard's copy for the Arduino Opta")
+}
+const channels = new Map(screens['io-mapping'].entries.map((e) => [e.iecAddress, e.channelName]))
+
+// Every located variable has to be backed, as the editor's build checks:
+// a bit in %IX or %QX by one of the board's channels, and a word in %MW by
+// the Modbus server's %MW count. Nothing else is backed in this project.
+const mwCount = server.modbusSlaveConfig.bufferMapping.holdingRegisters.mwCount
 for (const pou of pous) {
   for (const v of pou.variables) {
-    if (!v.location || !/^%[IQ]X/.test(v.location)) continue
+    if (!v.location) continue
+    const word = /^%MW(\d+)$/.exec(v.location)
+    if (word) {
+      if (Number(word[1]) >= mwCount) fail(`${pou.name}.${v.name} is at ${v.location}, past the Modbus server's ${mwCount} %MW words`)
+      continue
+    }
+    if (!/^%[IQ]X/.test(v.location)) fail(`${pou.name}.${v.name} is at ${v.location}, which nothing in the project backs`)
     if (!channels.has(v.location)) fail(`${pou.name}.${v.name} is at ${v.location}, which no Opta channel in the I/O mapping is`)
     console.log(`compile: ${pou.name}.${v.name} at ${v.location} is the Opta's ${channels.get(v.location)}`)
   }

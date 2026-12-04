@@ -45,6 +45,9 @@ INPUTS = {
 OUTPUT_WORDS = ("%MW16", "%MW17", "%MW18", "%MW19")
 OUTPUT_RELAYS = ("%QX0.0", "%QX0.1")
 
+# The project's one task, as docs/register-map.md gives it.
+SCAN_MS = 10
+
 BEAT_MS = 100  # how often the node changes the heartbeat
 FEED_MS = 100  # how often the simulator writes the current
 
@@ -88,6 +91,8 @@ class Compiled:
         self.lib.trip_located_write.argtypes = [ctypes.c_uint, ctypes.c_int]
         self.lib.trip_power_up()
         self.interval = self.lib.trip_interval_ms()
+        if self.interval != SCAN_MS:
+            raise SystemExit(f"check_trip: the program's task runs every {self.interval} ms, not {SCAN_MS}")
         self.index = self.located()
         wanted = list(INPUTS.values()) + list(OUTPUT_WORDS) + list(OUTPUT_RELAYS)
         missing = [a for a in wanted if a not in self.index]
