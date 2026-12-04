@@ -45,7 +45,7 @@ enum Start {
 }
 
 /// Waits for mosquitto, run by `child` and logging to `log`, to start or
-/// stop, for `NEVER` at most.
+/// stop, for `NEVER` at most, and stops it if it hasn't by then.
 fn start_of(child: &mut Child, log: &Path) -> Start {
     let started = std::time::Instant::now();
     loop {
@@ -62,10 +62,11 @@ fn start_of(child: &mut Child, log: &Path) -> Start {
                 Start::Stopped(status)
             };
         }
-        assert!(
-            started.elapsed() < NEVER,
-            "mosquitto didn't start within {NEVER:?}:\n{text}"
-        );
+        if started.elapsed() >= NEVER {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("mosquitto didn't start within {NEVER:?}:\n{text}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
