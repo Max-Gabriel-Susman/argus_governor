@@ -499,6 +499,33 @@ mod tests {
     }
 
     #[test]
+    fn a_mean_exactly_at_the_threshold_clears_it() {
+        let mut filter = new_filter(no_wait());
+        // Exact in binary: 20 bins at 0.5 average to 0.5.
+        let bin = Bin::Frame([0.5, 0.25, 0.25, 0.0]);
+        assert_eq!(fired_on(&mut filter, repeat(bin, 19)), []);
+        let fired = filter.push(bin).unwrap();
+        assert_eq!(fired.intent, Intent::Right);
+        assert_eq!(fired.confidence, 0.5);
+    }
+
+    #[test]
+    fn a_frame_its_priors_scale_past_f64s_range_counts_as_missed() {
+        // Only the ratios matter, so a prior this small is allowed, and
+        // 0.97 divided by it is past f64's range.
+        let priors = Priors::new([1e-310, 1.0, 1.0, 1.0]).unwrap();
+        let mut filter = Filter::new(no_wait(), priors).unwrap();
+        let up = Bin::Frame([0.0, 0.9, 0.05, 0.05]);
+        let past_range = Bin::Frame([0.97, 0.01, 0.01, 0.01]);
+        // Three of them in a row clear the window like any missed bins, so
+        // nothing fires until 20 more have filled it.
+        let bins = repeat(up, 17)
+            .chain(repeat(past_range, 3))
+            .chain(repeat(up, 20));
+        assert_eq!(fired_on(&mut filter, bins), [39]);
+    }
+
+    #[test]
     fn fourteen_of_20_bins_is_not_enough() {
         let mut filter = new_filter(no_wait());
         let bins = repeat(frame(Intent::Left, 0.9), 6).chain(repeat(frame(Intent::Up, 0.9), 14));
