@@ -626,6 +626,23 @@ mod tests {
         packets
     }
 
+    #[test]
+    fn why_a_session_closed_or_a_call_failed_reads_as_a_sentence() {
+        assert_eq!(
+            Closed::Refused(ConnectReturnCode::NotAuthorized).to_string(),
+            "the broker refused the connection: not authorized"
+        );
+        assert_eq!(Closed::PingTimeout.to_string(), "no PINGRESP in time");
+        assert_eq!(
+            Error::PingRespTimeoutNotUnderKeepAlive.to_string(),
+            "the PINGRESP timeout must be under the keepalive"
+        );
+        assert_eq!(
+            Error::Encode(EncodeError::ZeroPacketId).to_string(),
+            "a packet identifier of 0"
+        );
+    }
+
     fn events(client: &mut Client) -> Vec<Event> {
         std::iter::from_fn(|| client.next_event()).collect()
     }

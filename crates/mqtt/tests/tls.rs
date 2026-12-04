@@ -374,6 +374,12 @@ fn a_missing_file_is_named_in_the_error() {
             ..
         }
     ));
+    assert!(
+        error
+            .to_string()
+            .starts_with("can't read the client's certificate ("),
+        "{error}"
+    );
     assert!(error.to_string().contains("nobody.crt"), "{error}");
 }
 
@@ -395,6 +401,10 @@ fn an_authority_file_with_no_certificate_is_refused() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::NoCertificate(File::Authority)));
+    assert_eq!(
+        error.to_string(),
+        "the certificate authority has no certificate in it"
+    );
 }
 
 #[test]

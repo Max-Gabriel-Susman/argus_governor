@@ -1239,6 +1239,38 @@ mod tests {
     }
 
     #[test]
+    fn errors_and_return_codes_say_what_they_are() {
+        assert_eq!(
+            ConnectReturnCode::NotAuthorized.to_string(),
+            "not authorized"
+        );
+        assert_eq!(
+            TopicError::Wildcard.to_string(),
+            "a wildcard in a topic name"
+        );
+        assert_eq!(
+            DecodeError::TooLarge {
+                length: 300,
+                limit: 256
+            }
+            .to_string(),
+            "a packet of 300 bytes, over the limit of 256"
+        );
+        assert_eq!(
+            DecodeError::Topic(TopicError::Empty).to_string(),
+            "an empty topic"
+        );
+        assert_eq!(
+            EncodeError::PasswordWithoutUsername.to_string(),
+            "a password without a user name"
+        );
+        assert_eq!(
+            EncodeError::Topic(TopicError::BadWildcard).to_string(),
+            "a wildcard out of place in a topic filter"
+        );
+    }
+
+    #[test]
     fn reserved_and_qos_2_packet_types_are_errors() {
         assert_eq!(
             decode_all(&[0x00, 0]),
@@ -1246,6 +1278,15 @@ mod tests {
         );
         assert_eq!(
             decode_all(&[0xf0, 0]),
+            Err(DecodeError::ReservedPacketType(15))
+        );
+        // The type is what's wrong, whatever the flags say.
+        assert_eq!(
+            decode_all(&[0x01, 0]),
+            Err(DecodeError::ReservedPacketType(0))
+        );
+        assert_eq!(
+            decode_all(&[0xf3, 0]),
             Err(DecodeError::ReservedPacketType(15))
         );
         for first in [0x50, 0x62, 0x70] {
