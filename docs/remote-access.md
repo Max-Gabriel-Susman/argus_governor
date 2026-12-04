@@ -68,7 +68,7 @@ The site follows the Purdue model, with ISA/IEC 62443 zones and conduits, and ea
 | Site control (Level 2): the node | it runs only the kernel its loader verified; its limits ship with its image | the PLC's watchdog, and the battery controller's own limits |
 | Basic control (Level 1): the PLC and the battery controller, on the field network | **physical isolation only** | the E-stop in the contactor's coil circuit |
 
-The Level 1 field network is trusted only because it's physically isolated: a direct cable, static addresses on a subnet of its own, no default route and no DHCP. Modbus has no authentication, so anything on that network can write the PLC's register table, the trip's reset input included. That includes the debugger function codes that OpenPLC's board firmware always builds in, which can force values, stop the program and reboot the board into its bootloader. Its editor is kept disconnected during drills. A remote `plc` grant puts an operator on that network through the gateway, which is why it's its own role.
+The Level 1 field network is trusted only because it's physically isolated: a direct cable, static addresses on a subnet of its own, no default route and no DHCP. Modbus has no authentication, so anything on that network can write the PLC's holding registers, the heartbeat included. That includes the debugger function codes that OpenPLC's board firmware always builds in, which can force values, stop the program and reboot the board into its bootloader. Its editor is kept disconnected during drills. A remote `plc` grant puts an operator on that network through the gateway, which is why it's its own role.
 
 ### Who, and what bounds them
 

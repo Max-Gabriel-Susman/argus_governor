@@ -1,0 +1,538 @@
+{
+  "deviceBoard": "Arduino Opta",
+  "communicationPort": "/dev/ttyACM0",
+  "runtimeIpAddress": "",
+  "vendorScreenData": {
+    "module-configuration": {
+      "slots": [
+        "opta-builtin",
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "slotsConfig": {}
+    },
+    "io-mapping": {
+      "entries": [
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "O1",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.0",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "O2",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.1",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "O3",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.2",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "O4",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.3",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "LED1",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.4",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "LED2",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.5",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "LED3",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.6",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "LED4",
+          "channelType": "digitalOutput",
+          "dataType": "BOOL",
+          "iecAddress": "%QX0.7",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "BTN",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.0",
+          "alias": ""
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I1",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.1",
+          "alias": "",
+          "modeFieldId": "i1_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I2",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.2",
+          "alias": "",
+          "modeFieldId": "i2_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I3",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.3",
+          "alias": "",
+          "modeFieldId": "i3_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I4",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.4",
+          "alias": "",
+          "modeFieldId": "i4_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I5",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.5",
+          "alias": "",
+          "modeFieldId": "i5_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I6",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.6",
+          "alias": "",
+          "modeFieldId": "i6_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I7",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX0.7",
+          "alias": "",
+          "modeFieldId": "i7_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        },
+        {
+          "slot": 1,
+          "moduleId": "opta-builtin",
+          "moduleName": "Arduino Opta (built-in I/O)",
+          "channelName": "I8",
+          "channelType": "digitalInput",
+          "dataType": "BOOL",
+          "iecAddress": "%IX1.0",
+          "alias": "",
+          "modeFieldId": "i8_mode",
+          "modeOptions": [
+            "bool",
+            "analog",
+            "analog_real"
+          ],
+          "modeValue": "bool"
+        }
+      ]
+    },
+    "network": {
+      "enabled": true,
+      "interface": "Ethernet",
+      "enable_dhcp": false,
+      "ip_address": "10.98.0.10",
+      "subnet": "255.255.255.0",
+      "gateway": "",
+      "dns": ""
+    }
+  },
+  "vendorScreenDataByBoard": {
+    "OpenPLC Simulator": {},
+    "Arduino Opta": {
+      "module-configuration": {
+        "slots": [
+          "opta-builtin",
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "slotsConfig": {}
+      },
+      "io-mapping": {
+        "entries": [
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "O1",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.0",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "O2",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.1",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "O3",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.2",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "O4",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.3",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "LED1",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.4",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "LED2",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.5",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "LED3",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.6",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "LED4",
+            "channelType": "digitalOutput",
+            "dataType": "BOOL",
+            "iecAddress": "%QX0.7",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "BTN",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.0",
+            "alias": ""
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I1",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.1",
+            "alias": "",
+            "modeFieldId": "i1_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I2",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.2",
+            "alias": "",
+            "modeFieldId": "i2_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I3",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.3",
+            "alias": "",
+            "modeFieldId": "i3_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I4",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.4",
+            "alias": "",
+            "modeFieldId": "i4_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I5",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.5",
+            "alias": "",
+            "modeFieldId": "i5_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I6",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.6",
+            "alias": "",
+            "modeFieldId": "i6_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I7",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX0.7",
+            "alias": "",
+            "modeFieldId": "i7_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          },
+          {
+            "slot": 1,
+            "moduleId": "opta-builtin",
+            "moduleName": "Arduino Opta (built-in I/O)",
+            "channelName": "I8",
+            "channelType": "digitalInput",
+            "dataType": "BOOL",
+            "iecAddress": "%IX1.0",
+            "alias": "",
+            "modeFieldId": "i8_mode",
+            "modeOptions": [
+              "bool",
+              "analog",
+              "analog_real"
+            ],
+            "modeValue": "bool"
+          }
+        ]
+      },
+      "network": {
+        "enabled": true,
+        "interface": "Ethernet",
+        "enable_dhcp": false,
+        "ip_address": "10.98.0.10",
+        "subnet": "255.255.255.0",
+        "gateway": "",
+        "dns": ""
+      }
+    },
+    "Arduino Edge Control": {}
+  },
+  "selectedPlatformOptions": {},
+  "vppPackagePinsByBoard": {
+    "Arduino Opta": {
+      "packageId": "com.openplc.arduino-industrial",
+      "version": "2.2.0",
+      "contentHash": "sha256:2bfedd664837aaeba2f065201666a61b73421ba4e3c33222e97a351d379791d2"
+    },
+    "Arduino Edge Control": {
+      "packageId": "com.openplc.arduino-industrial",
+      "version": "2.2.0",
+      "contentHash": "sha256:2bfedd664837aaeba2f065201666a61b73421ba4e3c33222e97a351d379791d2"
+    }
+  },
+  "persistentStorageByBoard": {
+    "OpenPLC Simulator": {
+      "enabled": false,
+      "path": "",
+      "flushSeconds": 5
+    }
+  },
+  "targetDevice": {
+    "orchestratorId": "",
+    "deviceId": "",
+    "deviceName": ""
+  }
+}

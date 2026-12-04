@@ -1,0 +1,131 @@
+(* The PLC's trip: a stale heartbeat, a contactor that doesn't do what it's
+   told, or a power-up de-energizes, and only a local reset brings it back.
+   docs/register-map.md ("The PLC's trip") is the specification: its state
+   table, timings and registers. Fail-safe behavior, not a certified
+   safety function.
+
+   Written for the Arduino Opta under OpenPLC Editor 4.4.0, which compiles
+   it with STruC++ 0.8.1 (docs/references.md pins both). Standard IEC
+   61131-3 Structured Text, with TON as the only function block: every TON
+   is called once per scan, before the CASE, with its input computed from
+   the state and the inputs; the CASE makes at most one transition; and the
+   outputs are set after it from the state alone. The project's one task
+   runs it every 10 ms.
+
+   Holding register n is %MWn (the Modbus server publishes no %QW). The
+   heartbeat, the current and its counter come in over Modbus; the reset
+   button and the contactor's feedback are the Opta's USER button and
+   input I1; relays 1 and 2 are the Opta's; the state and the three
+   readbacks go out in holding registers 16 to 19.
+
+   The state is an INT, 0 to 3, so the number can go out in a register as
+   it is:
+     0 TRIPPED   relay 1 open,   relay 2 open   (the state at power-up)
+     1 STARTING  relay 1 closed, relay 2 open
+     2 RUNNING   relay 1 closed, relay 2 closed
+     3 STOPPING  relay 1 closed, relay 2 open
+   Relay 1 is the contactor, relay 2 the battery controller's enable. *)
+
+PROGRAM trip
+  VAR
+    heartbeat : INT AT %MW0; (* holding register 0: the node's counter; any change is a beat *)
+    current : INT AT %MW8; (* holding register 8: the measured current, tenths of an amp, signed (simulated) *)
+    current_count : INT AT %MW9; (* holding register 9: bumped with every write of the current *)
+    reset_button : BOOL AT %IX0.0; (* the USER button, TRUE while pressed *)
+    feedback_contact : BOOL AT %IX0.1; (* input I1, the contactor's feedback contact, TRUE while closed *)
+    relay1 : BOOL AT %QX0.0; (* relay 1, the contactor *)
+    relay2 : BOOL AT %QX0.1; (* relay 2, the enable *)
+    state_out : INT AT %MW16; (* holding register 16: the state number, 0 to 3 *)
+    relay1_out : INT AT %MW17; (* holding register 17: 1 while relay 1 is closed *)
+    relay2_out : INT AT %MW18; (* holding register 18: 1 while relay 2 is closed *)
+    feedback_out : INT AT %MW19; (* holding register 19: 1 while the feedback reads closed *)
+    state : INT := 0;
+    heartbeat_prev : INT := 0;
+    heartbeat_seen : BOOL := FALSE;
+    heartbeat_changed : BOOL := FALSE;
+    heartbeat_healthy : BOOL := FALSE;
+    count_prev : INT := 0;
+    count_seen : BOOL := FALSE;
+    count_changed : BOOL := FALSE;
+    current_fresh : BOOL := FALSE;
+    current_low : BOOL := FALSE;
+    feedback : BOOL := FALSE;
+    reset_pressed : BOOL := FALSE;
+    reset_prev : BOOL := TRUE; (* TRUE at power-up, so a button held through a power-up or an upload has to be released and pressed again *)
+    reset_edge : BOOL := FALSE;
+    heartbeat_quiet : TON; (* the heartbeat unchanged for 1 s: stale *)
+    count_quiet : TON; (* the current's counter unchanged for 500 ms: stale *)
+    settle : TON; (* STARTING, the feedback closed for 200 ms unbroken *)
+    no_feedback : TON; (* STARTING, the feedback open for 500 ms *)
+    start_limit : TON; (* STARTING for 1 s in all *)
+    feedback_lost : TON; (* RUNNING, the feedback open for 100 ms *)
+    stop_limit : TON; (* STOPPING for 2 s *)
+  END_VAR
+
+(* The inputs. *)
+feedback := feedback_contact;
+reset_pressed := reset_button;
+reset_edge := reset_pressed AND NOT reset_prev;
+reset_prev := reset_pressed;
+
+(* Healthy means changed within 1 s and at least once since power-up:
+   until the first change, a quiet timer alone would read healthy. *)
+heartbeat_changed := heartbeat <> heartbeat_prev;
+heartbeat_prev := heartbeat;
+IF heartbeat_changed THEN
+  heartbeat_seen := TRUE;
+END_IF;
+heartbeat_quiet(IN := NOT heartbeat_changed, PT := T#1s);
+heartbeat_healthy := heartbeat_seen AND NOT heartbeat_quiet.Q;
+
+(* The current reading is fresh on the same terms, by its counter. Low
+   means under 0.5 A either way: 4 tenths or less in magnitude, so a
+   reading out of range (-32768 among them) is never low. *)
+count_changed := current_count <> count_prev;
+count_prev := current_count;
+IF count_changed THEN
+  count_seen := TRUE;
+END_IF;
+count_quiet(IN := NOT count_changed, PT := T#500ms);
+current_fresh := count_seen AND NOT count_quiet.Q;
+current_low := current > -5 AND current < 5;
+
+(* Every state timer, once per scan, before the CASE. *)
+settle(IN := state = 1 AND feedback, PT := T#200ms);
+no_feedback(IN := state = 1 AND NOT feedback, PT := T#500ms);
+start_limit(IN := state = 1, PT := T#1s);
+feedback_lost(IN := state = 2 AND NOT feedback, PT := T#100ms);
+stop_limit(IN := state = 3, PT := T#2s);
+
+CASE state OF
+  0: (* TRIPPED, latched *)
+    IF reset_edge AND heartbeat_healthy AND NOT feedback THEN
+      state := 1;
+    END_IF;
+  1: (* STARTING: the tripping conditions come first *)
+    IF NOT heartbeat_healthy OR no_feedback.Q OR start_limit.Q THEN
+      state := 0;
+    ELSIF settle.Q THEN
+      state := 2;
+    END_IF;
+  2: (* RUNNING *)
+    IF NOT heartbeat_healthy OR feedback_lost.Q THEN
+      state := 3;
+    END_IF;
+  3: (* STOPPING: waits for the current to fall *)
+    IF (current_fresh AND current_low) OR stop_limit.Q THEN
+      state := 0;
+    END_IF;
+ELSE
+  state := 0;
+END_CASE;
+
+(* The outputs, from the state alone. *)
+relay1 := state = 1 OR state = 2 OR state = 3;
+relay2 := state = 2;
+state_out := state;
+IF relay1 THEN relay1_out := 1; ELSE relay1_out := 0; END_IF;
+IF relay2 THEN relay2_out := 1; ELSE relay2_out := 0; END_IF;
+IF feedback THEN feedback_out := 1; ELSE feedback_out := 0; END_IF;
+
+END_PROGRAM

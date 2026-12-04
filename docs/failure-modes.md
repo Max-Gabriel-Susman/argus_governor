@@ -155,4 +155,4 @@ With `--input-node`, it also takes the decoder adapter's steps over the broker, 
 - Downsampling before the store fills, the plan's policy for long outages; today, new samples are lost, and counted, once it's full.
 - A real host's side: its database. The stand-in host has TLS and Sparkplug B's STATE topic in its Sparkplug mode, but it isn't a real host.
 - A link that's slow or lossy rather than down: the drill only cuts it (netem profiles are planned).
-- Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC (milestone 3b) and the node (milestone 5).
+- Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC's trip running on the Opta (milestone 5b; it's built and checked compiled, not yet on the board) and the node (milestone 5).

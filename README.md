@@ -35,7 +35,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Started: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime from the published schema, the site's metrics, the session as a state machine, the [host's side of it](#the-hosts-side-of-the-session), and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node), its session as a state machine, and the host's check that takes each of its steps once, with `governor_input --sparkplug` running that node, tested against the bench's broker, and the stand-in host taking its steps with `--input-node`, tested with the test playing the adapter through its session; and `governor_mqtt`, the [MQTT 3.1.1 client](#the-mqtt-client): the packets and the client's session with no I/O, with unit and property tests, and behind features, the task that runs a session over a stream, tested against a real mosquitto, and TLS 1.3 from our own authority with a client certificate, tested against a TLS server in the test and against the bench's broker; and the gateway's [Sparkplug uplink](#the-gateways-sparkplug-uplink), its default, which needs only `--certs DIR`, tested against the bench's broker with the test playing the host; and the stand-in host's [Sparkplug mode](#the-stand-in-hosts-sparkplug-mode), the sites' primary host over the broker, tested the same way with the test playing a site, and the two run together through the broker by `scripts/sparkplug-e2e.sh` in CI, and through the [outage drill over Sparkplug](#over-sparkplug), also in CI: the four outages, both promises, and from the host's side each birth heard before any data, a killed gateway's will, and replays flagged with their original times, and the link's [bytes per site per day](#bandwidth) over Sparkplug beside JSON lines'. With the drill passing over Sparkplug, it's the gateway's default uplink, and `--uplink json` asks for the JSON-lines link. [docs/sparkplug.md](docs/sparkplug.md) has the rules |
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, and the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to. The gateway's Sparkplug uplink is in, but untried against Ignition |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
-| PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for OpenPLC v3, checked compiled, not yet in its runtime: [`plc/trip.st`](#the-plcs-trip), compiled by OpenPLC v3's matiec at a pinned commit and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`; the same table over Modbus TCP against OpenPLC v3's runtime in Docker is written, for running by hand, and hasn't run yet. The Opta (milestone 5b) comes next |
+| PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for the Arduino Opta under OpenPLC v4, checked compiled, not yet built in the editor or run on the board: [`plc/governor_plc`](#the-plcs-trip), an editor project compiled with STruC++ the way OpenPLC Editor 4.4.0 does and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`. The Opta's acceptance test (milestone 5b) comes next |
 | Specs | Over-the-air updates and remote access with its threat model, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md) and [docs/remote-access.md](docs/remote-access.md). Nothing in them is built. The decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are decided, with the alternatives considered; how the node's loader is authenticated is still open |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
@@ -193,10 +193,12 @@ argus_governor/
 │   ├── remote-access.md        remote access and the threat model: the specification, planned
 │   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist, planned
 │   └── sparkplug.md            Sparkplug B: the topics, birth and death, the session rules, the metrics
-├── plc/                        the PLC's trip, for OpenPLC v3
-│   ├── trip.st                 the program, in IEC 61131-3 Structured Text
+├── plc/                        the PLC's trip, for the Arduino Opta under OpenPLC v4
+│   ├── governor_plc/           the OpenPLC Editor project: the program, its task, the board and the Modbus server
+│   ├── compile.mjs             checks the project's files and compiles it with STruC++ as the editor does
+│   ├── package.json            the npm packages the compile needs, pinned in package-lock.json
 │   ├── harness.cpp             runs the compiled program a scan at a time, for the checks
-│   └── check_trip.py           its state table as scenarios, on the compiled program or over Modbus TCP
+│   └── check_trip.py           its state table as scenarios, on the compiled program
 ├── fuzz/                       fuzz targets for the decoders, a cargo-fuzz crate outside the workspace
 │   ├── fuzz_targets/           Modbus TCP and RTU frames, the Sparkplug payload, the MQTT packet
 │   └── seeds/                  a few good inputs per target to start from
@@ -221,7 +223,7 @@ argus_governor/
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
-│   ├── plc-check.sh            builds the PLC's trip with OpenPLC v3's matiec and checks it; with runtime, in OpenPLC's runtime in Docker
+│   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link
 │   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
@@ -259,7 +261,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what OpenPLC v3's matiec needs to build for the PLC's check, `g++ make autoconf automake bison flex libfl-dev` (`sudo apt install sqlite3 python3-venv mosquitto openssl g++ make autoconf automake bison flex libfl-dev`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what the PLC's check needs, `curl xz-utils g++` (`sudo apt install sqlite3 python3-venv mosquitto openssl curl xz-utils g++`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -341,7 +343,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests (with every feature, and the MQTT client without its I/O features too), the loader for UEFI with and without its `qemu` feature, and the kernel, the core, the decoder input's filter and the Modbus codec for bare metal;
 3. the tests, with every feature: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, the Sparkplug rules and the MQTT client, the Sparkplug codec against its payload vectors, the MQTT client against a mosquitto it starts itself, and its TLS against a server in the test, the bench's broker, the gateway's Sparkplug uplink and the stand-in host's Sparkplug mode against that broker;
-4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, the [Modbus codec](#the-modbus-codec) against the simulator and pymodbus's framers, the tests of the SunSpec profile's check and of [Ignition's scripts](#ignition), and [the PLC's trip](#the-plcs-trip), compiled with OpenPLC v3's matiec and driven through its state table (`scripts/plc-check.sh`);
+4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, the [Modbus codec](#the-modbus-codec) against the simulator and pymodbus's framers, the tests of the SunSpec profile's check and of [Ignition's scripts](#ignition), and [the PLC's trip](#the-plcs-trip), compiled with STruC++ as OpenPLC Editor 4.4.0 does and driven through its state table (`scripts/plc-check.sh`);
 5. the [Sparkplug end-to-end run](#the-stand-in-hosts-sparkplug-mode) (`scripts/sparkplug-e2e.sh`);
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
@@ -367,7 +369,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The host's side of the session](#the-hosts-side-of-the-session): each node unknown, born, or not born with a rebirth asked for, in `crates/sparkplug/src/host.rs`.
 - [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. The gateway, the stand-in host and the decoder adapter use it for their Sparkplug links.
 - [An update](docs/ota.md#the-updates-states), planned: from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state.
-- [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/trip.st`, checked row by row by `plc/check_trip.py`.
+- [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/governor_plc/pous/programs/trip.st`, checked row by row by `plc/check_trip.py`.
 
 ## Leases and limits
 
@@ -430,20 +432,24 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 ## The PLC's trip
 
-`plc/trip.st` is the PLC's trip, in IEC 61131-3 Structured Text: it watches the node's heartbeat and the contactor's feedback, and on a stale heartbeat or a contactor that doesn't do what it's told it drops the battery controller's enable, then opens the contactor once the current has fallen or after 2 s, and stays tripped until a local reset. That's fail-safe behavior, not a certified safety function. [docs/register-map.md](docs/register-map.md#the-plcs-trip) is its specification: the state table, the timings and the registers, with the reasons for each.
+`plc/governor_plc` is the PLC's trip, an OpenPLC Editor 4.4.0 project for the Arduino Opta. Its program, `pous/programs/trip.st`, in IEC 61131-3 Structured Text, watches the node's heartbeat and the contactor's feedback, and on a stale heartbeat or a contactor that doesn't do what it's told it drops the battery controller's enable, then opens the contactor once the current has fallen or after 2 s, and stays tripped until a local reset on the Opta's USER button. That's fail-safe behavior, not a certified safety function. [docs/register-map.md](docs/register-map.md#the-plcs-trip) is its specification: the state table, the timings and the registers, with the reasons for each.
 
-It's written for OpenPLC v3's runtime, a Modbus TCP slave, and compiled by OpenPLC v3's own compiler, matiec. The current, the reset and the contactor's feedback come in through holding registers, stand-ins for the wires the Opta will have. `scripts/plc-check.sh` fetches OpenPLC v3 at a pinned commit (the compiler and its library, about 20 MB, into `target/plc/`), builds matiec once, compiles the program with the flags OpenPLC's runtime uses, and runs `plc/check_trip.py`: 28 scenarios that walk every row of the state table, each timing just under and just over its limit, on the compiled program, a 10 ms scan at a time on a stepped clock. What runs where:
+The project's files are as the editor writes them, and the board, slot and I/O mapping entries are from a working Opta project. To build and upload it (this hasn't been done yet), with OpenPLC Editor 4.4.0 and its Arduino Opta package, com.openplc.arduino-industrial 2.2.0, installed:
 
-- `scripts/ci.sh`, and CI on every push: the compiled program. About 20 s the first time, while matiec builds, and a couple of seconds after.
-- By hand, with Docker: `scripts/plc-check.sh runtime` builds OpenPLC v3's image from its own Dockerfile at the same commit, once, tagged with the commit, runs it with its web interface and Modbus server on loopback ports only, uploads and compiles the program through the web interface as a user would, and runs the same scenarios over Modbus TCP on the wall clock, restarting the program before each, then removes the container. One scenario, a reset held through a power-up, can't be set up over Modbus and is skipped there. **It hasn't been run yet**, so the program has been checked against OpenPLC's compiler and not yet inside its runtime.
+1. In the editor, **File > Open**, then the `plc/governor_plc` folder.
+2. Build it, and read the build's output for errors. The editor writes its build into `plc/governor_plc/build/`, which git ignores.
+3. With the Opta on USB, upload it. The Opta then answers Modbus TCP at 10.98.0.10, port 502, unit 1.
+
+The editor may write the files back with their keys in another order when it saves; that changes nothing it reads.
+
+How CI checks it: `scripts/plc-check.sh` checks the project's files against the shapes the editor's schemas accept, compiles the program to C++ with STruC++ 0.8.1 the way the editor does (`plc/compile.mjs`), builds that C++ with `plc/harness.cpp` into a library, and runs `plc/check_trip.py`: 26 scenarios that walk every row of the state table, each timing just under and just over its limit, on the compiled program, a 10 ms scan at a time on a stepped clock, with the button and the feedback set through their input bits. It fetches STruC++ from its release, checked against its SHA-256, and the npm packages `plc/package-lock.json` pins, into `target/plc/`, once; it needs Node.js 22 or later, and without it on PATH it fetches a pinned Node.js release, or says SKIP and why where it can't. `scripts/ci.sh`, and CI on every push, run it; it takes about 10 s the first time and a few seconds after.
 
 ```
 scripts/plc-check.sh                  # the compiled program, as ci.sh runs it
-scripts/plc-check.sh runtime          # in OpenPLC v3's runtime; needs Docker
 .venv/bin/python plc/check_trip.py --help
 ```
 
-Each scenario prints `ok`, `FAIL` with what it expected and saw, or `SKIP` with why, and the last line counts them. Nothing here has run on the Opta: its acceptance test, milestone 5b, measures the real timings on its inputs.
+Each scenario prints `ok` or `FAIL` with what it expected and saw, and the last line counts them. Nothing here has run on the Opta: its acceptance test, milestone 5b, measures the real timings on its inputs.
 
 ## Mutation testing
 

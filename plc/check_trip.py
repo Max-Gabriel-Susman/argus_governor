@@ -1,66 +1,55 @@
 #!/usr/bin/env python3
 """Drive the PLC's trip through every row of its state table.
 
-The same scenarios run against either of two things:
-
-  --compiled LIB   the program as matiec compiles it, built with
-                   plc/harness.cpp into a shared library, on a clock this
-                   script steps one scan at a time. No runtime, no network:
-                   scripts/plc-check.sh builds the library, and scripts/ci.sh
-                   runs this on every push.
-  --modbus HOST:PORT --http URL
-                   the program running on OpenPLC v3's runtime, over Modbus
-                   TCP, on the wall clock. The runtime's web interface at URL
-                   restarts the program before each scenario, so each starts
-                   from a power-up. scripts/plc-check.sh runtime starts the
-                   runtime in Docker and runs this against it.
+The program as STruC++ compiles it from the editor project in
+plc/governor_plc, built with plc/harness.cpp into a shared library, on a
+clock this script steps one scan at a time. No board, no network:
+scripts/plc-check.sh builds the library, and scripts/ci.sh runs this on
+every push.
 
 Each scenario plays the node (the heartbeat), the battery simulator (the
 measured current and its counter) and the panel (the reset button and the
-contactor's feedback contact), all simulated, and checks the state and the
-relays through the trip's output block: the state number and the relays in
-input registers 0 to 3, and the relays again as coils 0 and 1. Every read
-also checks that the relays are the state's one pattern. The registers are
+contactor's feedback contact), all simulated. It writes the heartbeat and
+the current into %MW0, %MW8 and %MW9, where Modbus writes them on the
+Opta, and the button and the feedback into %IX0.0 and %IX0.1, where the
+board's inputs put them, and checks the state and the relays through the
+trip's output block: the state number and the readbacks in %MW16 to
+%MW19, and the relays themselves, %QX0.0 and %QX0.1. Every read also
+checks that the relays are the state's one pattern. The registers are
 docs/register-map.md's ("The PLC's trip").
 
-Timings are checked in a window: on the compiled program from the nominal
-value to two scans after it, and over Modbus from 40 ms before to 150 ms
-after, for the wall clock, the network and the runtime's scheduling.
+Timings are checked in a window, from the nominal value to two scans
+after it.
 
-Needs Python 3.10 or later; --modbus also needs pymodbus, as pinned in
-sim/battery/requirements.txt. Exits 0 when every scenario passes.
+Needs Python 3.10 or later. Exits 0 when every scenario passes.
 """
 
 import argparse
 import ctypes
-import http.cookiejar
 import os
 import sys
-import time
-import urllib.parse
-import urllib.request
 
 TRIPPED, STARTING, RUNNING, STOPPING = 0, 1, 2, 3
 NAMES = {TRIPPED: "TRIPPED", STARTING: "STARTING", RUNNING: "RUNNING", STOPPING: "STOPPING"}
 # Each state's one output pattern: relay 1 (the contactor), relay 2 (the enable).
 PATTERN = {TRIPPED: (0, 0), STARTING: (1, 0), RUNNING: (1, 1), STOPPING: (1, 0)}
 
-# The inputs: holding registers, and the located variables behind them.
-# OpenPLC v3 serves %MWn as holding register 1024 + n.
+# The located variables the scenarios write, and those they read.
 INPUTS = {
-    "heartbeat": (1024, "__MW0"),
-    "current": (1032, "__MW8"),
-    "current_count": (1033, "__MW9"),
-    "reset": (1040, "__MW16"),
-    "feedback": (1048, "__MW24"),
+    "heartbeat": "%MW0",
+    "current": "%MW8",
+    "current_count": "%MW9",
+    "reset": "%IX0.0",
+    "feedback": "%IX0.1",
 }
-# The outputs: input registers 0 to 3 (%IW0 to %IW3) and coils 0 and 1
-# (%QX0.0 and %QX0.1).
-OUTPUT_REGISTERS = ("__IW0", "__IW1", "__IW2", "__IW3")
-OUTPUT_COILS = ("__QX0_0", "__QX0_1")
+OUTPUT_WORDS = ("%MW16", "%MW17", "%MW18", "%MW19")
+OUTPUT_RELAYS = ("%QX0.0", "%QX0.1")
 
 BEAT_MS = 100  # how often the node changes the heartbeat
 FEED_MS = 100  # how often the simulator writes the current
+
+AREAS = {0: "I", 1: "Q", 2: "M"}
+SIZES = {0: "X", 1: "B", 2: "W", 3: "D", 4: "L"}
 
 
 class Failure(Exception):
@@ -79,8 +68,8 @@ class Outputs:
     def __repr__(self):
         name = NAMES.get(self.state, "unknown")
         return (
-            f"state {self.state} ({name}), relay 1 {self.relay1}, relay 2 {self.relay2}, "
-            f"feedback {self.feedback}, coils {self.coil1} {self.coil2}"
+            f"state {self.state} ({name}), readbacks: relay 1 {self.relay1}, relay 2 {self.relay2}, "
+            f"feedback {self.feedback}; relays {self.coil1} {self.coil2}"
         )
 
 
@@ -89,19 +78,37 @@ class Compiled:
 
     early_ms = 0
     late_ms = 20
-    power_up_writes = True
 
     def __init__(self, path):
         self.lib = ctypes.CDLL(os.path.abspath(path))
         self.lib.trip_interval_ms.restype = ctypes.c_ulong
+        self.lib.trip_located_count.restype = ctypes.c_uint
+        self.lib.trip_located_read.restype = ctypes.c_int
+        self.lib.trip_located_read.argtypes = [ctypes.c_uint]
+        self.lib.trip_located_write.argtypes = [ctypes.c_uint, ctypes.c_int]
+        self.lib.trip_power_up()
         self.interval = self.lib.trip_interval_ms()
-        self.inputs = {
-            name: ctypes.POINTER(ctypes.c_int16).in_dll(self.lib, symbol)
-            for name, (_, symbol) in INPUTS.items()
-        }
-        self.registers = [ctypes.POINTER(ctypes.c_int16).in_dll(self.lib, s) for s in OUTPUT_REGISTERS]
-        self.coils = [ctypes.POINTER(ctypes.c_uint8).in_dll(self.lib, s) for s in OUTPUT_COILS]
+        self.index = self.located()
+        wanted = list(INPUTS.values()) + list(OUTPUT_WORDS) + list(OUTPUT_RELAYS)
+        missing = [a for a in wanted if a not in self.index]
+        if missing:
+            raise SystemExit(f"check_trip: the program has no located variable at {', '.join(missing)}")
         self.scans = 0
+
+    def located(self):
+        """Each located variable's index in the program's table, by address."""
+        index = {}
+        area, size, byte, bit = (ctypes.c_uint() for _ in range(4))
+        for i in range(self.lib.trip_located_count()):
+            if not self.lib.trip_located_address(
+                i, ctypes.byref(area), ctypes.byref(size), ctypes.byref(byte), ctypes.byref(bit)
+            ):
+                continue
+            address = f"%{AREAS[area.value]}{SIZES[size.value]}{byte.value}"
+            if size.value == 0:
+                address += f".{bit.value}"
+            index[address] = i
+        return index
 
     def power_up(self):
         self.lib.trip_power_up()
@@ -112,12 +119,20 @@ class Compiled:
         return self.scans * self.interval
 
     def write(self, name, value):
-        self.inputs[name][0] = ctypes.c_int16(value & 0xFFFF).value
+        address = INPUTS[name]
+        if address.startswith("%IX"):
+            value = 1 if value else 0
+        else:
+            value = ctypes.c_int16(value & 0xFFFF).value
+        self.lib.trip_located_write(self.index[address], value)
+
+    def get(self, address):
+        return self.lib.trip_located_read(self.index[address])
 
     def read(self):
-        r = [p[0] for p in self.registers]
-        c = [p[0] for p in self.coils]
-        return Outputs(r[0], r[1], r[2], r[3], c[0], c[1])
+        w = [self.get(a) for a in OUTPUT_WORDS]
+        r = [self.get(a) for a in OUTPUT_RELAYS]
+        return Outputs(w[0], w[1], w[2], w[3], r[0], r[1])
 
     def poll(self):
         self.lib.trip_scan()
@@ -125,80 +140,6 @@ class Compiled:
 
     def close(self):
         pass
-
-
-class Runtime:
-    """OpenPLC v3's runtime over Modbus TCP, on the wall clock."""
-
-    early_ms = 40
-    late_ms = 150
-    power_up_writes = False
-    poll_ms = 10
-
-    def __init__(self, address, url, user, password, unit):
-        from pymodbus.client import ModbusTcpClient
-
-        host, _, port = address.rpartition(":")
-        if not host:
-            raise SystemExit("check_trip: --modbus wants HOST:PORT")
-        self.client = ModbusTcpClient(host, port=int(port), timeout=2, retries=1)
-        self.unit = unit
-        self.url = url.rstrip("/")
-        self.web = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
-        )
-        form = urllib.parse.urlencode({"username": user, "password": password}).encode()
-        page = self.web.open(self.url + "/login", data=form, timeout=30).read().decode(errors="replace")
-        if "Bad credentials" in page or 'name="password"' in page or "name='password'" in page:
-            raise SystemExit("check_trip: the runtime's web interface refused the login")
-        self.next_poll = time.monotonic()
-
-    def power_up(self):
-        # Stopping and starting the program runs it from its initial values,
-        # with every located variable 0, as at a power-up.
-        self.client.close()
-        self.web.open(self.url + "/stop_plc", timeout=60).read()
-        self.web.open(self.url + "/start_plc", timeout=60).read()
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                if self.client.connect():
-                    self.read()
-                    break
-            except Exception:  # noqa: BLE001 - any failure here means not up yet
-                pass
-            if time.monotonic() > deadline:
-                raise Failure("the runtime's Modbus server didn't come back within 30 s of a restart")
-            time.sleep(0.2)
-        self.next_poll = time.monotonic()
-
-    def now_ms(self):
-        return time.monotonic() * 1000.0
-
-    def write(self, name, value):
-        address = INPUTS[name][0]
-        reply = self.client.write_register(address, value & 0xFFFF, device_id=self.unit)
-        if reply.isError():
-            raise Failure(f"writing {name} (holding register {address}): {reply}")
-
-    def read(self):
-        regs = self.client.read_input_registers(0, count=4, device_id=self.unit)
-        coils = self.client.read_coils(0, count=2, device_id=self.unit)
-        if regs.isError() or coils.isError():
-            raise Failure(f"reading the trip's outputs: {regs if regs.isError() else coils}")
-        r = [ctypes.c_int16(v).value for v in regs.registers]
-        return Outputs(r[0], r[1], r[2], r[3], int(coils.bits[0]), int(coils.bits[1]))
-
-    def poll(self):
-        self.next_poll += self.poll_ms / 1000.0
-        pause = self.next_poll - time.monotonic()
-        if pause > 0:
-            time.sleep(pause)
-        else:
-            self.next_poll = time.monotonic()
-
-    def close(self):
-        self.client.close()
 
 
 class Run:
@@ -348,9 +289,9 @@ class Run:
 SCENARIOS = []
 
 
-def scenario(compiled_only=None):
+def scenario():
     def register(fn):
-        SCENARIOS.append((fn.__name__, fn, compiled_only))
+        SCENARIOS.append((fn.__name__, fn))
         return fn
 
     return register
@@ -405,21 +346,11 @@ def a_held_reset_starts_nothing_until_it_is_released_and_pressed_again(run):
     run.until(STARTING, 0, pressed, "the reset released and pressed again")
 
 
-@scenario(compiled_only="the runtime zeroes every register before its Modbus server starts")
+@scenario()
 def a_reset_held_through_power_up_is_no_press(run):
     run.plc.write("reset", 1)
     run.start_beating()
     run.holds(TRIPPED, 500, "the reset held from power-up")
-
-
-@scenario()
-def a_reset_register_holding_anything_but_1_is_no_press(run):
-    run.healthy()
-    for value in (2, 0xFFFF, 0x0101):
-        run.plc.write("reset", value)
-        run.wait(50)
-        run.plc.write("reset", 0)
-        run.holds(TRIPPED, 100, f"the reset register written {value}")
 
 
 @scenario()
@@ -492,14 +423,6 @@ def the_feedback_open_for_less_than_100_ms_changes_nothing(run):
 
 
 @scenario()
-def a_feedback_register_holding_anything_but_1_reads_open(run):
-    run.running()
-    run.plc.write("feedback", 2)
-    opened = run.plc.now_ms()
-    run.until(STOPPING, 100, opened, "the feedback register written 2")
-
-
-@scenario()
 def a_reset_while_running_changes_nothing(run):
     run.running()
     run.press_reset()
@@ -537,7 +460,7 @@ def a_stale_low_current_reading_waits_the_full_2_s(run):
     run.until(TRIPPED, 2000, entered, "a 0 A reading over 500 ms old")
 
 
-@scenario(compiled_only="it needs two timers to end on the same scan")
+@scenario()
 def a_stale_heartbeat_on_the_scan_the_settle_ends_still_trips_it(run):
     # The heartbeat goes stale 1010 ms after the last beat; the settle ends
     # 200 ms after the feedback closes. Closing it 810 ms after the last
@@ -607,44 +530,23 @@ def main():
         description=__doc__.split("\n\n")[0],
         epilog="The scenarios, one per line, with --list. See the module docstring for more.",
     )
-    target = parser.add_mutually_exclusive_group(required=False)
-    target.add_argument("--compiled", metavar="LIB", help="the shared library scripts/plc-check.sh builds")
-    target.add_argument("--modbus", metavar="HOST:PORT", help="OpenPLC v3's runtime's Modbus TCP server")
-    parser.add_argument("--http", metavar="URL", help="with --modbus: the runtime's web interface")
-    parser.add_argument("--unit", type=int, default=1, help="with --modbus: the unit ID (default 1)")
-    parser.add_argument(
-        "--user",
-        default=os.environ.get("OPENPLC_USER", "openplc"),
-        help="with --modbus: the web interface's user (default $OPENPLC_USER, else OpenPLC's default)",
-    )
+    parser.add_argument("--compiled", metavar="LIB", help="the shared library scripts/plc-check.sh builds")
     parser.add_argument("-k", metavar="WORDS", help="run only scenarios whose names contain WORDS")
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
     args = parser.parse_args()
 
     chosen = [s for s in SCENARIOS if not args.k or args.k in s[0]]
     if args.list:
-        for name, _, only in chosen:
-            print(name + ("  (compiled only)" if only else ""))
+        for name, _ in chosen:
+            print(name)
         return 0
-    if args.compiled:
-        plc = Compiled(args.compiled)
-    elif args.modbus:
-        if not args.http:
-            parser.error("--modbus needs --http, to restart the program before each scenario")
-        # OpenPLC's default password, unless $OPENPLC_PASSWORD says otherwise.
-        password = os.environ.get("OPENPLC_PASSWORD", "openplc")
-        plc = Runtime(args.modbus, args.http, args.user, password, args.unit)
-    else:
-        parser.error("say --compiled LIB or --modbus HOST:PORT")
+    if not args.compiled:
+        parser.error("say --compiled LIB")
+    plc = Compiled(args.compiled)
 
     failed = []
-    skipped = 0
     try:
-        for name, fn, only in chosen:
-            if only and not plc.power_up_writes:
-                print(f"SKIP {name}: {only}")
-                skipped += 1
-                continue
+        for name, fn in chosen:
             plc.power_up()
             try:
                 fn(Run(plc))
@@ -655,8 +557,8 @@ def main():
                 print(f"ok   {name}")
     finally:
         plc.close()
-    passed = len(chosen) - len(failed) - skipped
-    print(f"check_trip: {passed} passed, {len(failed)} failed, {skipped} skipped")
+    passed = len(chosen) - len(failed)
+    print(f"check_trip: {passed} passed, {len(failed)} failed")
     return 1 if failed else 0
 
 

@@ -1,65 +1,146 @@
-/* Runs the trip, as matiec compiles it, on a clock the caller steps:
-   plc/check_trip.py loads this, built into a shared library with matiec's
-   generated Config0.c and Res0.c, and drives the program scan by scan.
+/* Runs the trip, as STruC++ compiles it, on a clock the caller steps:
+   plc/check_trip.py loads this, built into a shared library with the C++
+   that STruC++ generates from the project, and drives the program scan by
+   scan.
 
-   It does what OpenPLC's runtime does around the program, and no more:
-   storage for each located variable, the pointer the program reads it
-   through, and a clock that moves one task interval per scan. Each scan
-   runs at the current time, then the time moves on, as in the runtime's
-   main loop. Modbus is not here: the caller writes and reads the located
-   variables between scans, where the runtime's Modbus server would.
+   It does what the editor's Arduino glue (arduino_runtime_glue.cpp in
+   OpenPLC Editor 4.4.0) does around the program, and no more: the
+   configuration object g_config, a walk of its resources and tasks for
+   the programs to run, and IEC time that moves one task interval per
+   scan, after the scan, as the glue moves it. The HAL and Modbus are not
+   here: the caller writes and reads the located variables between scans,
+   where the board's inputs, outputs and Modbus server would. Each located
+   variable's storage is the variable itself, as in the glue, which points
+   its image tables at that same storage.
 
-   Built as C++ with OpenPLC's headers, as the runtime builds the program.
-   The three functions the caller uses have C names; the variables keep
-   theirs anyway, since C++ leaves global variable names alone. */
+   The functions the caller uses have C names. */
 
-#include "iec_std_lib.h"
+#include "generated.hpp"
 
-TIME __CURRENT_TIME;
-BOOL __DEBUG;
+#include <cstdint>
+#include <new>
 
-extern unsigned long long common_ticktime__;
-void config_init__(void);
-void config_run__(unsigned long tick);
+/* generated_debug.cpp refers to it by this name and type. */
+strucpp::Configuration_CONFIG0 g_config;
 
-/* Storage for each located variable, and the pointer the program uses,
-   which plc/check_trip.py also finds by name (__MW0, __IW0, __QX0_0...). */
-#define __LOCATED_VAR(type, name, ...) type __##name; type *name = &__##name;
-#include "LOCATED_VARIABLES.h"
-#undef __LOCATED_VAR
+static uint64_t interval_ns;
 
-static unsigned long tick;
+/* The programs, and how often each runs, from the configuration: one task
+   here, but walked as the glue walks it. */
+static strucpp::ProgramBase* programs[16];
+static uint32_t divisors[16];
+static size_t program_count;
+static uint64_t scan_counter;
 
-extern "C" {
-
-/* A power-up: every located variable 0, the clock at 0, and the program's
-   own variables at their initial values. */
-void trip_power_up(void)
+static uint64_t gcd(uint64_t a, uint64_t b)
 {
-#define __LOCATED_VAR(type, name, ...) __##name = 0;
-#include "LOCATED_VARIABLES.h"
-#undef __LOCATED_VAR
-    __CURRENT_TIME.tv_sec = 0;
-    __CURRENT_TIME.tv_nsec = 0;
-    tick = 0;
-    config_init__();
+    while (b != 0) {
+        uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
 }
 
-/* One scan at the current time, then the clock moves one interval. */
-void trip_scan(void)
+static void discover(void)
 {
-    config_run__(tick++);
-    __CURRENT_TIME.tv_nsec += (long)common_ticktime__;
-    while (__CURRENT_TIME.tv_nsec >= 1000000000L) {
-        __CURRENT_TIME.tv_nsec -= 1000000000L;
-        __CURRENT_TIME.tv_sec += 1;
+    uint64_t base = 0;
+    auto* resources = g_config.get_resources();
+    for (size_t r = 0; r < g_config.get_resource_count(); ++r) {
+        for (size_t t = 0; t < resources[r].task_count; ++t) {
+            uint64_t interval = resources[r].tasks[t].interval_ns > 0 ? resources[r].tasks[t].interval_ns : 20000000ULL;
+            base = base == 0 ? interval : gcd(base, interval);
+        }
+    }
+    interval_ns = base == 0 ? 20000000ULL : base;
+    program_count = 0;
+    for (size_t r = 0; r < g_config.get_resource_count(); ++r) {
+        for (size_t t = 0; t < resources[r].task_count; ++t) {
+            auto& task = resources[r].tasks[t];
+            uint64_t interval = task.interval_ns > 0 ? task.interval_ns : interval_ns;
+            for (size_t p = 0; p < task.program_count && program_count < 16; ++p) {
+                programs[program_count] = task.programs[p];
+                divisors[program_count] = (uint32_t)(interval / interval_ns);
+                ++program_count;
+            }
+        }
     }
 }
 
-/* The task interval in milliseconds, from the program's TASK. */
+extern "C" {
+
+/* A power-up: the program's variables at their initial values, located
+   ones included (none has one, so 0 or FALSE), and the clock at 0. */
+void trip_power_up(void)
+{
+    g_config.~Configuration_CONFIG0();
+    new (&g_config) strucpp::Configuration_CONFIG0();
+    strucpp::__CURRENT_TIME_NS = 0;
+    scan_counter = 0;
+    discover();
+}
+
+/* One scan at the current time, then the clock moves one interval. A
+   hosted build of the runtime throws on a fault it can't go on from (a
+   board build calls iec_runtime_fault instead); that comes back as 0, so
+   a check can't pass over one. */
+int trip_scan(void)
+{
+    try {
+        for (size_t i = 0; i < program_count; ++i) {
+            if (divisors[i] == 0 || scan_counter % divisors[i] == 0) {
+                programs[i]->run();
+            }
+        }
+    } catch (...) {
+        return 0;
+    }
+    ++scan_counter;
+    strucpp::__CURRENT_TIME_NS += (int64_t)interval_ns;
+    return 1;
+}
+
+/* The task interval in milliseconds, from the project's task. */
 unsigned long trip_interval_ms(void)
 {
-    return (unsigned long)(common_ticktime__ / 1000000ULL);
+    return (unsigned long)(interval_ns / 1000000ULL);
+}
+
+/* The located variables, by index: how many, and each one's address as
+   area (0 I, 1 Q, 2 M), size (0 X, 2 W), byte index and bit index. */
+unsigned trip_located_count(void)
+{
+    return (unsigned)strucpp::locatedVarsCount;
+}
+
+int trip_located_address(unsigned i, unsigned* area, unsigned* size, unsigned* byte_index, unsigned* bit_index)
+{
+    if (i >= strucpp::locatedVarsCount) return 0;
+    const strucpp::LocatedVar& lv = strucpp::locatedVars[i];
+    *area = (unsigned)lv.area;
+    *size = (unsigned)lv.size;
+    *byte_index = lv.byte_index;
+    *bit_index = lv.bit_index;
+    return lv.pointer != nullptr;
+}
+
+/* Reads and writes a located variable's storage: a BOOL for a bit, a
+   16-bit word for a word, as the glue's image tables see them. */
+int trip_located_read(unsigned i)
+{
+    const strucpp::LocatedVar& lv = strucpp::locatedVars[i];
+    if (lv.size == strucpp::LocatedSize::Bit) return *(const uint8_t*)lv.pointer ? 1 : 0;
+    return *(const int16_t*)lv.pointer;
+}
+
+void trip_located_write(unsigned i, int value)
+{
+    const strucpp::LocatedVar& lv = strucpp::locatedVars[i];
+    if (lv.size == strucpp::LocatedSize::Bit) {
+        *(uint8_t*)lv.pointer = value ? 1 : 0;
+    } else {
+        *(int16_t*)lv.pointer = (int16_t)value;
+    }
 }
 
 }

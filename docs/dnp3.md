@@ -23,7 +23,7 @@ DNP3's, as the public descriptions give it: an outstation places events in buffe
 
 ## How the site would use the classes
 
-To start, and for review: class 1 for the lease's state and the protective limits' events (a lease accepted, lapsed or rejected, a clamp in force, the PLC's trip once milestone 3b is built), which are rare and urgent; class 2 for the telemetry records, the bulk of the traffic; class 3 for the site's health (buffer depth, the oldest unacknowledged age, the loss count). Unsolicited responses would be enabled for classes 1 and 2, so the site reports without waiting to be polled, and a periodic integrity poll would reconcile the master's picture with class 0.
+To start, and for review: class 1 for the lease's state and the protective limits' events (a lease accepted, lapsed or rejected, a clamp in force, the PLC's trip once it runs on the Opta), which are rare and urgent; class 2 for the telemetry records, the bulk of the traffic; class 3 for the site's health (buffer depth, the oldest unacknowledged age, the loss count). Unsolicited responses would be enabled for classes 1 and 2, so the site reports without waiting to be polled, and a periodic integrity poll would reconcile the master's picture with class 0.
 
 Two things the mapping has to keep:
 

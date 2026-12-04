@@ -1,0 +1,10 @@
+{
+  "name": "governor-plc-check",
+  "private": true,
+  "description": "What scripts/plc-check.sh installs to compile the trip with STruC++ and validate the editor project.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "strucpp": "file:strucpp-0.8.1.tgz",
+    "zod": "3.25.67"
+  }
+}
