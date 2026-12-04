@@ -198,7 +198,9 @@ argus_governor/
 │   ├── compile.mjs             checks the project's files and compiles it with STruC++ as the editor does
 │   ├── package.json            the npm packages the compile needs, pinned in package-lock.json
 │   ├── harness.cpp             runs the compiled program a scan at a time, for the checks
-│   └── check_trip.py           its state table as scenarios, on the compiled program
+│   ├── check_trip.py           its state table as scenarios, on the compiled program
+│   ├── bench.py                the bench check: the Opta's register map, a heartbeat and the trip watched over Modbus TCP
+│   └── test_bench.py           bench.py against a simulated Opta
 ├── fuzz/                       fuzz targets for the decoders, a cargo-fuzz crate outside the workspace
 │   ├── fuzz_targets/           Modbus TCP and RTU frames, the Sparkplug payload, the MQTT packet
 │   └── seeds/                  a few good inputs per target to start from
@@ -223,7 +225,7 @@ argus_governor/
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
-│   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it
+│   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link
 │   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
@@ -444,8 +446,14 @@ The editor may write the files back with their keys in another order when it sav
 
 How CI checks it: `scripts/plc-check.sh` checks the project's files against the shapes the editor's schemas accept, compiles the program to C++ with STruC++ 0.8.1 the way the editor does (`plc/compile.mjs`), builds that C++ with `plc/harness.cpp` into a library, and runs `plc/check_trip.py`: 26 scenarios that walk every row of the state table, each timing just under and just over its limit, on the compiled program, a 10 ms scan at a time on a stepped clock, with the button and the feedback set through their input bits. It fetches STruC++ from its release, checked against its SHA-256, and the npm packages `plc/package-lock.json` pins, into `target/plc/`, once; it needs Node.js 22 or later, and without it on PATH it fetches a pinned Node.js release, or says SKIP and why where it can't. `scripts/ci.sh`, and CI on every push, run it; it takes about 10 s the first time and a few seconds after.
 
+It also runs `plc/test_bench.py`, the bench check's tests against a simulated Opta.
+
+On the bench, with the Opta on the field network: `scripts/plc-check.sh bench` runs `plc/bench.py` against it, at 10.98.0.10, port 502, unit 1 unless told otherwise. It first checks the register map one address at a time: holding registers 0 to 19 must answer, and holding register 20, input register 0, coil 0 and discrete input 0 must each answer exception 2, illegal data address; it reports a mismatch and goes on, and its exit status says whether the map matched. Then it writes the heartbeat to holding register 0 every 100 ms, the only thing it ever writes, and prints the state, both relays and the feedback with a timestamp whenever one changes. Press Enter to stop the heartbeat, and the trip should start 1 s later; press it again to start the heartbeat, then the USER button to reset the trip. Everything it prints also goes to a log in `target/plc-bench/`. Readings over Modbus show the order of events, not their timing: a change is stamped when the poll saw it, up to 100 ms and a round trip late, so the trip's timings are measured on an input or with a meter (milestone 5b). **It hasn't been run against the Opta yet.**
+
 ```
 scripts/plc-check.sh                  # the compiled program, as ci.sh runs it
+scripts/plc-check.sh bench            # the Opta, over Modbus TCP
+scripts/plc-check.sh bench --help
 .venv/bin/python plc/check_trip.py --help
 ```
 

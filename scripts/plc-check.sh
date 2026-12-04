@@ -2,31 +2,48 @@
 # The PLC's trip: the OpenPLC project in plc/governor_plc, for the Arduino
 # Opta under OpenPLC Editor 4.4.0.
 #
-#     scripts/plc-check.sh [compile]
+#     scripts/plc-check.sh [compile]      the compiled program, here
+#     scripts/plc-check.sh bench [ARGS]   the program on the Opta, over Modbus
 #
-# What scripts/ci.sh runs: checks the project's files and compiles the
-# program to C++ with STruC++ the way the editor does (plc/compile.mjs),
-# builds that C++ with plc/harness.cpp into a shared library, and drives
-# it through every row of its state table on a stepped clock
-# (plc/check_trip.py). It installs, under target/plc/ and once: STruC++
-# 0.8.1 from its release, checked against the SHA-256 below, and the
-# packages plc/package-lock.json pins, with npm ci, which checks each
-# against the lock's hash. It needs Node.js 22 or later; without it on
+# compile, the default, and what scripts/ci.sh runs: runs the bench tool's
+# tests against a simulated Opta (plc/test_bench.py), then checks the
+# project's files and compiles the program to C++ with STruC++ the way the
+# editor does (plc/compile.mjs), builds that C++ with plc/harness.cpp into
+# a shared library, and drives it through every row of its state table on
+# a stepped clock (plc/check_trip.py). It installs, under target/plc/ and
+# once: STruC++ 0.8.1 from its release, checked against the SHA-256 below,
+# and the packages plc/package-lock.json pins, with npm ci, which checks
+# each against the lock's hash. It needs Node.js 22 or later; without it on
 # PATH, it fetches the Node.js release below, checked against its
 # published SHA-256, and where it can't have Node.js 22 it says SKIP and
-# why, and exits 0. Needs curl, tar, xz, g++ and python3.
+# why, and exits 0. Needs curl, tar, xz, g++, python3, and pymodbus in
+# .venv/ (scripts/ci.sh makes it).
+#
+# bench: plc/bench.py against the Opta, by default at 10.98.0.10:502, unit
+# 1, with ARGS passed on (--help lists them): it checks the register map
+# one address at a time, writes the heartbeat to holding register 0 every
+# 100 ms (Enter toggles it), prints each change it reads with the time it
+# saw it, and logs to target/plc-bench/. Readings show order, not timing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode="${1:-compile}"
 case "$mode" in
 -h | --help)
-    sed -n '2,17p' "$0" | sed -E 's/^# ?//'
+    sed -n '2,26p' "$0" | sed -E 's/^# ?//'
     exit 0
     ;;
 compile) ;;
+bench)
+    shift
+    python=python3
+    if [[ -x .venv/bin/python ]]; then
+        python=.venv/bin/python
+    fi
+    exec "$python" -I plc/bench.py "$@"
+    ;;
 *)
-    echo "plc-check: say compile, not '$1' (--help says more)" >&2
+    echo "plc-check: say compile or bench, not '$1' (--help says more)" >&2
     exit 2
     ;;
 esac
@@ -55,6 +72,9 @@ python=python3
 if [[ -x .venv/bin/python ]]; then
     python=.venv/bin/python
 fi
+
+echo "plc-check: the bench tool, against a simulated Opta"
+"$python" -I -m unittest discover -s plc -p 'test_*.py'
 
 # Fetches $1 to $2 and checks it against the SHA-256 $3, keeping it only if
 # it matches.

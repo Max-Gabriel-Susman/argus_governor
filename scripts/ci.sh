@@ -34,7 +34,8 @@
 #      the PLC's trip (scripts/plc-check.sh): the editor project in
 #      plc/governor_plc checked and compiled with STruC++ the way OpenPLC
 #      Editor 4.4.0 does, with the pinned compiler fetched once into
-#      target/plc/, and driven through its state table on a stepped clock;
+#      target/plc/, and driven through its state table on a stepped clock,
+#      and the bench check's tests against a simulated Opta;
 #      and the outage drill's checkers on canned lines, passing and made to
 #      fail (scripts/drill-checks-test.sh);
 #   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in
@@ -153,8 +154,9 @@ step "Ignition's scripts"
 .venv/bin/python -I -m unittest discover -s scada/scripts
 
 step "The PLC's trip"
-# The compiled program on a stepped clock; the board itself is checked by
-# hand.
+# The compiled program on a stepped clock, and the bench check's tests
+# against a simulated Opta; the board itself is checked by hand, with
+# scripts/plc-check.sh bench.
 scripts/plc-check.sh compile
 
 step "The outage drill's checkers"
