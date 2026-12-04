@@ -15,6 +15,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The drill over a bad link fails rather than skips without nft or
+  # CAP_NET_ADMIN; a kernel without netem still skips its two netem
+  # profiles.
+  DRILL_NETEM_STRICT: "1"
   # Pinned, and checked against the checksum published with the release.
   CARGO_DENY_VERSION: "0.22.2"
   CARGO_DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
@@ -24,7 +28,11 @@ jobs:
     # Ubuntu 22.04, the release the workstation and the gateway run, in a
     # container on GitHub's 24.04 runner: GitHub is retiring its 22.04 image.
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    # NET_ADMIN lets the outage drill shape and cut the gateway's link on
+    # lo with nftables and netem (scripts/outage-drill.sh --netem).
+    container:
+      image: ubuntu:22.04
+      options: --cap-add=NET_ADMIN
     timeout-minutes: 30
     defaults:
       run:
@@ -35,7 +43,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf sqlite3 \
-            python3 python3-venv mosquitto openssl
+            python3 python3-venv mosquitto openssl iproute2 nftables
 
       # Actions are pinned to commits; each comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -129,6 +129,94 @@ check1_judge() {
     ' "$5" "$6" "$7"
 }
 
+# Check 1 for a run over a bad link (outage-drill.sh --netem), on two files:
+# the cuts, "start_ms end_ms", when the drill dropped every packet between
+# the gateway and the broker ($5), and the samples the host kept, "time_ms
+# watts vars" in sequence order ($6), with the lease's duration ($1), the
+# grace for a sample's timing ($2) and the bounds for W ($3) and var ($4),
+# in milliseconds. A bad link can hold a lease up and hand it over late, and
+# the gateway counts a lease from when it arrives, so the host's send times
+# say nothing about when one ran out. A cut does: nothing reaches the
+# gateway from its start, so its last lease came before it. From a cut's
+# start plus the duration and the grace on, neither output's magnitude
+# rises, and from its start plus each bound to its end, each is 0. Prints
+# "wrong judged margin var_judged var_margin": the samples that broke a
+# rule (the first five described on stderr), the cuts with at least two
+# samples from each bound to their end, and the closest margin: the bound
+# less the last sample above 0, counted from the cut's start.
+check1_cuts() {
+    awk -v duration="$1" -v grace="$2" -v bound="$3" -v var_bound="$4" '
+        function complain(what) {
+            wrong++
+            if (wrong <= 5) print "    " what > "/dev/stderr"
+        }
+        # The cut going at time t, or 0.
+        function cut_of(t,    i) {
+            for (i = 1; i <= cuts; i++) if (from[i] <= t && t <= to[i]) return i
+            return 0
+        }
+        FILENAME == ARGV[1] {
+            cuts++
+            from[cuts] = $1 + 0
+            to[cuts] = $2 + 0
+            last_on[cuts] = -1
+            var_last_on[cuts] = -1
+            next
+        }
+        {
+            t = $1 + 0
+            w = $2 + 0
+            v = $3 + 0
+            size = w < 0 ? -w : w
+            var_size = v < 0 ? -v : v
+            c = cut_of(t)
+            if (c > 0) {
+                ago = (t - from[c]) / 1000
+                if (t >= from[c] + duration + grace && had) {
+                    if (size > before || (w != 0 && (w < 0) != (was < 0)))
+                        complain(sprintf("rising, %d W to %d W, %.1f s into cut %d", was, w, ago, c))
+                    if (var_size > var_before || (v != 0 && (v < 0) != (var_was < 0)))
+                        complain(sprintf("rising, %d var to %d var, %.1f s into cut %d", var_was, v, ago, c))
+                }
+                if (t >= from[c] + bound) {
+                    past[c]++
+                    if (w != 0) complain(sprintf("still at %d W %.1f s into cut %d", w, ago, c))
+                }
+                if (t >= from[c] + var_bound) {
+                    var_past[c]++
+                    if (v != 0) complain(sprintf("still at %d var %.1f s into cut %d", v, ago, c))
+                }
+                if (w != 0) last_on[c] = t - from[c]
+                if (v != 0) var_last_on[c] = t - from[c]
+            }
+            had = 1
+            was = w
+            before = size
+            var_was = v
+            var_before = var_size
+        }
+        # The cuts with two samples or more from the bound to their end, and
+        # how far inside the bound the closest came.
+        function judge(limit, pasts, ons,    i, m, closest) {
+            judged = 0
+            closest = ""
+            for (i = 1; i <= cuts; i++) {
+                if (pasts[i] < 2) continue
+                judged++
+                m = limit - (ons[i] < 0 ? 0 : ons[i])
+                if (closest == "" || m < closest) closest = m
+            }
+            return closest == "" ? 0 : closest
+        }
+        END {
+            margin = judge(bound, past, last_on)
+            checked = judged
+            var_margin = judge(var_bound, var_past, var_last_on)
+            printf "%d %d %s %d %s\n", wrong + 0, checked, margin, judged, var_margin
+        }
+    ' "$5" "$6"
+}
+
 # Check 3 on the lines "heartbeat age, watts, vars, W's zero age, var's zero
 # age" on stdin, with the bounds for W ($1) and var ($2) in milliseconds.
 # Prints "wrong lines past zero var_past var_zero": the lines that broke a

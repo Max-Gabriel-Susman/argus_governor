@@ -82,6 +82,27 @@ restart=("2000 3000 1500" "3500 3000 1500" "5000 0 0" "6000 0 0" "8000 3000 1500
 same "check 1, a restart at 0 until a lease quotes it" "0 0 0 0 0 2 2" "$(check1 "${restart[@]}")"
 caught "check 1, a restart going on the old run's lease" "$(check1 "${restart[@]:0:3}" "6000 3000 1500" "${restart[@]:4}")" 1 2
 
+# Check 1 over a bad link, with the same figures: one cut from 1000 to
+# 14000, and the samples kept.
+cuts1() {
+    printf '%s\n' "${cuts[@]}" >"$tmp/cuts"
+    printf '%s\n' "$@" >"$tmp/samples"
+    check1_cuts 6000 250 10000 8500 "$tmp/cuts" "$tmp/samples" 2>/dev/null
+}
+cuts=("1000 14000")
+cut=("500 3000 1500" "2000 3000 1500" "7500 3000 1500" "8500 2000 500" "9500 1000 0" "10500 0 0" "11500 0 0" "12500 0 0" "15000 3000 1500")
+# W last above 0 at 9500, 8500 into the cut, so 1500 inside its 10 s; var
+# last above 0 at 8500, 7500 into it, so 1000 inside its 8.5 s. The sample
+# at 15000, after the cut, is the link back.
+same "check 1 over a bad link, a cut that keeps to both bounds" "0 1 1500 1 1000" "$(cuts1 "${cut[@]}")"
+# 1 W past the bound, and rising from 0 to get there: two faults.
+caught "check 1 over a bad link, 1 W past the bound" "$(cuts1 "${cut[@]:0:6}" "11500 1 0" "${cut[@]:7}")" 1 2
+caught "check 1 over a bad link, W rising in a cut" "$(cuts1 "${cut[@]:0:4}" "9500 2100 0" "${cut[@]:5}")" 1 1
+caught "check 1 over a bad link, var rising in a cut" "$(cuts1 "${cut[@]:0:3}" "8500 2000 1600" "${cut[@]:4}")" 1 1
+caught "check 1 over a bad link, var past its bound" "$(cuts1 "${cut[@]:0:4}" "9500 1000 1" "${cut[@]:5}")" 1 1
+caught "check 1 over a bad link, W changing sign in a cut" "$(cuts1 "${cut[@]:0:4}" "9500 -1000 0" "${cut[@]:5}")" 1 1
+caught "check 1 over a bad link, a cut too short to judge" "$(cuts1 "${cut[@]:0:6}" "${cut[@]:8}")" 2 0
+
 # Check 3, with the simulator's bounds: 3.5 s for 3000 W and 2.75 s for 1500
 # var. Lines "heartbeat age, watts, vars, W's zero age, var's zero age".
 check3() { printf '%s\n' "$@" | check3_judge 3500 2750 2>/dev/null; }

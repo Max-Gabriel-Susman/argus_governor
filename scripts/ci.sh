@@ -59,11 +59,18 @@
 #      same two promises, and from the host's side, each birth heard before
 #      any data, a killed gateway's will, and history (replays and an
 #      outage's backlog) flagged is_historical with its original times; and
-#      the link's bandwidth measured over Sparkplug too.
+#      the link's bandwidth measured over Sparkplug too;
+#  12. the outage drill over a bad link (scripts/outage-drill.sh --netem),
+#      with each profile: flapping, slow and lossy, each with two cuts of
+#      13 s, and checks 1 and 2 judged from the cuts. Each needs nft and
+#      CAP_NET_ADMIN, and slow and lossy a kernel with netem; without them a
+#      profile says SKIP and passes, unless DRILL_NETEM_STRICT is 1, as in
+#      CI, which fails on a missing nft or CAP_NET_ADMIN.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
-# objdump (binutils), cargo-deny, sqlite3, mosquitto (with its system service
-# disabled: the test runs its own), openssl, and python3 with its venv module
+# objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, mosquitto
+# (with its system service disabled: the test runs its own), openssl, and
+# python3 with its venv module
 # (python3-venv); pip fetches pymodbus the first time. QEMU_TIMEOUT bounds the QEMU
 # image's boot (default 120 s here) and HALT_TIMEOUT the hardware image's,
 # which only ends at the timeout because it halts (default 30 s).
@@ -188,5 +195,10 @@ scripts/outage-drill.sh
 
 step "Outage drill over Sparkplug"
 scripts/outage-drill.sh --sparkplug
+
+for profile in flapping slow lossy; do
+    step "Outage drill over a bad link: $profile"
+    scripts/outage-drill.sh --netem "$profile"
+done
 
 printf '\nci: all checks passed\n'

@@ -102,6 +102,34 @@
 # with them. DRILL_BROKER_PORT is the broker's port (default 18884, beside
 # the end-to-end run's 18883). It needs mosquitto and openssl too.
 #
+#     scripts/outage-drill.sh --netem slow|lossy|flapping
+#
+# runs the Sparkplug setup over a bad link instead: the gateway reaches the
+# broker through a second loopback port (DRILL_NETEM_PORT, default 18885)
+# that nftables forwards to the broker's, so the broker and its certificate
+# stay on 127.0.0.1 and nothing else on the machine is touched. Each profile
+# shapes only that one connection, both ways, and twice cuts it for 13 s, the
+# bound for the watts plus three samples, by dropping every packet on it,
+# which the gateway sees as silent loss, not a closed connection:
+#   slow:     300 ms of delay, give or take 200 ms (netem, under an htb
+#             class the connection's packets are steered into);
+#   lossy:    20 ms of delay, 10% of packets reordered, 2% lost and 1%
+#             duplicated (netem, the same way);
+#   flapping: no shaping, but before each cut the link drops out three
+#             times, for 3 s each, 4 s apart.
+# A lease can arrive late over such a link, and the gateway counts it from
+# when it arrives, so check 1 is judged from the cuts instead of the leases:
+# from a cut's start plus the lease's duration on, neither output's
+# magnitude rises, and from its start plus each bound to its end, each is 0.
+# Check 2 is as above. It needs nft and CAP_NET_ADMIN, and slow and lossy
+# need tc (iproute2) and a kernel with the htb and netem qdiscs. Without
+# them a profile says SKIP, says why and exits 0, unless DRILL_NETEM_STRICT
+# is 1, when a missing nft or CAP_NET_ADMIN fails it instead (a missing
+# netem still skips). It refuses to start if its nftables table or a root
+# qdisc on lo is already there, and removes both when it ends. Its files go
+# in target/drill-netem-<profile>. scripts/ci.sh runs flapping; slow and
+# lossy run there too and skip where the kernel lacks netem.
+#
 # Everything goes in target/drill, emptied first: the logs, the host's record
 # file and the gateway's store, left there to read afterwards. Needs sqlite3,
 # to read the store. DRILL_PORT is the host's port (default 7421, so a host
@@ -116,9 +144,21 @@ source scripts/drill-checks.sh
 target="${CARGO_TARGET_DIR:-target}"
 bin="$target/debug"
 # The Sparkplug run keeps its files apart, so both runs can be read after CI.
+profile=
 if [[ "${1:-}" == --sparkplug ]]; then
     sparkplug=true
     dir="$target/drill-sparkplug"
+elif [[ "${1:-}" == --netem ]]; then
+    profile="${2:-}"
+    case "$profile" in
+        slow | lossy | flapping) ;;
+        *)
+            echo "usage: scripts/outage-drill.sh --netem slow|lossy|flapping" >&2
+            exit 2
+            ;;
+    esac
+    sparkplug=true
+    dir="$target/drill-netem-$profile"
 else
     sparkplug=false
     dir="$target/drill"
@@ -145,6 +185,16 @@ broker_pid=
 watch_pid=
 # The line the last await found.
 found=
+# For --netem: the port the gateway dials, which nftables forwards to the
+# broker's; the nftables table; whether the table and the qdiscs on lo are
+# there to remove; the cuts, "start_ms end_ms", one per line; and how long
+# each cut lasts.
+netem_port="${DRILL_NETEM_PORT:-18885}"
+netem_table=governor_drill
+netem_nft=false
+netem_tc=false
+cuts="$dir/cuts.txt"
+cut_ms=13000
 
 # How each program reaches the other, what the host logs once it's ready,
 # and what the gateway logs once the host has heard its birth: JSON lines
@@ -210,6 +260,12 @@ cleanup() {
     done
     if [[ -n "$certs" ]]; then
         rm -rf "$certs"
+    fi
+    if [[ "$netem_nft" == true ]]; then
+        nft delete table inet "$netem_table" 2>/dev/null || true
+    fi
+    if [[ "$netem_tc" == true ]]; then
+        tc qdisc del dev lo root 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
@@ -505,6 +561,210 @@ battery_phases() {
     stop "$host_pid"
 }
 
+# Check 2. The host's record file holds each record it kept, in the order it
+# kept them.
+check2() {
+    local sequences stored misplaced other lost_sent last lost left first final still covered
+    sequences=$(grep -F "\"stream\":$stream," "$records" | sed -E 's/.*"sequence":([0-9]+),.*/\1/' || true)
+    stored=$(grep -c . <<<"$sequences" || true)
+    misplaced=$(awk 'NF && NR != $1 { print "line " NR " holds " $1 }' <<<"$sequences" | head -n 3)
+    other=$(grep -v -c -F "\"stream\":$stream," "$records" || true)
+    lost_sent=$(grep -F "\"stream\":$stream," "$records" | grep -c '"lost":[1-9]' || true)
+    IFS='|' read -r last lost < <(sqlite3 -batch -noheader "$store" 'SELECT last_sequence, lost FROM stream;')
+    IFS='|' read -r left first final < <(
+        sqlite3 -batch -noheader "$store" \
+            'SELECT count(*), coalesce(min(sequence), 0), coalesce(max(sequence), 0) FROM samples;'
+    )
+    [[ -n "${lost:-}" && -n "${final:-}" ]] || fail "couldn't read the gateway's store"
+    if ((left == 0)); then
+        still="the store is empty"
+        covered=$((stored == last))
+    else
+        still="the store still holds $first to $final"
+        ((left > 1)) || still="the store still holds $first"
+        covered=$((first <= stored + 1 && final == last && final - first + 1 == left))
+    fi
+    if ((stored > 0 && covered && other == 0 && lost == 0 && lost_sent == 0)) && [[ -z "$misplaced" ]]; then
+        say "check 2, every sample stored exactly once: the host kept 1 to $stored, $still, the gateway numbered up to $last, and none was lost: PASS"
+    else
+        say "check 2, every sample stored exactly once: the host kept $stored records ($other from another stream), $still, the gateway numbered up to $last, and the stream lost $lost: FAIL"
+        [[ -z "$misplaced" ]] || sed 's/^/    /' <<<"$misplaced" >&2
+        passed=false
+    fi
+}
+
+# The drill's verdict, once every check has had its say.
+finish() {
+    if [[ "$passed" == true ]]; then
+        say "PASS, in $SECONDS s; the logs are in $dir"
+    else
+        fail "a check failed"
+    fi
+}
+
+# For --netem. Ends the drill with SKIP and why.
+netem_skip() {
+    say "SKIP: --netem $profile $*"
+    exit 0
+}
+
+# What the profile does to the link: netem's arguments (none for flapping)
+# and a description.
+netem_profile() {
+    case "$profile" in
+        slow)
+            netem_args=(delay 300ms 200ms)
+            netem_text="300 ms of delay, give or take 200 ms"
+            ;;
+        lossy)
+            netem_args=(delay 20ms reorder 10% 50% loss 2% duplicate 1%)
+            netem_text="20 ms of delay, 10% reordered, 2% lost and 1% duplicated"
+            ;;
+        flapping)
+            netem_args=()
+            netem_text="dropping out for 3 s three times before each cut"
+            ;;
+    esac
+}
+
+# The bad link. nftables forwards the gateway's port to the broker's, marks
+# that connection's packets, both ways, for htb class 1:30 on lo, whose leaf
+# is netem, and holds an empty chain for the cuts. htb puts a packet whose
+# priority names one of its classes in that class without any filter, and
+# sends everything else straight through.
+netem_setup() {
+    local strict="${DRILL_NETEM_STRICT:-0}" missing=
+    PATH="$PATH:/usr/sbin:/sbin"
+    if ! command -v nft >/dev/null; then
+        missing="needs nft (sudo apt install nftables)"
+    elif ! nft list tables >/dev/null 2>&1; then
+        missing="needs CAP_NET_ADMIN, to change nftables and the qdiscs on lo (run it as root, or in a container with --cap-add=NET_ADMIN)"
+    fi
+    if [[ -n "$missing" ]]; then
+        [[ "$strict" != 1 ]] || fail "--netem $profile $missing, and DRILL_NETEM_STRICT is 1"
+        netem_skip "$missing"
+    fi
+    if nft list table inet "$netem_table" >/dev/null 2>&1; then
+        fail "the nftables table inet $netem_table is already there, from another run; remove it with: nft delete table inet $netem_table"
+    fi
+    if ((${#netem_args[@]} > 0)); then
+        command -v tc >/dev/null || netem_skip "needs tc (sudo apt install iproute2)"
+        if tc qdisc show dev lo | grep -q ' root ' && ! tc qdisc show dev lo | grep -q '^qdisc noqueue 0: root'; then
+            fail "lo already has a root qdisc ($(tc qdisc show dev lo | head -n 1)); remove it with: tc qdisc del dev lo root"
+        fi
+        netem_tc=true
+        tc qdisc add dev lo root handle 1: htb 2>/dev/null || {
+            netem_tc=false
+            netem_skip "needs the htb qdisc, which this kernel lacks"
+        }
+        tc class add dev lo parent 1: classid 1:30 htb rate 10gbit quantum 200000
+        tc qdisc add dev lo parent 1:30 handle 30: netem "${netem_args[@]}" 2>/dev/null ||
+            netem_skip "needs the netem qdisc, which this kernel lacks (CONFIG_NET_SCHED_NETEM); the next run on a kernel with it is its real test"
+    fi
+    netem_nft=true
+    nft -f - <<NFT
+table inet $netem_table {
+    chain forward_to_broker {
+        type nat hook output priority -100; policy accept;
+        oifname "lo" ip daddr 127.0.0.1 tcp dport $netem_port dnat ip to 127.0.0.1:$broker_port
+    }
+    chain steer {
+        type filter hook output priority 0; policy accept;
+        ct original proto-dst $netem_port meta priority set 1:30
+    }
+    chain cut {
+        type filter hook input priority 0; policy accept;
+    }
+}
+NFT
+    say "the gateway reaches the broker through 127.0.0.1:$netem_port: $netem_text"
+}
+
+# Drops every packet of the gateway's connection for $1 ms, at the input
+# hook so that packets already on their way go too, and adds the cut to
+# file $2, if given.
+netem_cut() {
+    local ms=$1 file=${2:-} start end
+    nft add rule inet "$netem_table" cut ct original proto-dst "$netem_port" drop
+    start=$(now_ms)
+    sleep_until $((start + ms))
+    end=$(now_ms)
+    nft flush chain inet "$netem_table" cut
+    if [[ -n "$file" ]]; then
+        echo "$start $end" >>"$file"
+    fi
+}
+
+# How the cuts did against a bound: $1 cuts judged, the closest margin $2,
+# the bound $3 and the unit $4, counted from each cut's start.
+cut_against() {
+    local count=$1 closest=$2 limit=$3 unit=$4
+    if ((count == 0)); then
+        echo "no cut had two samples past the $(seconds "$limit") s bound for $unit, so none could be judged"
+    elif ((closest >= 0)); then
+        echo "$count cuts had samples past the $(seconds "$limit") s bound for $unit, each last above 0 $unit at least $(seconds "$closest") s before it"
+    else
+        echo "$count cuts had samples past the $(seconds "$limit") s bound for $unit, the slowest still above 0 $unit $(seconds $((-closest))) s after it"
+    fi
+}
+
+# The drill over a bad link: the Sparkplug setup, the gateway through the
+# shaped port, two rounds of a 13 s cut (each after three short drops for
+# flapping), then check 1 judged from the cuts, and check 2.
+netem_run() {
+    local round wrong judged margin var_judged var_margin summary
+    netem_profile
+    prepare
+    : >"$cuts"
+    say "over Sparkplug B, through the bench's broker, over a bad link: $profile"
+    netem_setup
+    start_broker
+    gateway_uplink=(--uplink sparkplug --broker "127.0.0.1:$netem_port" --certs "$certs")
+    start_host
+    start_gateway
+    await "$gateway_log" "$steady" 60 0
+    stream=$(sed -nE 's/.*telemetry store open .*stream=([0-9]+).*/\1/p' "$gateway_log" | head -n 1)
+    say "started: the gateway is at 3000 W, on stream $stream"
+    for round in 1 2; do
+        if [[ "$profile" == flapping ]]; then
+            say "round $round: three drops of 3 s, 4 s apart"
+            for _ in 1 2 3; do
+                netem_cut 3000
+                sleep 4
+            done
+            m=$(mark "$gateway_log")
+            await "$gateway_log" "$steady" 60 "$m"
+        fi
+        say "round $round: cutting the link for $(seconds $cut_ms) s"
+        netem_cut "$cut_ms" "$cuts"
+        m=$(mark "$gateway_log")
+        await "$gateway_log" "$steady" 90 "$m"
+        say "  the link is back, and the gateway was at 3000 W again within $(seconds $(($(now_ms) - $(tail -n 1 "$cuts" | cut -d' ' -f2)))) s of its return"
+    done
+    stop "$gateway_pid"
+    stop "$host_pid"
+    stop "$watch_pid"
+    watch_pid=
+    stop "$broker_pid"
+    broker_pid=
+    passed=true
+    grep -F "\"stream\":$stream," "$records" |
+        sed -E 's/.*"time_ms":([0-9]+),"output_w":(-?[0-9]+),"output_var":(-?[0-9]+),.*/\1 \2 \3/' >"$dir/samples.txt" || true
+    read -r wrong judged margin var_judged var_margin < <(
+        check1_cuts "$duration_ms" "$grace_ms" "$bound_ms" "$var_bound_ms" "$cuts" "$dir/samples.txt"
+    )
+    [[ -n "${var_margin:-}" ]] || fail "check 1 couldn't be worked out"
+    summary="$(cut_against "$judged" "$margin" "$bound_ms" W); $(cut_against "$var_judged" "$var_margin" "$var_bound_ms" var)"
+    if ((wrong == 0 && judged == 2 && var_judged == 2 && margin >= 0 && var_margin >= 0)); then
+        say "check 1, over a bad link, after each cut the output only moves toward 0 W and 0 var: $summary: PASS"
+    else
+        say "check 1, over a bad link, after each cut the output only moves toward 0 W and 0 var: $summary, $wrong samples wrong: FAIL"
+        passed=false
+    fi
+    check2
+    finish
+}
+
 command -v sqlite3 >/dev/null || {
     echo "outage-drill: needs sqlite3, to read the gateway's store: sudo apt install sqlite3" >&2
     exit 2
@@ -514,6 +774,10 @@ case "${1:-}" in
     "" | --sparkplug) ;;
     --slow-disk)
         slow_disk
+        exit 0
+        ;;
+    --netem)
+        netem_run
         exit 0
         ;;
     --battery)
@@ -526,7 +790,7 @@ case "${1:-}" in
         exit 0
         ;;
     *)
-        echo "usage: scripts/outage-drill.sh [--sparkplug | --slow-disk | --battery]" >&2
+        echo "usage: scripts/outage-drill.sh [--sparkplug | --slow-disk | --battery | --netem slow|lossy|flapping]" >&2
         exit 2
         ;;
 esac
@@ -701,44 +965,7 @@ else
     passed=false
 fi
 
-# Check 2. The host's record file holds each record it kept, in the order it
-# kept them.
-sequences=$(grep -F "\"stream\":$stream," "$records" | sed -E 's/.*"sequence":([0-9]+),.*/\1/' || true)
-stored=$(grep -c . <<<"$sequences" || true)
-misplaced=$(awk 'NF && NR != $1 { print "line " NR " holds " $1 }' <<<"$sequences" | head -n 3)
-other=$(grep -v -c -F "\"stream\":$stream," "$records" || true)
-lost_sent=$(grep -F "\"stream\":$stream," "$records" | grep -c '"lost":[1-9]' || true)
-IFS='|' read -r last lost < <(sqlite3 -batch -noheader "$store" 'SELECT last_sequence, lost FROM stream;')
-IFS='|' read -r left first final < <(
-    sqlite3 -batch -noheader "$store" \
-        'SELECT count(*), coalesce(min(sequence), 0), coalesce(max(sequence), 0) FROM samples;'
-)
-[[ -n "${lost:-}" && -n "${final:-}" ]] || fail "couldn't read the gateway's store"
-if ((left == 0)); then
-    still="the store is empty"
-    covered=$((stored == last))
-else
-    still="the store still holds $first to $final"
-    ((left > 1)) || still="the store still holds $first"
-    covered=$((first <= stored + 1 && final == last && final - first + 1 == left))
-fi
-if ((stored > 0 && covered && other == 0 && lost == 0 && lost_sent == 0)) && [[ -z "$misplaced" ]]; then
-    say "check 2, every sample stored exactly once: the host kept 1 to $stored, $still, the gateway numbered up to $last, and none was lost: PASS"
-else
-    say "check 2, every sample stored exactly once: the host kept $stored records ($other from another stream), $still, the gateway numbered up to $last, and the stream lost $lost: FAIL"
-    [[ -z "$misplaced" ]] || sed 's/^/    /' <<<"$misplaced" >&2
-    passed=false
-fi
-
-
-# The drill's verdict, once every check has had its say.
-finish() {
-    if [[ "$passed" == true ]]; then
-        say "PASS, in $SECONDS s; the logs are in $dir"
-    else
-        fail "a check failed"
-    fi
-}
+check2
 
 if [[ "$sparkplug" == true ]]; then
     # Check 4. From the host's log: it heard every birth the gateway logged,

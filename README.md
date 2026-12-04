@@ -210,7 +210,7 @@ argus_governor/
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
-│   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker
+│   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link
 │   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
 ├── profiles/                   device profiles: a battery's register map as data
@@ -247,7 +247,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, and `openssl`, which its TLS test makes certificates with (`sudo apt install sqlite3 python3-venv mosquitto openssl`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, and `openssl`, which its TLS test makes certificates with (`sudo apt install sqlite3 python3-venv mosquitto openssl`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -336,13 +336,14 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 8. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
 9. the dependency policy in `deny.toml` (`cargo deny`);
 10. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
-11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`).
+11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
+12. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem.
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
 The policy allows five licenses (Apache-2.0, ISC, MIT, MPL-2.0 and Unicode-3.0), and BSD-3-Clause for the `subtle` crate alone, bans the non-commercial `dnp3` and `rodbus` crates by name, fails on RustSec advisories, and accepts crates from crates.io only. A license joins the list deliberately, when a dependency needs it: ISC came with ring, the MQTT client's TLS crypto, and `subtle` with rustls.
 
-CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
+CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container, started with `--cap-add=NET_ADMIN` for the drill over a bad link, on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
 
 ## State machines
 
@@ -562,6 +563,39 @@ outage-drill: PASS, in 76 s; the logs are in target/drill-sparkplug
 ```
 
 The bdSeq is 0 because the killed gateway had connected once: it started in phase 3, and bdSeq starts at 0 with each start. Its files, the broker's log among them, stay in `target/drill-sparkplug`.
+
+### Over a bad link
+
+`scripts/outage-drill.sh --netem PROFILE` runs the Sparkplug setup over a bad link: the gateway dials the broker at 127.0.0.1:18885 (`DRILL_NETEM_PORT` to change it), and an nftables table, `inet governor_drill`, forwards that port to the broker's. So the broker and its certificate stay on 127.0.0.1, the host and the watcher keep a clean link, and only the gateway's connection is shaped, both ways. Each profile cuts that connection twice for 13 s, the 10 s bound for the watts plus three samples, by dropping every packet on it at the input hook, packets already on their way included, so the gateway sees silent loss rather than a closed connection:
+
+| Profile | The link | Where it runs |
+| --- | --- | --- |
+| `flapping` | no shaping, but before each cut the link drops out three times, for 3 s each, 4 s apart | here and in CI |
+| `slow` | 300 ms of delay, give or take 200 ms, which also reorders packets | in CI, on a kernel with netem; here it skips |
+| `lossy` | 20 ms of delay, 10% of packets reordered, 2% lost and 1% duplicated | the same |
+
+`slow` and `lossy` steer the connection's packets into an htb class on `lo` whose leaf is a netem qdisc: nftables sets each packet's priority to the class, which htb takes without a filter, and everything else on `lo` goes straight through. A lease can arrive late over such a link, and the gateway counts a lease from when it arrives, so the host's send times no longer say when one ran out. The cuts do: nothing reaches the gateway from a cut's start, so check 1 is judged from the cuts. From a cut's start plus the lease's duration and the grace, neither output's magnitude rises, and from its start plus each bound to the cut's end, each output is 0, with at least two samples there for each cut. Check 2 is as above.
+
+It needs `nft` (`sudo apt install nftables`) and CAP_NET_ADMIN, so root, or a container started with `--cap-add=NET_ADMIN`, as CI's is; `slow` and `lossy` also need `tc` (`iproute2`) and a kernel with the htb and netem qdiscs. Without them a profile prints `SKIP:` and why, and exits 0, so `scripts/ci.sh` passes as an ordinary user and on a kernel without netem. CI sets `DRILL_NETEM_STRICT=1`, which turns a missing `nft` or CAP_NET_ADMIN into a failure, so a lost capability can't quietly skip the run there; a kernel without netem still skips. The workstation's kernel has htb but not netem, so `slow` and `lossy` haven't run anywhere yet: the next run on GitHub's runner is their first real test, and of CAP_NET_ADMIN in CI's container. The drill refuses to start if its table or a root qdisc on `lo` is already there, and removes both when it ends, however it ends. Its files go in `target/drill-netem-PROFILE`.
+
+```
+scripts/outage-drill.sh --netem flapping
+```
+
+```
+outage-drill: the gateway reaches the broker through 127.0.0.1:18885: dropping out for 3 s three times before each cut
+outage-drill: round 1: three drops of 3 s, 4 s apart
+outage-drill: round 1: cutting the link for 13.0 s
+outage-drill:   the link is back, and the gateway was at 3000 W again within 3.9 s of its return
+outage-drill: round 2: three drops of 3 s, 4 s apart
+outage-drill: round 2: cutting the link for 13.0 s
+outage-drill:   the link is back, and the gateway was at 3000 W again within 4.9 s of its return
+outage-drill: check 1, over a bad link, after each cut the output only moves toward 0 W and 0 var: 2 cuts had samples past the 10.0 s bound for W, each last above 0 W at least 1.1 s before it; 2 cuts had samples past the 8.5 s bound for var, each last above 0 var at least 1.6 s before it: PASS
+outage-drill: check 2, every sample stored exactly once: the host kept 1 to 84, the store still holds 84, the gateway numbered up to 84, and none was lost: PASS
+outage-drill: PASS, in 84 s; the logs are in target/drill-netem-flapping
+```
+
+How long the gateway takes to come back after a cut varies from run to run, from a few seconds to over 40: it publishes every second, so it never sends a ping, and it only hears that the broker dropped it when one of TCP's retransmissions gets through after the cut ([failure modes](docs/failure-modes.md#the-sparkplug-uplink)).
 
 ### Bandwidth
 
