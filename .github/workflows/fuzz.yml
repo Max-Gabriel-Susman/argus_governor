@@ -1,0 +1,66 @@
+# Runs the fuzz targets in fuzz/ (scripts/fuzz.sh) once a week, and by hand
+# from the Actions tab, on the nightly cargo-fuzz needs. Only this workflow
+# uses nightly; ci.yml and the build stay on the toolchain in
+# rust-toolchain.toml.
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "41 10 * * 3" # Wednesdays, 10:41 UTC
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        default: "300"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FUZZ_TOOLCHAIN: nightly-2026-12-02
+  CARGO_FUZZ_VERSION: "0.13.2"
+
+jobs:
+  fuzz:
+    # The same container as ci.yml's, for the same reason.
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: System packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+            ca-certificates curl git gcc g++ libc6-dev
+
+      # Actions are pinned to commits; each comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Nightly and cargo-fuzz, pinned
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 5 \
+            -o /tmp/rustup-init.sh https://sh.rustup.rs
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          "$HOME/.cargo/bin/cargo" "+$FUZZ_TOOLCHAIN" install --locked \
+            --version "$CARGO_FUZZ_VERSION" cargo-fuzz
+
+      - name: Fuzz each target
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
+        run: scripts/fuzz.sh "$SECONDS_PER_TARGET"
+
+      # A crash leaves its input in fuzz/artifacts/TARGET/.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

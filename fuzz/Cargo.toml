@@ -1,0 +1,48 @@
+# Fuzz targets for the decoders, run with cargo-fuzz 0.13.2 on a pinned
+# nightly by scripts/fuzz.sh. Its own workspace, so the main build, its
+# Cargo.lock and its dependency policy never see it.
+[package]
+name = "governor_fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+governor_modbus = { path = "../crates/modbus" }
+governor_mqtt = { path = "../crates/mqtt", default-features = false }
+governor_sparkplug = { path = "../crates/sparkplug" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "modbus_tcp"
+path = "fuzz_targets/modbus_tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "modbus_rtu"
+path = "fuzz_targets/modbus_rtu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sparkplug_payload"
+path = "fuzz_targets/sparkplug_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mqtt_packet"
+path = "fuzz_targets/mqtt_packet.rs"
+test = false
+doc = false
+bench = false

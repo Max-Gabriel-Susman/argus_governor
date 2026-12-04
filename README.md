@@ -67,6 +67,7 @@ The console is a USB-to-RS-232 adapter (FTDI) and a DB9 null-modem cable from th
 argus_governor/
 ├── .cargo/config.toml          the `cargo xtask` alias
 ├── .github/workflows/ci.yml    CI: runs scripts/ci.sh on every push, and weekly
+├── .github/workflows/fuzz.yml  the fuzz targets, weekly and by hand, on a pinned nightly
 ├── Cargo.toml                  workspace and pinned dependency versions
 ├── Cargo.lock
 ├── rust-toolchain.toml         pinned stable toolchain plus both targets
@@ -191,6 +192,9 @@ argus_governor/
 │   ├── remote-access.md        remote access and the threat model: the specification, planned
 │   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist, planned
 │   └── sparkplug.md            Sparkplug B: the topics, birth and death, the session rules, the metrics
+├── fuzz/                       fuzz targets for the decoders, a cargo-fuzz crate outside the workspace
+│   ├── fuzz_targets/           Modbus TCP and RTU frames, the Sparkplug payload, the MQTT packet
+│   └── seeds/                  a few good inputs per target to start from
 ├── scada/                      Ignition and its broker, for the bench, brought up by hand
 │   ├── compose.yaml            Ignition Maker Edition and Mosquitto, on 127.0.0.1 only
 │   ├── .env.example            the settings compose.yaml needs, as placeholders
@@ -207,6 +211,7 @@ argus_governor/
 ├── scripts/
 │   ├── broker.sh               runs the bench's broker as your own process
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
+│   ├── fuzz.sh                 the fuzz targets, for a set time each, by hand or weekly in CI
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
@@ -425,6 +430,22 @@ The tests are checked in turn by `scripts/mutants.sh`, which runs [cargo-mutants
 cargo install --locked --version 27.1.0 cargo-mutants
 scripts/mutants.sh                    # every crate
 scripts/mutants.sh governor_core      # one
+```
+
+## Fuzzing
+
+`fuzz/` holds a [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) target for each decoder that takes bytes from the network: `modbus_tcp` and `modbus_rtu` (a whole frame, read as a request and as a response, and for RTU the length its first bytes give), `sparkplug_payload` (the payload codec) and `mqtt_packet` (the packet decoder, under the client's 1 MiB limit). Each feeds arbitrary bytes in and checks that nothing panics, and that what the decoder reads comes back: the Modbus frames to exactly their bytes, since those decoders take only whole frames, and the Sparkplug payload and the MQTT packet to the same message, read again from what they encode to. `fuzz/seeds/TARGET` has a few good inputs for each to start from (the Modbus specification's examples, the Sparkplug test vectors, one MQTT packet of each kind). It's a crate of its own, outside the workspace, with its own Cargo.lock, so the build, the dependency policy and `scripts/ci.sh` never see it or libfuzzer-sys, its one dependency.
+
+Fuzzing needs nightly, so it's the one thing here that does: `nightly-2026-12-02`, pinned in `scripts/fuzz.sh` and the workflow and used for nothing else. What runs where:
+
+- `scripts/ci.sh`, and CI on every push: none of it.
+- `.github/workflows/fuzz.yml`, on GitHub every Wednesday and by hand from the Actions tab: each target for 300 s (the number of seconds is an input when run by hand), uploading any crashing input.
+- By hand: `scripts/fuzz.sh [SECONDS] [TARGET...]`, each target or the ones named for 600 s by default. What it finds stays in `target/fuzz-corpus/TARGET` for the next run. A crash stops it, with the input in `fuzz/artifacts/TARGET/`: make that a unit test in the decoder's crate, then fix the decoder.
+
+```
+rustup toolchain install nightly-2026-12-02 --profile minimal
+cargo install --locked --version 0.13.2 cargo-fuzz
+scripts/fuzz.sh 60 mqtt_packet
 ```
 
 ## The gateway
