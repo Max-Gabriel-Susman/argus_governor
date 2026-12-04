@@ -14,7 +14,7 @@ Development happens in QEMU first, on a q35 machine with OVMF firmware and a Gol
 
 ## Scope
 
-This is a learning and portfolio project. The lease timeout and the local limits are protective limits: without a valid lease, the output ramps down to 0 W as fast as the limits allow. A PLC trip, planned, is fail-safe behavior: it de-energizes, dropping the battery's enable and opening its contactor. None of them is a certified safety function, and nothing here has been evaluated against IEC 61508, UL 1741 or UL 9540. The battery and its controller are simulated.
+This is a learning and portfolio project. The lease timeout and the local limits are protective limits: without a valid lease, the output ramps down to 0 W as fast as the limits allow. The PLC's trip is fail-safe behavior: it de-energizes, dropping the battery's enable and opening its contactor. None of them is a certified safety function, and nothing here has been evaluated against IEC 61508, UL 1741 or UL 9540. The battery and its controller are simulated.
 
 ## Status
 
@@ -35,7 +35,8 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Started: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime from the published schema, the site's metrics, the session as a state machine, the [host's side of it](#the-hosts-side-of-the-session), and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node), its session as a state machine, and the host's check that takes each of its steps once, with `governor_input --sparkplug` running that node, tested against the bench's broker, and the stand-in host taking its steps with `--input-node`, tested with the test playing the adapter through its session; and `governor_mqtt`, the [MQTT 3.1.1 client](#the-mqtt-client): the packets and the client's session with no I/O, with unit and property tests, and behind features, the task that runs a session over a stream, tested against a real mosquitto, and TLS 1.3 from our own authority with a client certificate, tested against a TLS server in the test and against the bench's broker; and the gateway's [Sparkplug uplink](#the-gateways-sparkplug-uplink), its default, which needs only `--certs DIR`, tested against the bench's broker with the test playing the host; and the stand-in host's [Sparkplug mode](#the-stand-in-hosts-sparkplug-mode), the sites' primary host over the broker, tested the same way with the test playing a site, and the two run together through the broker by `scripts/sparkplug-e2e.sh` in CI, and through the [outage drill over Sparkplug](#over-sparkplug), also in CI: the four outages, both promises, and from the host's side each birth heard before any data, a killed gateway's will, and replays flagged with their original times, and the link's [bytes per site per day](#bandwidth) over Sparkplug beside JSON lines'. With the drill passing over Sparkplug, it's the gateway's default uplink, and `--uplink json` asks for the JSON-lines link. [docs/sparkplug.md](docs/sparkplug.md) has the rules |
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, and the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to. The gateway's Sparkplug uplink is in, but untried against Ignition |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
-| Specs | Over-the-air updates, remote access with its threat model, and the PLC's trip, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md), [docs/remote-access.md](docs/remote-access.md) and [docs/register-map.md](docs/register-map.md). Nothing in them is built. The decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are decided, with the alternatives considered; how the node's loader is authenticated is still open |
+| PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for OpenPLC v3, checked compiled, not yet in its runtime: [`plc/trip.st`](#the-plcs-trip), compiled by OpenPLC v3's matiec at a pinned commit and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`; the same table over Modbus TCP against OpenPLC v3's runtime in Docker is written, for running by hand, and hasn't run yet. The Opta (milestone 5b) comes next |
+| Specs | Over-the-air updates and remote access with its threat model, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md) and [docs/remote-access.md](docs/remote-access.md). Nothing in them is built. The decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are decided, with the alternatives considered; how the node's loader is authenticated is still open |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -188,10 +189,14 @@ argus_governor/
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   ├── ota.md                  over-the-air updates: the specification, planned
 │   ├── references.md           public specifications and documents the code follows
-│   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip, planned
+│   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip
 │   ├── remote-access.md        remote access and the threat model: the specification, planned
 │   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist, planned
 │   └── sparkplug.md            Sparkplug B: the topics, birth and death, the session rules, the metrics
+├── plc/                        the PLC's trip, for OpenPLC v3
+│   ├── trip.st                 the program, in IEC 61131-3 Structured Text
+│   ├── harness.cpp             runs the compiled program a scan at a time, for the checks
+│   └── check_trip.py           its state table as scenarios, on the compiled program or over Modbus TCP
 ├── fuzz/                       fuzz targets for the decoders, a cargo-fuzz crate outside the workspace
 │   ├── fuzz_targets/           Modbus TCP and RTU frames, the Sparkplug payload, the MQTT packet
 │   └── seeds/                  a few good inputs per target to start from
@@ -216,6 +221,7 @@ argus_governor/
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
+│   ├── plc-check.sh            builds the PLC's trip with OpenPLC v3's matiec and checks it; with runtime, in OpenPLC's runtime in Docker
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link
 │   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
@@ -253,7 +259,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, and `openssl`, which its TLS test makes certificates with (`sudo apt install sqlite3 python3-venv mosquitto openssl`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what OpenPLC v3's matiec needs to build for the PLC's check, `g++ make autoconf automake bison flex libfl-dev` (`sudo apt install sqlite3 python3-venv mosquitto openssl g++ make autoconf automake bison flex libfl-dev`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -335,7 +341,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 1. formatting (`cargo fmt`);
 2. clippy with warnings as errors, for the host crates and their tests (with every feature, and the MQTT client without its I/O features too), the loader for UEFI with and without its `qemu` feature, and the kernel, the core, the decoder input's filter and the Modbus codec for bare metal;
 3. the tests, with every feature: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, the Sparkplug rules and the MQTT client, the Sparkplug codec against its payload vectors, the MQTT client against a mosquitto it starts itself, and its TLS against a server in the test, the bench's broker, the gateway's Sparkplug uplink and the stand-in host's Sparkplug mode against that broker;
-4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, the [Modbus codec](#the-modbus-codec) against the simulator and pymodbus's framers, and the tests of the SunSpec profile's check and of [Ignition's scripts](#ignition);
+4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, the [Modbus codec](#the-modbus-codec) against the simulator and pymodbus's framers, the tests of the SunSpec profile's check and of [Ignition's scripts](#ignition), and [the PLC's trip](#the-plcs-trip), compiled with OpenPLC v3's matiec and driven through its state table (`scripts/plc-check.sh`);
 5. the [Sparkplug end-to-end run](#the-stand-in-hosts-sparkplug-mode) (`scripts/sparkplug-e2e.sh`);
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
@@ -361,7 +367,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The host's side of the session](#the-hosts-side-of-the-session): each node unknown, born, or not born with a rebirth asked for, in `crates/sparkplug/src/host.rs`.
 - [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. The gateway, the stand-in host and the decoder adapter use it for their Sparkplug links.
 - [An update](docs/ota.md#the-updates-states), planned: from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state.
-- [The PLC's trip](docs/register-map.md#its-states), planned: tripped, starting, running and stopping, to be written in Structured Text as a CASE over an explicit state.
+- [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/trip.st`, checked row by row by `plc/check_trip.py`.
 
 ## Leases and limits
 
@@ -421,6 +427,23 @@ The [Sparkplug rules](#sparkplug-b) have ten, in `crates/sparkplug/tests/propert
 The [MQTT client](#the-mqtt-client) has five, in `crates/mqtt/tests/properties.rs`, 1,000 cases each. For the codec: any packet of the eleven kinds reads back as itself, with whatever follows it left alone, and every prefix of it reads as incomplete; and no input, random bytes or a good packet cut short and with bytes flipped, makes it panic. For the client: random bytes fed to it, before or after its CONNACK, never make it panic, and it either reads them as packets or ends the session. For the session: random sequences of up to 120 steps (connecting, with the test broker accepting, refusing or saying nothing; publishes at QoS 0 and 1; subscriptions; the broker acknowledging any packet waiting, sending messages at QoS 0 and 1, some marked as resends, and answering PINGREQs or not; time passing, with the timers run at each deadline on the way; lost connections and disconnects), beside a plain model of what the session should be holding. Packet identifiers are never 0 and never one still waiting; every QoS 1 publish ends exactly once, acknowledged or reported undelivered, and every one is reported before the session's end; every incoming QoS 1 message gets exactly one PUBACK, with its identifier; the in-flight limit refuses exactly when the model is full; while connected, the client is never quiet for longer than the keepalive, and never goes longer than the keepalive without hearing from the broker unless a PINGREQ is out; and an unanswered PINGREQ or a missing CONNACK ends the session exactly when its timeout says, and nothing else ends it but what the step asked for.
 
 When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions`, `crates/input/tests/properties.proptest-regressions`, `crates/sparkplug/tests/properties.proptest-regressions` or `crates/mqtt/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+
+## The PLC's trip
+
+`plc/trip.st` is the PLC's trip, in IEC 61131-3 Structured Text: it watches the node's heartbeat and the contactor's feedback, and on a stale heartbeat or a contactor that doesn't do what it's told it drops the battery controller's enable, then opens the contactor once the current has fallen or after 2 s, and stays tripped until a local reset. That's fail-safe behavior, not a certified safety function. [docs/register-map.md](docs/register-map.md#the-plcs-trip) is its specification: the state table, the timings and the registers, with the reasons for each.
+
+It's written for OpenPLC v3's runtime, a Modbus TCP slave, and compiled by OpenPLC v3's own compiler, matiec. The current, the reset and the contactor's feedback come in through holding registers, stand-ins for the wires the Opta will have. `scripts/plc-check.sh` fetches OpenPLC v3 at a pinned commit (the compiler and its library, about 20 MB, into `target/plc/`), builds matiec once, compiles the program with the flags OpenPLC's runtime uses, and runs `plc/check_trip.py`: 28 scenarios that walk every row of the state table, each timing just under and just over its limit, on the compiled program, a 10 ms scan at a time on a stepped clock. What runs where:
+
+- `scripts/ci.sh`, and CI on every push: the compiled program. About 20 s the first time, while matiec builds, and a couple of seconds after.
+- By hand, with Docker: `scripts/plc-check.sh runtime` builds OpenPLC v3's image from its own Dockerfile at the same commit, once, tagged with the commit, runs it with its web interface and Modbus server on loopback ports only, uploads and compiles the program through the web interface as a user would, and runs the same scenarios over Modbus TCP on the wall clock, restarting the program before each, then removes the container. One scenario, a reset held through a power-up, can't be set up over Modbus and is skipped there. **It hasn't been run yet**, so the program has been checked against OpenPLC's compiler and not yet inside its runtime.
+
+```
+scripts/plc-check.sh                  # the compiled program, as ci.sh runs it
+scripts/plc-check.sh runtime          # in OpenPLC v3's runtime; needs Docker
+.venv/bin/python plc/check_trip.py --help
+```
+
+Each scenario prints `ok`, `FAIL` with what it expected and saw, or `SKIP` with why, and the last line counts them. Nothing here has run on the Opta: its acceptance test, milestone 5b, measures the real timings on its inputs.
 
 ## Mutation testing
 

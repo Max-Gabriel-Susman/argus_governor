@@ -1,6 +1,6 @@
 # The register map
 
-The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so moving the PLC from OpenPLC's runtime in Docker to the Arduino Opta changes no Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The gateway drives either one with `--battery modbus` ([below](#what-the-gateway-writes-and-reads)). **The PLC's trip, the one state machine at Level 1, is planned, and nothing in its part is built;** its addresses are assigned when its code exists (milestone 3b).
+The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so moving the PLC from OpenPLC's runtime in Docker to the Arduino Opta changes no Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The gateway drives either one with `--battery modbus` ([below](#what-the-gateway-writes-and-reads)). [The PLC's trip](#the-plcs-trip), the one state machine at Level 1, is built for OpenPLC v3's runtime: `plc/trip.st`, compiled by OpenPLC's matiec and checked against its state table on a stepped clock (`scripts/plc-check.sh`). It hasn't yet run in OpenPLC's runtime or on the Opta, and its feedback and reset come in through stand-in registers until the Opta's inputs exist.
 
 ## The battery
 
@@ -137,22 +137,31 @@ The trip acts through wires, not Modbus writes. On the field bus the PLC is a sl
 
 The timer values are starting points. The Opta's acceptance test (milestone 5b) measures the real timings on an input or with a meter, not from logs, and this table records what it settles.
 
+- **The low threshold** is under 0.5 A either way: a reading strictly between -5 and 5 tenths of an amp. A reading at the ends of the INT range is never low. Like the timers, it's a starting point.
+- **"No feedback within 500 ms"** is the feedback open for 500 ms at a stretch while STARTING, so a feedback that closes and opens again restarts the count, and the 1 s bound on STARTING catches one that keeps doing so.
+
 ### How it's written
 
-In standard IEC 61131-3 Structured Text, with TON as the only function block: a CASE statement over an explicit state. Each TON is called once per scan, before the CASE, with its input computed from the state, and the relays are set after the CASE from the state alone, so each state has exactly one output pattern. The reset's edge is kept with a previous-value BOOL rather than R_TRIG. The state is an enumerated type if the toolchain compiles one for the Opta, or INT constants 0 to 3 otherwise. One OpenPLC project serves both targets, with the Modbus map entered once.
+`plc/trip.st`, in standard IEC 61131-3 Structured Text, with TON as the only function block: a CASE statement over an explicit state. Each TON is called once per scan, before the CASE, with its input computed from the state, and the relays are set after the CASE from the state alone, so each state has exactly one output pattern. The reset's edge is kept with a previous-value BOOL rather than R_TRIG; it starts TRUE, so a button held through a power-up or a program upload has to be released and pressed again. The state is an INT, 0 to 3, rather than an enumerated type: matiec takes only literals as CASE labels, the number goes out in a register as it is, and whether the Opta's toolchain compiles an enumerated type is still unconfirmed. The program runs as a 10 ms task.
+
+It targets OpenPLC v3's runtime, the one built on matiec. OpenPLC v4 compiles with a different compiler, STruC++, so the program is checked with the compiler of the runtime it's checked against. `scripts/plc-check.sh` pins OpenPLC v3 at a commit (cited in [references.md](references.md)), builds its matiec, compiles the program with the flags OpenPLC's runtime uses, links it with `plc/harness.cpp` into a library, and `plc/check_trip.py` drives every row of the table above on a stepped clock, scan by scan; `scripts/ci.sh` runs that. `scripts/plc-check.sh runtime` runs the same table over Modbus TCP against OpenPLC v3's runtime in Docker, built from its own Dockerfile at the same commit; it needs Docker, and it hasn't been run yet. The README's [PLC section](../README.md#the-plcs-trip) says how to run both.
 
 ### Its registers
 
-Grouped so a write to one block can't touch another:
+Unit 1 on OpenPLC v3's Modbus TCP server, which serves `%MWn` as holding register 1024 + n, `%IWn` as input register n and `%QX0.n` as coil n. Grouped so a write to one block can't touch another:
 
-| Block | Direction | What |
-| --- | --- | --- |
-| The heartbeat | in, written by the node | a counter the node changes every cycle |
-| The simulator's readings | in, written by the battery simulator | the measured current and its counter, in a block of their own, away from the heartbeat and the latch |
-| The reset, on the stand-in | in, written by the simulator as the pushbutton's wire | the reset input |
-| The trip | out, read by the node and the simulator | the state number, relay 1, relay 2 and the contactor's feedback |
+| Address | Located at | Direction | What |
+| --- | --- | --- | --- |
+| holding 1024 | `%MW0` | in, written by the node | the heartbeat: a counter the node changes every cycle; any change, a wrap from 65535 to 0 included, is a beat |
+| holding 1032 | `%MW8` | in, written by the battery simulator | the measured current, in tenths of an amp, signed, simulated |
+| holding 1033 | `%MW9` | in, written by the battery simulator | the current's counter, bumped with every write |
+| holding 1040 | `%MW16` | in, written by the simulator as the pushbutton's wire | the reset: 1 while pressed; any other value is released |
+| holding 1048 | `%MW24` | in, written by the simulator as the feedback contact's wire | the contactor's feedback: 1 while closed; any other value is open |
+| input 0 | `%IW0` | out, read by the node and the simulator | the state number, 0 to 3 |
+| input 1 to 3 | `%IW1` to `%IW3` | out | relay 1, relay 2 and the feedback as read: 1 closed, 0 open |
+| coils 0 and 1 | `%QX0.0`, `%QX0.1` | out | relay 1 and relay 2 themselves |
 
-The state number goes out in an input register, which clients can't write, if the runtime lets the program write one past the Opta's analog inputs, and otherwise in a holding register the program rewrites every scan.
+The outputs are input registers, which clients can't write; OpenPLC v3 lets the program write them, since nothing on the bench drives analog inputs. On the Opta, the reset and the feedback move from holding registers to digital inputs, one `AT` each, and the outputs to its relays; nothing else in the program changes (milestone 5b). The battery simulator doesn't play its part on the PLC's registers yet (the current, its counter, the reset and the feedback); `plc/check_trip.py` plays it in the checks.
 
 Modbus has no authentication: anything on the field network can write these registers, the reset among them, and OpenPLC's debugger function codes can force any value. The field network is trusted only because it's physically isolated ([the threat model](remote-access.md#the-threat-model)).
 

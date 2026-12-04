@@ -31,6 +31,9 @@
 #      made-up definitions, since SunSpec's own aren't in the repository,
 #      and the tests of Ignition's scripts (scada/scripts), the stepping
 #      rules against step-cases.txt among them, with the same Python;
+#      the PLC's trip (scripts/plc-check.sh): plc/trip.st compiled with
+#      OpenPLC v3's matiec, fetched at a pinned commit and built once into
+#      target/plc/, and driven through its state table on a stepped clock;
 #      and the outage drill's checkers on canned lines, passing and made to
 #      fail (scripts/drill-checks-test.sh);
 #   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in
@@ -70,9 +73,10 @@
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, mosquitto
-# (with its system service disabled: the test runs its own), openssl, and
-# python3 with its venv module
-# (python3-venv); pip fetches pymodbus the first time. QEMU_TIMEOUT bounds the QEMU
+# (with its system service disabled: the test runs its own), openssl,
+# python3 with its venv module (python3-venv), and git, g++, make, autoconf,
+# automake, bison and flex (with libfl-dev) for matiec; pip fetches pymodbus
+# and git fetches OpenPLC v3 the first time. QEMU_TIMEOUT bounds the QEMU
 # image's boot (default 120 s here) and HALT_TIMEOUT the hardware image's,
 # which only ends at the timeout because it halts (default 30 s).
 
@@ -140,6 +144,11 @@ step "Ignition's scripts"
 # Python 3, so their copy of the stepping rules can't drift from
 # step-cases.txt unnoticed. They need nothing beyond the standard library.
 .venv/bin/python -I -m unittest discover -s scada/scripts
+
+step "The PLC's trip"
+# The runtime check (scripts/plc-check.sh runtime) needs Docker, so it's
+# run by hand; this is the compiled program on a stepped clock.
+scripts/plc-check.sh compile
 
 step "The outage drill's checkers"
 scripts/drill-checks-test.sh
