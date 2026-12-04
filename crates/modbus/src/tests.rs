@@ -2,6 +2,7 @@
 //! and field layouts, the limits, and property tests: round trips, and
 //! arbitrary bytes never panicking.
 
+use std::string::ToString;
 use std::vec::Vec;
 
 use proptest::prelude::*;
@@ -218,6 +219,14 @@ fn quantities_past_the_specifications_limits_are_errors_both_ways() {
     bytes.extend([0; 252]);
     assert_eq!(Response::decode(&bytes), Err(Error::ByteCount(252)));
     assert_eq!(Response::decode(&[0x03, 0]), Err(Error::ByteCount(0)));
+    // And one that reads 125, the most there may be.
+    let mut bytes = vec_of(&[0x03, 250]);
+    bytes.extend([0; 250]);
+    let decoded = Response::decode(&bytes).unwrap();
+    let Response::ReadHoldingRegisters { values } = decoded else {
+        panic!("{decoded:?}");
+    };
+    assert_eq!(values.len(), 125);
     let words = [0; 126];
     let response = Response::ReadHoldingRegisters {
         values: Registers::Words(&words),
@@ -507,6 +516,111 @@ fn an_rtu_frames_length_follows_from_its_first_bytes() {
         rtu::response_length(&[1, 0x80]),
         Err(Error::UnknownFunction(0x80))
     );
+    assert_eq!(
+        rtu::response_length(&[1, 0x05]),
+        Err(Error::UnknownFunction(0x05))
+    );
+}
+
+#[test]
+fn frames_run_to_the_specifications_largest_and_no_further() {
+    // 256 bytes on a serial line (section 2.5.1), 260 over TCP (section
+    // 4.1 of the application protocol specification).
+    assert_eq!(rtu::MAX_ADU, 256);
+    assert_eq!(tcp::MAX_ADU, 260);
+    let with_crc = |len: usize| {
+        let mut frame = std::vec![0x11; len - 2];
+        let crc = rtu::crc(&frame);
+        frame.extend(crc.to_le_bytes());
+        frame
+    };
+    let shortest = with_crc(rtu::MIN_ADU);
+    assert_eq!(rtu::split(&shortest), Ok((0x11, &shortest[1..2])));
+    let longest = with_crc(rtu::MAX_ADU);
+    assert_eq!(rtu::split(&longest), Ok((0x11, &longest[1..254])));
+    assert_eq!(rtu::split(&with_crc(rtu::MAX_ADU + 1)), Err(Error::TooLong));
+}
+
+#[test]
+fn a_request_names_its_first_register_and_a_response_its_function() {
+    let values = [1, 2];
+    let requests = [
+        Request::ReadHoldingRegisters {
+            address: 7,
+            quantity: 2,
+        },
+        Request::WriteSingleRegister {
+            address: 8,
+            value: 1,
+        },
+        Request::WriteMultipleRegisters {
+            address: 9,
+            values: Registers::Words(&values),
+        },
+    ];
+    let addresses: Vec<u16> = requests.iter().map(Request::address).collect();
+    assert_eq!(addresses, [7, 8, 9]);
+    let responses = [
+        Response::ReadHoldingRegisters {
+            values: Registers::Words(&values),
+        },
+        Response::WriteSingleRegister {
+            address: 8,
+            value: 1,
+        },
+        Response::WriteMultipleRegisters {
+            address: 9,
+            quantity: 2,
+        },
+        Response::Exception(Exception {
+            function: 0x2B,
+            code: ExceptionCode::IllegalFunction,
+        }),
+    ];
+    let functions: Vec<u8> = responses.iter().map(Response::function).collect();
+    assert_eq!(functions, [0x03, 0x06, 0x10, 0x2B]);
+}
+
+#[test]
+fn registers_compare_by_count_and_value() {
+    let words = [0x0102, 0x0304];
+    let same = [0x01, 0x02, 0x03, 0x04];
+    let other = [0x01, 0x02, 0x03, 0x05];
+    assert_eq!(Registers::Words(&words), Registers::Bytes(&same));
+    assert_ne!(Registers::Words(&words), Registers::Bytes(&other));
+    assert_ne!(Registers::Words(&words), Registers::Words(&words[..1]));
+    assert_ne!(Registers::Words(&words[..0]), Registers::Words(&words));
+    assert!(Registers::Words(&[]).is_empty());
+    assert!(
+        Registers::Bytes(&[0x01]).is_empty(),
+        "half a register is none"
+    );
+    assert!(!Registers::Bytes(&same).is_empty());
+}
+
+#[test]
+fn errors_and_exception_codes_say_what_they_are() {
+    assert_eq!(
+        Error::PastTheEnd {
+            address: 65_535,
+            quantity: 2
+        }
+        .to_string(),
+        "2 registers from 65535 run past register 65535"
+    );
+    assert_eq!(
+        Error::Crc {
+            sent: 0x00AB,
+            computed: 0xABCD
+        }
+        .to_string(),
+        "CRC 0x00ab sent, 0xabcd computed"
+    );
+    assert_eq!(
+        ExceptionCode::IllegalDataAddress.to_string(),
+        "illegal data address"
+    );
+    assert_eq!(ExceptionCode::Other(0x0C).to_string(), "exception code 12");
 }
 
 // Property tests.
