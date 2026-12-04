@@ -669,6 +669,23 @@ mod tests {
     }
 
     #[test]
+    fn field_numbers_run_from_1_to_2_pow_29_minus_1_and_no_further() {
+        let largest = (1u32 << 29) - 1;
+        let mut unknown = key(largest, VARINT);
+        unknown.push(0x00);
+        assert_eq!(Payload::decode(&unknown), Ok(Payload::default()));
+        for field in [1u64 << 29, (1 << 29) + 1, 1 << 32] {
+            let mut bytes = varint(field << 3);
+            bytes.push(0x00);
+            assert_eq!(
+                Payload::decode(&bytes),
+                Err(DecodeError::BadFieldNumber),
+                "field {field}"
+            );
+        }
+    }
+
+    #[test]
     fn groups_nested_past_the_limit_are_an_error_not_a_stack_overflow() {
         let mut bytes = Vec::new();
         for _ in 0..MAX_GROUP_DEPTH {
