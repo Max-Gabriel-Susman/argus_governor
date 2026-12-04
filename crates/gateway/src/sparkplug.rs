@@ -54,7 +54,9 @@ const RETRY: Duration = Duration::from_secs(1);
 /// The MQTT keepalive, and how long a PINGRESP may take. The broker takes a
 /// connection that has been quiet for one and a half keepalives as dead and
 /// publishes its will, so the host hears of a gateway that died without a
-/// word within about 8 s.
+/// word within about 8 s. The gateway pings, too, once it has heard nothing
+/// for a keepalive, so a link that drops packets without closing ends the
+/// session about 7 s after the broker was last heard.
 const KEEP_ALIVE_S: u16 = 5;
 const PINGRESP_TIMEOUT: Duration = Duration::from_secs(2);
 

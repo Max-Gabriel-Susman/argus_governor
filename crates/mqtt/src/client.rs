@@ -12,7 +12,7 @@
 //! | Connected | `publish` at QoS 1 | queue it with a packet identifier, held until its PUBACK | Connected |
 //! | Connected | PUBACK, SUBACK or UNSUBACK | `Published`, `Subscribed` or `Unsubscribed` | Connected |
 //! | Connected | a PUBLISH | `Message`, and a PUBACK first if it's QoS 1 | Connected |
-//! | Connected | nothing sent for the keepalive | queue a PINGREQ | Connected |
+//! | Connected | nothing sent, or nothing heard, for the keepalive | queue a PINGREQ | Connected |
 //! | Connected | no PINGRESP within `pingresp_timeout` of a PINGREQ | `Closed(PingTimeout)` | Down |
 //! | Connected | `disconnect` | queue a DISCONNECT, `Closed(Disconnected)` | Down |
 //! | any but Down | `connection_lost` | `Closed(Lost)` | Down |
@@ -29,7 +29,13 @@
 //!
 //! The keepalive counts from the last packet queued: the I/O writes out
 //! what [`Client::take_outgoing`] returns as soon as it can, so queued is
-//! taken as sent. A broker closes a connection that's been quiet for one
+//! taken as sent. It also counts from the last packet heard. 3.1.2.10 asks
+//! only for the first, which keeps the broker from giving up on the
+//! client, but a client that publishes at QoS 0 more often than the
+//! keepalive would then never ping, and nothing would tell it that a link
+//! that drops packets without closing has lost the broker until TCP gave
+//! up. Pinging once nothing has been heard for the keepalive bounds that at
+//! the keepalive plus `pingresp_timeout`. A broker closes a connection that's been quiet for one
 //! and a half keepalives (3.1.2.10), so `pingresp_timeout` should be well
 //! under half the keepalive. It must at least be under the keepalive, or
 //! the client would wait in silence for longer than the keepalive, which
@@ -229,6 +235,8 @@ pub struct Client {
     /// How many QoS 1 publishes have been sent, to order those pending.
     publishes_sent: u64,
     last_sent: Instant,
+    /// When the last whole packet came from the broker.
+    last_heard: Instant,
     ping_sent: Option<Instant>,
 }
 
@@ -244,6 +252,7 @@ impl Client {
             last_packet_id: 0,
             publishes_sent: 0,
             last_sent: Instant::ZERO,
+            last_heard: Instant::ZERO,
             ping_sent: None,
         }
     }
@@ -287,6 +296,7 @@ impl Client {
         self.incoming.clear();
         self.ping_sent = None;
         self.last_sent = now;
+        self.last_heard = now;
         self.phase = Phase::AwaitingConnAck { since: now };
         Ok(())
     }
@@ -387,6 +397,7 @@ impl Client {
                 Ok(None) => break,
                 Ok(Some((packet, used))) => {
                     self.incoming.drain(..used);
+                    self.last_heard = now;
                     self.handle(packet, now);
                 }
                 Err(e) => self.close(Closed::Malformed(e)),
@@ -410,7 +421,7 @@ impl Client {
                         self.close(Closed::PingTimeout);
                     }
                 } else if let Some(keep_alive) = self.keep_alive()
-                    && now.saturating_duration_since(self.last_sent) >= keep_alive
+                    && now.saturating_duration_since(self.quiet_since()) >= keep_alive
                 {
                     let _ = self.queue(&Packet::PingReq, now);
                     self.ping_sent = Some(now);
@@ -430,7 +441,7 @@ impl Client {
                 Some(sent) => Some(sent.saturating_add(self.config.pingresp_timeout)),
                 None => self
                     .keep_alive()
-                    .map(|keep_alive| self.last_sent.saturating_add(keep_alive)),
+                    .map(|keep_alive| self.quiet_since().saturating_add(keep_alive)),
             },
         }
     }
@@ -444,6 +455,12 @@ impl Client {
     /// The next event, oldest first.
     pub fn next_event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    /// What the keepalive counts from: the last packet sent or the last
+    /// heard, whichever came first.
+    fn quiet_since(&self) -> Instant {
+        self.last_sent.min(self.last_heard)
     }
 
     fn keep_alive(&self) -> Option<Duration> {
@@ -1133,6 +1150,12 @@ mod tests {
     #[test]
     fn any_packet_sent_puts_the_pingreq_off() {
         let mut client = connected(config());
+        feed(
+            &mut client,
+            Packet::Publish(message("b", QoS::AtMostOnce, None)),
+            at(4_500),
+        );
+        events(&mut client);
         client
             .publish("a", b"x", QoS::AtMostOnce, false, at(4_000))
             .unwrap();
@@ -1142,6 +1165,55 @@ mod tests {
         assert!(sent(&mut client).is_empty());
         client.tick(at(9_000));
         assert_eq!(sent(&mut client), [Packet::PingReq]);
+    }
+
+    #[test]
+    fn any_packet_heard_puts_the_pingreq_off() {
+        let mut client = connected(config());
+        client
+            .publish("a", b"x", QoS::AtMostOnce, false, at(4_500))
+            .unwrap();
+        sent(&mut client);
+        feed(
+            &mut client,
+            Packet::Publish(message("b", QoS::AtMostOnce, None)),
+            at(4_000),
+        );
+        events(&mut client);
+        assert_eq!(client.next_deadline(), Some(at(9_000)));
+        client.tick(at(8_999));
+        assert!(sent(&mut client).is_empty());
+        client.tick(at(9_000));
+        assert_eq!(sent(&mut client), [Packet::PingReq]);
+    }
+
+    #[test]
+    fn a_client_that_keeps_publishing_still_pings_a_broker_it_hasnt_heard_from() {
+        // A link that drops packets without closing: the client publishes
+        // at QoS 0 every second and hears nothing back. It pings once
+        // nothing has been heard for the keepalive, and ends the session
+        // when the PINGRESP doesn't come, rather than waiting for TCP.
+        let mut client = connected(config());
+        for second in 1..5 {
+            client
+                .publish("a", b"x", QoS::AtMostOnce, false, at(second * 1_000))
+                .unwrap();
+            sent(&mut client);
+            client.tick(at(second * 1_000));
+            assert!(sent(&mut client).is_empty());
+        }
+        assert_eq!(client.next_deadline(), Some(at(5_000)));
+        client.tick(at(5_000));
+        assert_eq!(sent(&mut client), [Packet::PingReq]);
+        client
+            .publish("a", b"x", QoS::AtMostOnce, false, at(6_000))
+            .unwrap();
+        sent(&mut client);
+        client.tick(at(6_999));
+        assert!(client.is_connected());
+        client.tick(at(7_000));
+        assert!(client.is_down());
+        assert_eq!(events(&mut client), [Event::Closed(Closed::PingTimeout)]);
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //!    reported undelivered, and all of them before the session's `Closed`;
 //!    every incoming QoS 1 message gets exactly one PUBACK, with its
 //!    identifier; while connected, the client never goes a keepalive
-//!    without sending something; a PINGREQ left unanswered ends the
+//!    without sending something, nor without hearing from the broker
+//!    unless a PINGREQ is out; a PINGREQ left unanswered ends the
 //!    session exactly `pingresp_timeout` later, and an answered one never
 //!    does; and a CONNACK that doesn't come ends it `connack_timeout` after
 //!    the CONNECT.
@@ -349,6 +350,8 @@ struct Model {
     waiting: BTreeMap<u16, Waiting>,
     /// When the client last sent anything, while connected.
     last_sent: u64,
+    /// When the broker last sent the client anything, while connected.
+    last_heard: u64,
     /// The PINGREQ the broker hasn't answered: when it came.
     ping: Option<u64>,
     answers_pings: bool,
@@ -397,6 +400,9 @@ impl Run {
     }
 
     fn feed(&mut self, packet: &Packet) {
+        if self.model.connected {
+            self.model.last_heard = self.now;
+        }
         self.client
             .received(&packet.to_bytes().unwrap(), at(self.now));
     }
@@ -409,6 +415,7 @@ impl Run {
                     prop_assert!(self.model.connecting.take().is_some());
                     self.model.connected = true;
                     self.model.last_sent = self.now;
+                    self.model.last_heard = self.now;
                 }
                 Event::Published { packet_id } => {
                     prop_assert!(
@@ -507,6 +514,12 @@ impl Run {
                 self.now - self.model.last_sent <= KEEP_ALIVE_MS,
                 "quiet from {} to {}, past the keepalive",
                 self.model.last_sent,
+                self.now
+            );
+            prop_assert!(
+                self.model.ping.is_some() || self.now - self.model.last_heard <= KEEP_ALIVE_MS,
+                "heard nothing from {} to {} and sent no PINGREQ",
+                self.model.last_heard,
                 self.now
             );
             prop_assert!(self.model.expect_close.is_none());

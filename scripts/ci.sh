@@ -62,7 +62,8 @@
 #      the link's bandwidth measured over Sparkplug too;
 #  12. the outage drill over a bad link (scripts/outage-drill.sh --netem),
 #      with each profile: flapping, slow and lossy, each with two cuts of
-#      13 s, and checks 1 and 2 judged from the cuts. Each needs nft and
+#      13 s, checks 1 and 2 judged from the cuts, and check 6, the gateway
+#      noticing each cut before it ends. Each needs nft and
 #      CAP_NET_ADMIN, and slow and lossy a kernel with netem; without them a
 #      profile says SKIP and passes, unless DRILL_NETEM_STRICT is 1, as in
 #      CI, which fails on a missing nft or CAP_NET_ADMIN.

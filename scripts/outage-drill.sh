@@ -121,7 +121,12 @@
 # when it arrives, so check 1 is judged from the cuts instead of the leases:
 # from a cut's start plus the lease's duration on, neither output's
 # magnitude rises, and from its start plus each bound to its end, each is 0.
-# Check 2 is as above. It needs nft and CAP_NET_ADMIN, and slow and lossy
+# Check 2 is as above. And one more:
+#   6. The gateway notices a silent link within the cut: it logs its
+#      connection to the broker ending before each cut is over. Nothing
+#      reaches it, so its MQTT client pings once it has heard nothing for
+#      the keepalive (5 s), and gives up when no PINGRESP comes (2 s).
+# It needs nft and CAP_NET_ADMIN, and slow and lossy
 # need tc (iproute2) and a kernel with the htb and netem qdiscs. Without
 # them a profile says SKIP, says why and exits 0, unless DRILL_NETEM_STRICT
 # is 1, when a missing nft or CAP_NET_ADMIN fails it instead (a missing
@@ -695,6 +700,13 @@ netem_cut() {
     fi
 }
 
+# The time a gateway log line was written, in milliseconds since the epoch,
+# from its leading RFC 3339 timestamp; nothing for no line.
+logged_ms() {
+    [[ -n "$1" ]] || return 0
+    date -d "${1%% *}" +%s%3N
+}
+
 # How the cuts did against a bound: $1 cuts judged, the closest margin $2,
 # the bound $3 and the unit $4, counted from each cut's start.
 cut_against() {
@@ -712,7 +724,8 @@ cut_against() {
 # shaped port, two rounds of a 13 s cut (each after three short drops for
 # flapping), then check 1 judged from the cuts, and check 2.
 netem_run() {
-    local round wrong judged margin var_judged var_margin summary
+    local round wrong judged margin var_judged var_margin summary before start end back ended noticed
+    local noticed_in_cut=0 noticed_latest=0
     netem_profile
     prepare
     : >"$cuts"
@@ -736,10 +749,25 @@ netem_run() {
             await "$gateway_log" "$steady" 60 "$m"
         fi
         say "round $round: cutting the link for $(seconds $cut_ms) s"
+        before=$(mark "$gateway_log")
         netem_cut "$cut_ms" "$cuts"
+        read -r start end < <(tail -n 1 "$cuts")
         m=$(mark "$gateway_log")
         await "$gateway_log" "$steady" 90 "$m"
-        say "  the link is back, and the gateway was at 3000 W again within $(seconds $(($(now_ms) - $(tail -n 1 "$cuts" | cut -d' ' -f2)))) s of its return"
+        back=$(now_ms)
+        ended=$(logged_ms "$(tail -n "+$((before + 1))" "$gateway_log" | grep -m1 -F 'the connection to the broker ended' || true)")
+        if [[ -z "$ended" ]]; then
+            noticed="the gateway never logged the connection ending"
+        elif ((ended <= end)); then
+            noticed="the gateway logged the connection ending $(seconds $((ended - start))) s into the cut"
+            noticed_in_cut=$((noticed_in_cut + 1))
+            if ((ended - start > noticed_latest)); then
+                noticed_latest=$((ended - start))
+            fi
+        else
+            noticed="the gateway logged the connection ending only $(seconds $((ended - end))) s after the link came back"
+        fi
+        say "  $noticed, and was at 3000 W again within $(seconds $((back - end))) s of the link's return"
     done
     stop "$gateway_pid"
     stop "$host_pid"
@@ -762,6 +790,16 @@ netem_run() {
         passed=false
     fi
     check2
+    # Check 6. The gateway's MQTT client hears nothing once a cut starts, so
+    # it pings, and ends the session when no PINGRESP comes: within the
+    # keepalive plus the PINGRESP timeout of the last thing it heard, which
+    # is well inside a cut.
+    if ((noticed_in_cut == 2)); then
+        say "check 6, the gateway notices a silent link within the cut: it logged the connection ending inside both cuts, at most $(seconds "$noticed_latest") s in: PASS"
+    else
+        say "check 6, the gateway notices a silent link within the cut: it logged the connection ending inside $noticed_in_cut of 2 cuts: FAIL"
+        passed=false
+    fi
     finish
 }
 
