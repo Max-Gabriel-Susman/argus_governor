@@ -134,6 +134,13 @@
 # qdisc on lo is already there, and removes both when it ends. Its files go
 # in target/drill-netem-<profile>. scripts/ci.sh runs flapping; slow and
 # lossy run there too and skip where the kernel lacks netem.
+# Before anything else, skipped or not, it writes its ruleset to
+# netem-rules.nft in that directory and checks it with nft -c: here if it
+# may change nftables, otherwise in a new user and network namespace
+# (unshare -rn), which may. It prints the nft version that accepted it,
+# and fails on a rule nft rejects or on a `ct original proto-dst` without
+# `meta l4proto tcp` in front of it, which nftables 1.0.2, Ubuntu 22.04's,
+# can't parse.
 #
 # Everything goes in target/drill, emptied first: the logs, the host's record
 # file and the gateway's store, left there to read afterwards. Needs sqlite3,
@@ -607,10 +614,71 @@ finish() {
     fi
 }
 
-# For --netem. Ends the drill with SKIP and why.
+# For --netem. Ends the drill with SKIP and why. netem_setup has already
+# checked the ruleset, so a run that can't shape the link still finds a
+# rule this nft rejects.
 netem_skip() {
     say "SKIP: --netem $profile $*"
     exit 0
+}
+
+# The drill's nftables ruleset, as nft -f reads it. nftables 1.0.2, Ubuntu
+# 22.04's, gives `ct original proto-dst` no type unless an earlier
+# expression in the rule names the transport protocol, so each such rule
+# starts with `meta l4proto tcp`.
+netem_ruleset() {
+    cat <<NFT
+table inet $netem_table {
+    chain forward_to_broker {
+        type nat hook output priority -100; policy accept;
+        oifname "lo" ip daddr 127.0.0.1 tcp dport $netem_port dnat ip to 127.0.0.1:$broker_port
+    }
+    chain steer {
+        type filter hook output priority 0; policy accept;
+        meta l4proto tcp ct original proto-dst $netem_port meta priority set 1:30
+    }
+    chain cut {
+        type filter hook input priority 0; policy accept;
+    }
+}
+NFT
+}
+
+# The rule netem_cut adds to the cut chain, as nft's arguments.
+netem_cut_rule=(meta l4proto tcp ct original proto-dst "$netem_port" drop)
+
+# Checks the ruleset and the cut rule with nft -c, which asks the kernel
+# without changing anything: here if this process may change nftables,
+# otherwise in a new user and network namespace (unshare -rn), where it
+# may. Fails on a rule nft rejects, and on a `ct original proto-dst` with
+# no `meta l4proto tcp` in front of it, which a newer nft accepts but
+# 1.0.2 doesn't; says so when it can't run nft.
+netem_check_rules() {
+    local rules="$dir/netem-rules.nft" where= out
+    PATH="$PATH:/usr/sbin:/sbin"
+    { netem_ruleset; echo "add rule inet $netem_table cut ${netem_cut_rule[*]}"; } >"$rules"
+    if grep 'ct original proto-dst' "$rules" | grep -qv 'meta l4proto tcp ct original proto-dst'; then
+        fail "a rule in $rules matches ct original proto-dst without meta l4proto tcp in front of it, which nftables 1.0.2 rejects"
+    fi
+    if ! command -v nft >/dev/null; then
+        say "couldn't check the ruleset with nft: no nft"
+        return 0
+    fi
+    if nft list tables >/dev/null 2>&1; then
+        where=here
+    elif unshare -rn nft list tables >/dev/null 2>&1; then
+        where="in a user namespace"
+    else
+        say "couldn't check the ruleset with nft: no CAP_NET_ADMIN, and unshare -rn doesn't work here"
+        return 0
+    fi
+    if [[ "$where" == here ]]; then
+        out=$(nft -c -f "$rules" 2>&1)
+    else
+        out=$(unshare -rn nft -c -f "$rules" 2>&1)
+    fi || fail "$(nft --version) rejects the drill's ruleset ($rules):
+$out"
+    say "$(nft --version) accepts the drill's ruleset, checked $where with nft -c"
 }
 
 # What the profile does to the link: netem's arguments (none for flapping)
@@ -640,6 +708,7 @@ netem_profile() {
 netem_setup() {
     local strict="${DRILL_NETEM_STRICT:-0}" missing=
     PATH="$PATH:/usr/sbin:/sbin"
+    netem_check_rules
     if ! command -v nft >/dev/null; then
         missing="needs nft (sudo apt install nftables)"
     elif ! nft list tables >/dev/null 2>&1; then
@@ -667,21 +736,7 @@ netem_setup() {
             netem_skip "needs the netem qdisc, which this kernel lacks (CONFIG_NET_SCHED_NETEM); the next run on a kernel with it is its real test"
     fi
     netem_nft=true
-    nft -f - <<NFT
-table inet $netem_table {
-    chain forward_to_broker {
-        type nat hook output priority -100; policy accept;
-        oifname "lo" ip daddr 127.0.0.1 tcp dport $netem_port dnat ip to 127.0.0.1:$broker_port
-    }
-    chain steer {
-        type filter hook output priority 0; policy accept;
-        ct original proto-dst $netem_port meta priority set 1:30
-    }
-    chain cut {
-        type filter hook input priority 0; policy accept;
-    }
-}
-NFT
+    netem_ruleset | nft -f -
     say "the gateway reaches the broker through 127.0.0.1:$netem_port: $netem_text"
 }
 
@@ -690,7 +745,7 @@ NFT
 # file $2, if given.
 netem_cut() {
     local ms=$1 file=${2:-} start end
-    nft add rule inet "$netem_table" cut ct original proto-dst "$netem_port" drop
+    nft add rule inet "$netem_table" cut "${netem_cut_rule[@]}"
     start=$(now_ms)
     sleep_until $((start + ms))
     end=$(now_ms)

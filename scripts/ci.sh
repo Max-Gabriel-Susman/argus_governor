@@ -69,7 +69,12 @@
 #      noticing each cut before it ends. Each needs nft and
 #      CAP_NET_ADMIN, and slow and lossy a kernel with netem; without them a
 #      profile says SKIP and passes, unless DRILL_NETEM_STRICT is 1, as in
-#      CI, which fails on a missing nft or CAP_NET_ADMIN.
+#      CI, which fails on a missing nft or CAP_NET_ADMIN. Every profile,
+#      skipped or not, first checks the ruleset with nft -c, in a user
+#      namespace where it can't change nftables, and fails on a rule nft
+#      rejects or a `ct original proto-dst` without `meta l4proto tcp` in
+#      front of it, which nftables 1.0.2 rejects; this script fails if nft
+#      could have checked it and the drill doesn't say it did.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, mosquitto
@@ -206,9 +211,23 @@ scripts/outage-drill.sh
 step "Outage drill over Sparkplug"
 scripts/outage-drill.sh --sparkplug
 
+# Whether nft can check a ruleset here: as a user that may change
+# nftables, or in a new user and network namespace.
+nft_can_check() {
+    local nft
+    nft=$(PATH="$PATH:/usr/sbin:/sbin" command -v nft) || return 1
+    "$nft" list tables >/dev/null 2>&1 || unshare -rn "$nft" list tables >/dev/null 2>&1
+}
+
+netem_out=$(mktemp)
+trap 'rm -f "$netem_out"' EXIT
 for profile in flapping slow lossy; do
     step "Outage drill over a bad link: $profile"
-    scripts/outage-drill.sh --netem "$profile"
+    scripts/outage-drill.sh --netem "$profile" | tee "$netem_out"
+    if nft_can_check && ! grep -Eq "nftables v[0-9.]+ .* accepts the drill's ruleset" "$netem_out"; then
+        echo "ci: nft could check the drill's ruleset here, but the drill didn't say which nft accepted it" >&2
+        exit 1
+    fi
 done
 
 printf '\nci: all checks passed\n'
