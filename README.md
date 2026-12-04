@@ -210,6 +210,7 @@ argus_governor/
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
+│   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link
 │   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
@@ -415,6 +416,16 @@ The [Sparkplug rules](#sparkplug-b) have ten, in `crates/sparkplug/tests/propert
 The [MQTT client](#the-mqtt-client) has five, in `crates/mqtt/tests/properties.rs`, 1,000 cases each. For the codec: any packet of the eleven kinds reads back as itself, with whatever follows it left alone, and every prefix of it reads as incomplete; and no input, random bytes or a good packet cut short and with bytes flipped, makes it panic. For the client: random bytes fed to it, before or after its CONNACK, never make it panic, and it either reads them as packets or ends the session. For the session: random sequences of up to 120 steps (connecting, with the test broker accepting, refusing or saying nothing; publishes at QoS 0 and 1; subscriptions; the broker acknowledging any packet waiting, sending messages at QoS 0 and 1, some marked as resends, and answering PINGREQs or not; time passing, with the timers run at each deadline on the way; lost connections and disconnects), beside a plain model of what the session should be holding. Packet identifiers are never 0 and never one still waiting; every QoS 1 publish ends exactly once, acknowledged or reported undelivered, and every one is reported before the session's end; every incoming QoS 1 message gets exactly one PUBACK, with its identifier; the in-flight limit refuses exactly when the model is full; while connected, the client is never quiet for longer than the keepalive, and never goes longer than the keepalive without hearing from the broker unless a PINGREQ is out; and an unanswered PINGREQ or a missing CONNACK ends the session exactly when its timeout says, and nothing else ends it but what the step asked for.
 
 When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions`, `crates/input/tests/properties.proptest-regressions`, `crates/sparkplug/tests/properties.proptest-regressions` or `crates/mqtt/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+
+## Mutation testing
+
+The tests are checked in turn by `scripts/mutants.sh`, which runs [cargo-mutants](https://mutants.rs/) 27.1.0 on `governor_core`, `governor_sparkplug`, `governor_mqtt` (with every feature), `governor_modbus` and `governor_intent`, each against its own tests. It changes the code one small way at a time (a comparison flipped, an operator swapped, a function's body replaced with a default value) and counts a change the tests still pass as missed. A missed mutant is either a test that's missing or a change that makes no difference, such as `|` for `^` on bits that never overlap. Each crate's results go in `target/mutants/CRATE/mutants.out`, one mutant per line in `caught.txt`, `missed.txt`, `timeout.txt` and `unviable.txt`, and the script ends with a line of counts per crate. It takes about 20 minutes on four cores, so `scripts/ci.sh` doesn't run it. It needs cargo-mutants installed as a tool, at that version, and for `governor_mqtt` mosquitto and openssl:
+
+```
+cargo install --locked --version 27.1.0 cargo-mutants
+scripts/mutants.sh                    # every crate
+scripts/mutants.sh governor_core      # one
+```
 
 ## The gateway
 

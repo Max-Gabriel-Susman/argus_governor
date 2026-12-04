@@ -42,3 +42,17 @@ impl Soc {
         self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_soc_over_1000_permille_reads_as_full_and_any_other_as_given() {
+        assert_eq!(Soc::from_permille(1_001), Soc::FULL);
+        assert_eq!(Soc::from_permille(u16::MAX), Soc::FULL);
+        assert_eq!(Soc::from_permille(1_000).permille(), 1_000);
+        assert_eq!(Soc::from_permille(537).permille(), 537);
+        assert_eq!(Soc::from_permille(0), Soc::EMPTY);
+    }
+}

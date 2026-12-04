@@ -128,6 +128,16 @@ mod tests {
     }
 
     #[test]
+    fn the_output_is_what_the_last_step_told_the_battery() {
+        let mut controller = controller();
+        controller.offer(&lease(1, 2_000, 10), at(0)).unwrap();
+        let told = controller.step(at(1_500), HALF);
+        assert_eq!(told, Watts(1_500));
+        assert_eq!(controller.output(), told);
+        assert_eq!(controller.output_milliwatts(), 1_500_000);
+    }
+
+    #[test]
     fn a_lease_ramps_the_output_up_to_its_setpoint() {
         let mut controller = controller();
         controller.offer(&lease(1, 2_000, 10), at(0)).unwrap();

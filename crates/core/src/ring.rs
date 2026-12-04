@@ -113,6 +113,16 @@ mod tests {
     }
 
     #[test]
+    fn it_is_empty_only_while_it_holds_no_record() {
+        let mut ring = RingStorage::<u32, 3>::new();
+        assert!(ring.is_empty());
+        ring.push(record(1)).unwrap();
+        assert!(!ring.is_empty());
+        ring.delete_through(1).unwrap();
+        assert!(ring.is_empty());
+    }
+
+    #[test]
     fn it_refuses_a_record_when_full() {
         let mut ring = RingStorage::<u32, 3>::new();
         for sequence in 1..=3 {
