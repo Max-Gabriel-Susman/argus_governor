@@ -25,12 +25,14 @@
 //! will as its STATE, and a host that stops renewing lets the lease lapse,
 //! which is the fail-safe behavior either way.
 
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_core::lease::{BootNonce, IssuerId, Lease};
+use governor_core::link::{
+    Action as LinkAction, Config as LinkConfig, Event as LinkEvent, State as LinkState,
+};
 use governor_core::units::{Vars, Watts};
 use governor_mqtt::client::{Config as MqttConfig, Event as MqttEvent};
 use governor_mqtt::connection::{self, Handle};
@@ -41,16 +43,20 @@ use governor_sparkplug::session::{Action, Event, Message, QoS, Session};
 use governor_uplink::Sample;
 use rustls::ClientConfig;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{MissedTickBehavior, timeout};
+use tokio::time::timeout_at;
 use tracing::{info, warn};
 
 use crate::clock::Clock;
-use crate::health::{self, Meter};
-use crate::link::{CONNECT_TIMEOUT, Received, SEND_BURST, SEND_PERIOD, jitter, settle};
+use crate::health::Meter;
+use crate::link::{self, Received, settle, sleep_until, tokio_deadline};
 use crate::telemetry::Telemetry;
 
-/// How long to wait before connecting again, before the jitter.
-const RETRY: Duration = Duration::from_secs(1);
+/// The link's timings: the JSON-lines link's, but without its
+/// acknowledgment timeout, since the host's STATE tells of a dead host here.
+const CONFIG: LinkConfig = LinkConfig {
+    ack_timeout: None,
+    ..link::CONFIG
+};
 
 /// The MQTT keepalive, and how long a PINGRESP may take. The broker takes a
 /// connection that has been quiet for one and a half keepalives as dead and
@@ -95,68 +101,88 @@ impl Uplink {
     /// Keeps the uplink up until the gateway stops. Each outage is logged
     /// once, not once per attempt.
     pub async fn run(mut self, mut telemetry: Telemetry) {
-        let mut outage_logged = false;
+        let mut rules = link::rules(CONFIG);
         loop {
             if *self.stop.borrow() {
                 return;
             }
-            let address = self.broker;
-            let name = address.ip().to_string();
-            let connected = timeout(
-                CONNECT_TIMEOUT,
-                tls::connect(address, &name, self.tls.clone()),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "connecting timed out",
-                ))
-            });
-            match connected {
-                Ok(stream) => {
-                    outage_logged = false;
-                    // The bdSeq is taken only now, for a connection that
-                    // will send a CONNECT: Sparkplug counts CONNECTs, not
-                    // attempts that never reach the broker.
-                    let will = self.will();
-                    let mut config = MqttConfig::new(self.client_id.clone());
-                    config.keep_alive_s = KEEP_ALIVE_S;
-                    config.pingresp_timeout = PINGRESP_TIMEOUT;
-                    config.will = Some(will);
-                    match connection::spawn(config, stream, mqtt_clock(self.clock)) {
-                        Ok((handle, events)) => {
-                            if let Ended::Stopped =
-                                self.connection(handle, events, &mut telemetry).await
-                            {
+            match rules.poll(self.clock.now()) {
+                Some(LinkAction::Connect) => {
+                    let deadline = rules.deadline().expect("connecting has a deadline");
+                    let address = self.broker;
+                    let name = address.ip().to_string();
+                    let connect = tls::connect(address, &name, self.tls.clone());
+                    match timeout_at(tokio_deadline(&self.clock, deadline), connect).await {
+                        Ok(Ok(stream)) => {
+                            let now = self.clock.now();
+                            rules.handle(now, LinkEvent::Connected);
+                            // The session here sends the NBIRTH, once the
+                            // host is online.
+                            let _ = rules.poll(now);
+                            // The bdSeq is taken only now, for a connection
+                            // that will send a CONNECT: Sparkplug counts
+                            // CONNECTs, not attempts that never reach the
+                            // broker.
+                            let will = self.will();
+                            let mut config = MqttConfig::new(self.client_id.clone());
+                            config.keep_alive_s = KEEP_ALIVE_S;
+                            config.pingresp_timeout = PINGRESP_TIMEOUT;
+                            config.will = Some(will);
+                            let ended =
+                                match connection::spawn(config, stream, mqtt_clock(self.clock)) {
+                                    Ok((handle, events)) => {
+                                        self.connection(&mut rules, handle, events, &mut telemetry)
+                                            .await
+                                    }
+                                    Err(e) => {
+                                        warn!("can't connect to the broker: {e:?}");
+                                        Ended::Down
+                                    }
+                                };
+                            if let Ended::Stopped = ended {
                                 return;
                             }
+                            // The connection is over, and its end was
+                            // logged: the rules back off.
+                            let now = self.clock.now();
+                            rules.handle(now, LinkEvent::Closed);
+                            let _ = rules.poll(now);
                         }
-                        Err(e) => warn!("can't connect to the broker: {e:?}"),
+                        Ok(Err(e)) => {
+                            let now = self.clock.now();
+                            rules.handle(now, LinkEvent::Unreachable);
+                            if let Some(LinkAction::Close { log: true, .. }) = rules.poll(now) {
+                                warn!(broker = %self.broker, "can't reach the broker, trying every second or two: {e}");
+                            }
+                        }
+                        Err(_) => {
+                            let now = self.clock.now().max(deadline);
+                            if let Some(LinkAction::Close { log: true, .. }) = rules.poll(now) {
+                                warn!(broker = %self.broker, "can't reach the broker, trying every second or two: connecting timed out");
+                            }
+                        }
                     }
+                    self.session.handle(now_ms(), Event::ConnectionLost);
                 }
-                Err(e) if !outage_logged => {
-                    warn!(broker = %self.broker, "can't reach the broker, trying every second or two: {e}");
-                    outage_logged = true;
-                }
-                Err(_) => {}
-            }
-            self.session.handle(now_ms(), Event::ConnectionLost);
-            // Wait before trying again, still keeping every sample.
-            let retry = tokio::time::sleep(RETRY + jitter());
-            tokio::pin!(retry);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.stop.changed() => return,
-                    _ = &mut retry => break,
-                    sample = self.samples.recv() => match sample {
-                        Some(sample) => {
-                            telemetry.record(sample);
-                            settle().await;
-                        }
-                        None => return,
-                    },
+                // Only a connection asks for the rest, and `connection`
+                // takes them.
+                Some(_) => {}
+                None => {
+                    // Backing off: wait before trying again, still keeping
+                    // every sample.
+                    let deadline = rules.deadline();
+                    tokio::select! {
+                        biased;
+                        _ = self.stop.changed() => return,
+                        _ = sleep_until(&self.clock, deadline) => {}
+                        sample = self.samples.recv() => match sample {
+                            Some(sample) => {
+                                telemetry.record(sample);
+                                settle().await;
+                            }
+                            None => return,
+                        },
+                    }
                 }
             }
         }
@@ -181,16 +207,61 @@ impl Uplink {
     /// One connection, from the CONNECT until it ends.
     async fn connection(
         &mut self,
+        rules: &mut governor_core::link::Session,
         handle: Handle,
         mut events: mpsc::UnboundedReceiver<MqttEvent>,
         telemetry: &mut Telemetry,
     ) -> Ended {
-        let mut tick = tokio::time::interval(SEND_PERIOD);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // When the next health report is due: with the first sends after
-        // each birth, then every `health::PERIOD` while born.
-        let mut health_due: Option<tokio::time::Instant> = None;
         loop {
+            // The link's rules stream while the session is born, and the
+            // first health report goes with the first sends after each
+            // birth.
+            let now = self.clock.now();
+            match (rules.state(), self.session.is_born()) {
+                (LinkState::Birth, true) => {
+                    rules.handle(now, LinkEvent::Born);
+                    self.health.connected();
+                }
+                (LinkState::Streaming, false) => rules.handle(now, LinkEvent::Unborn),
+                _ => {}
+            }
+            while let Some(action) = rules.poll(self.clock.now()) {
+                match action {
+                    LinkAction::Send { max } => {
+                        for _ in 0..max {
+                            let Some(out) = telemetry.next_to_send() else {
+                                break;
+                            };
+                            let record = metrics::Telemetry {
+                                stream: telemetry.stream(),
+                                sequence: out.record.sequence,
+                                historical: out.historical,
+                                lost: telemetry.lost(),
+                                sample: out.record.payload,
+                            };
+                            let actions = self.handle(Event::Send(&record));
+                            // A record that can't go now goes again after the
+                            // next NBIRTH, since it's still unacknowledged.
+                            self.act(actions, None, &handle, telemetry).await;
+                            if out.replay {
+                                self.health.replayed();
+                            }
+                            let sequence = out.record.sequence;
+                            rules.handle(self.clock.now(), LinkEvent::Sent { sequence });
+                        }
+                    }
+                    LinkAction::Report => {
+                        let report = self.health.report(telemetry);
+                        let actions = self.handle(Event::Report(&report));
+                        self.act(actions, None, &handle, telemetry).await;
+                    }
+                    // Without an ack timeout, the rules never end a
+                    // connection themselves; the broker's side does.
+                    LinkAction::Close { .. } => return Ended::Down,
+                    LinkAction::Connect | LinkAction::SendBirth => {}
+                }
+            }
+            let deadline = rules.deadline();
             tokio::select! {
                 // Stopping first, then the broker, then sends, then new
                 // samples: when the store is slow, it's telemetry that
@@ -232,39 +303,7 @@ impl Uplink {
                     Some(_) => {}
                     None => return Ended::Down,
                 },
-                _ = tick.tick() => {
-                    if !self.session.is_born() {
-                        health_due = None;
-                        continue;
-                    }
-                    if health_due.is_none() {
-                        self.health.connected();
-                        health_due = Some(tokio::time::Instant::now());
-                    }
-                    for _ in 0..SEND_BURST {
-                        let Some(out) = telemetry.next_to_send() else { break };
-                        let record = metrics::Telemetry {
-                            stream: telemetry.stream(),
-                            sequence: out.record.sequence,
-                            historical: out.historical,
-                            lost: telemetry.lost(),
-                            sample: out.record.payload,
-                        };
-                        let actions = self.handle(Event::Send(&record));
-                        // A record that can't go now goes again after the
-                        // next NBIRTH, since it's still unacknowledged.
-                        self.act(actions, None, &handle, telemetry).await;
-                        if out.replay {
-                            self.health.replayed();
-                        }
-                    }
-                    if health_due.is_some_and(|due| tokio::time::Instant::now() >= due) {
-                        let report = self.health.report(telemetry);
-                        let actions = self.handle(Event::Report(&report));
-                        self.act(actions, None, &handle, telemetry).await;
-                        health_due = Some(tokio::time::Instant::now() + health::PERIOD);
-                    }
-                }
+                _ = sleep_until(&self.clock, deadline) => {}
                 sample = self.samples.recv() => match sample {
                     Some(sample) => {
                         telemetry.record(sample);
@@ -397,6 +436,7 @@ mod tests {
 
     use super::*;
     use governor_uplink::{Health, LeaseState};
+    use tokio::time::timeout;
 
     use crate::health::LeaseHealth;
     use crate::store::Store;

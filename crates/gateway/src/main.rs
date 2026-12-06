@@ -273,6 +273,7 @@ async fn main() -> ExitCode {
             site: options.site,
             boot_nonce,
             clock,
+            rules: link::rules(link::CONFIG),
             last_sequence: sequence_rx,
             leases: lease_tx,
             samples: sample_rx,

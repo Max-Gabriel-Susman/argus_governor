@@ -15,10 +15,10 @@ use crate::clock::Clock;
 use crate::telemetry::Telemetry;
 
 /// How often the link reports the site's health, after the report it sends
-/// as each connection opens. Health is for a person watching the fleet, and
-/// a lapse already shows within a second in each record's lease setpoints,
-/// so every 10 s keeps it to a few bytes a second.
-pub const PERIOD: Duration = Duration::from_secs(10);
+/// as each connection opens: the link's rules decide when
+/// (`governor_core::link::Config::health_period`).
+#[cfg(test)]
+pub const PERIOD: Duration = crate::link::CONFIG.health_period;
 
 /// Where the lease stands, from the control loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

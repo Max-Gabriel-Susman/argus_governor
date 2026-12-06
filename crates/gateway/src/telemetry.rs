@@ -204,6 +204,7 @@ impl Telemetry {
         self.outbox.reconnected();
     }
 
+    #[cfg(test)]
     pub fn acked(&self) -> Option<u64> {
         self.outbox.acked()
     }

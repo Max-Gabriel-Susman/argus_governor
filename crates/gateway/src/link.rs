@@ -2,39 +2,46 @@
 //! control loop with the time each arrived, send telemetry and take
 //! acknowledgments, and connect again whenever the link drops or the host
 //! stops answering.
+//!
+//! `governor_core::link` decides when to do each of these, and when a
+//! connection is over; this module does the I/O it asks for.
 
 use std::io;
 use std::time::Duration;
 
 use governor_core::lease::{BootNonce, IssuerId, Lease};
+use governor_core::link::{self, Action, Event, Why};
 use governor_core::units::{Vars, Watts};
 use governor_uplink::{FromHost, FromSite, Receiver, Sample};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio::time::{timeout, timeout_at};
 use tracing::{info, warn};
 
 use crate::clock::Clock;
-use crate::health::{self, Meter};
+use crate::health::Meter;
 use crate::telemetry::Telemetry;
 
-/// How long to wait before connecting again, before the jitter.
-const RETRY: Duration = Duration::from_secs(1);
+/// The link's timings, as the README gives them.
+pub const CONFIG: link::Config = link::Config::DEFAULT;
 
-/// How long connecting, or one write, may take.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one write may take.
+const SEND_TIMEOUT: Duration = CONFIG.write_timeout;
 
 /// How long the host may leave records unacknowledged before the link counts
 /// as dead. A host that has hung keeps the connection open, so only its
 /// silence gives it away.
-pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub const ACK_TIMEOUT: Duration = match CONFIG.ack_timeout {
+    Some(timeout) => timeout,
+    None => Duration::ZERO,
+};
 
 /// How often the link sends, and the most records each time: at most 500 a
 /// second, so a backlog after an outage doesn't flood the host.
-pub const SEND_PERIOD: Duration = Duration::from_millis(100);
-pub const SEND_BURST: usize = 50;
+#[cfg(test)]
+pub const SEND_PERIOD: Duration = CONFIG.send_period;
 
 /// A lease, and when the link received it. Its duration counts from then,
 /// however long the control loop takes to get to it.
@@ -48,8 +55,11 @@ pub struct Link {
     pub upstream: String,
     pub site: String,
     pub boot_nonce: BootNonce,
-    /// The control loop's clock, to stamp each lease as it arrives.
+    /// The control loop's clock, to stamp each lease as it arrives, and the
+    /// clock the session's timeouts count on.
     pub clock: Clock,
+    /// The session's rules: when to connect, send and give up.
+    pub rules: link::Session,
     /// The last lease sequence the controller accepted, for each birth.
     pub last_sequence: watch::Receiver<Option<u32>>,
     pub leases: mpsc::Sender<Received>,
@@ -63,48 +73,60 @@ impl Link {
     /// Keeps the link up for as long as the gateway runs, and the telemetry
     /// with it. Each outage is logged once, not once per attempt.
     pub async fn run(mut self, mut telemetry: Telemetry) {
-        let mut outage_logged = false;
         loop {
-            match timeout(CONNECT_TIMEOUT, TcpStream::connect(&self.upstream)).await {
-                Ok(Ok(stream)) => {
-                    outage_logged = false;
-                    let (read, write) = stream.into_split();
-                    match self.session(read, write, &mut telemetry).await {
-                        Ok(()) => warn!("the host closed the link"),
-                        Err(e) => warn!("lost the link: {e}"),
-                    }
-                    telemetry.reconnected();
-                }
-                Ok(Err(e)) if !outage_logged => {
-                    warn!(upstream = %self.upstream, "can't reach the host, trying every second or two: {e}");
-                    outage_logged = true;
-                }
-                Err(_) if !outage_logged => {
-                    warn!(upstream = %self.upstream, "can't reach the host: connecting timed out");
-                    outage_logged = true;
-                }
-                _ => {}
-            }
-            // Wait before trying again, still keeping every sample.
-            let retry = tokio::time::sleep(RETRY + jitter());
-            tokio::pin!(retry);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut retry => break,
-                    sample = self.samples.recv() => match sample {
-                        Some(sample) => {
-                            telemetry.record(sample);
-                            settle().await;
+            match self.rules.poll(self.clock.now()) {
+                Some(Action::Connect) => {
+                    let deadline = self.rules.deadline().expect("connecting has a deadline");
+                    let connect = TcpStream::connect(&self.upstream);
+                    match timeout_at(tokio_deadline(&self.clock, deadline), connect).await {
+                        Ok(Ok(stream)) => {
+                            let (read, write) = stream.into_split();
+                            match self.session(read, write, &mut telemetry).await {
+                                Ok(()) => warn!("the host closed the link"),
+                                Err(e) => warn!("lost the link: {e}"),
+                            }
+                            telemetry.reconnected();
                         }
-                        None => return,
-                    },
+                        Ok(Err(e)) => {
+                            let now = self.clock.now();
+                            self.rules.handle(now, Event::Unreachable);
+                            if let Some(Action::Close { log: true, .. }) = self.rules.poll(now) {
+                                warn!(upstream = %self.upstream, "can't reach the host, trying every second or two: {e}");
+                            }
+                        }
+                        Err(_) => {
+                            let now = self.clock.now().max(deadline);
+                            if let Some(Action::Close { log: true, .. }) = self.rules.poll(now) {
+                                warn!(upstream = %self.upstream, "can't reach the host: connecting timed out");
+                            }
+                        }
+                    }
+                }
+                // Only a connection asks for the rest, and `session` takes them.
+                Some(_) => {}
+                None => {
+                    // Backing off: wait before trying again, still keeping
+                    // every sample.
+                    let deadline = self.rules.deadline();
+                    tokio::select! {
+                        biased;
+                        _ = sleep_until(&self.clock, deadline) => {}
+                        sample = self.samples.recv() => match sample {
+                            Some(sample) => {
+                                telemetry.record(sample);
+                                settle().await;
+                            }
+                            None => return,
+                        },
+                    }
                 }
             }
         }
     }
 
-    /// One connection, from the birth until it drops or the host goes quiet.
+    /// One connection, from the birth until it drops or the host goes quiet:
+    /// `Ok` if the host closed it or the gateway is stopping, and why
+    /// otherwise.
     async fn session<R, W>(
         &mut self,
         read: R,
@@ -115,33 +137,67 @@ impl Link {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        self.rules.handle(self.clock.now(), Event::Connected);
         // The telemetry stream's ID, for the birth, each record and each ack.
         let stream = telemetry.stream();
-        let birth = FromSite::Birth {
-            site: self.site.clone(),
-            boot_nonce: self.boot_nonce.0,
-            last_lease_sequence: *self.last_sequence.borrow(),
-            stream,
-            lost: telemetry.lost(),
-        };
-        send_within(&mut write, &birth).await?;
-        info!(
-            upstream = %self.upstream,
-            unacknowledged = telemetry.pending(),
-            "connected, birth sent"
-        );
-
-        // The first health report goes with the first sends, then one every
-        // `health::PERIOD`.
-        self.health.connected();
-        let mut health_due = Instant::now();
         let mut receiver = Receiver::new(BufReader::new(read));
-        let mut tick = tokio::time::interval(SEND_PERIOD);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // The highest record sent and not yet acknowledged, and since when the
-        // link has waited for an acknowledgment without one arriving.
-        let mut waiting: Option<(u64, Instant)> = None;
         loop {
+            // Everything the rules ask for now, in order.
+            while let Some(action) = self.rules.poll(self.clock.now()) {
+                match action {
+                    Action::SendBirth => {
+                        let birth = FromSite::Birth {
+                            site: self.site.clone(),
+                            boot_nonce: self.boot_nonce.0,
+                            last_lease_sequence: *self.last_sequence.borrow(),
+                            stream,
+                            lost: telemetry.lost(),
+                        };
+                        if let Err(e) = send_within(&mut write, &birth).await {
+                            return self.end(Event::Failed, Err(e));
+                        }
+                        info!(
+                            upstream = %self.upstream,
+                            unacknowledged = telemetry.pending(),
+                            "connected, birth sent"
+                        );
+                        self.rules.handle(self.clock.now(), Event::Born);
+                        self.health.connected();
+                    }
+                    Action::Send { max } => {
+                        for _ in 0..max {
+                            let Some(out) = telemetry.next_to_send() else {
+                                break;
+                            };
+                            let record = FromSite::Telemetry {
+                                stream,
+                                sequence: out.record.sequence,
+                                replay: out.replay,
+                                lost: telemetry.lost(),
+                                sample: out.record.payload,
+                            };
+                            if let Err(e) = send_within(&mut write, &record).await {
+                                return self.end(Event::Failed, Err(e));
+                            }
+                            if out.replay {
+                                self.health.replayed();
+                            }
+                            let sequence = out.record.sequence;
+                            self.rules
+                                .handle(self.clock.now(), Event::Sent { sequence });
+                        }
+                    }
+                    Action::Report => {
+                        let report = FromSite::Health(self.health.report(telemetry));
+                        if let Err(e) = send_within(&mut write, &report).await {
+                            return self.end(Event::Failed, Err(e));
+                        }
+                    }
+                    Action::Close { why, .. } => return Err(close_error(why)),
+                    Action::Connect => {}
+                }
+            }
+            let deadline = self.rules.deadline();
             tokio::select! {
                 // The host first, then sends, then new samples: when the
                 // store is slow, it's telemetry that waits, not leases.
@@ -161,66 +217,54 @@ impl Link {
                             duration: Duration::from_millis(duration_ms.into()),
                         };
                         if self.leases.send(Received { lease, at }).await.is_err() {
-                            return Ok(());
+                            return self.end(Event::Closed, Ok(()));
                         }
                     }
                     Ok(Some(FromHost::Ack { stream: acked, through })) if acked == stream => {
                         telemetry.ack(through);
                         settle().await;
-                        // Progress: wait afresh for whatever is still unacknowledged.
-                        waiting = match waiting {
-                            Some((sent, _)) if telemetry.acked() < Some(sent) => Some((sent, Instant::now())),
-                            _ => None,
-                        };
+                        self.rules.handle(self.clock.now(), Event::Acked { through });
                     }
                     Ok(Some(FromHost::Ack { stream: other, .. })) => {
                         warn!(stream = other, "skipped an acknowledgment for another stream");
                     }
-                    Ok(None) => return Ok(()),
+                    Ok(None) => return self.end(Event::Closed, Ok(())),
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                         warn!("skipped a line from the host: {e}");
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return self.end(Event::Failed, Err(e)),
                 },
-                _ = tick.tick() => {
-                    for _ in 0..SEND_BURST {
-                        let Some(out) = telemetry.next_to_send() else { break };
-                        let record = FromSite::Telemetry {
-                            stream,
-                            sequence: out.record.sequence,
-                            replay: out.replay,
-                            lost: telemetry.lost(),
-                            sample: out.record.payload,
-                        };
-                        send_within(&mut write, &record).await?;
-                        if out.replay {
-                            self.health.replayed();
-                        }
-                        let since = waiting.map_or_else(Instant::now, |(_, since)| since);
-                        waiting = Some((out.record.sequence, since));
-                    }
-                    if Instant::now() >= health_due {
-                        let report = FromSite::Health(self.health.report(telemetry));
-                        send_within(&mut write, &report).await?;
-                        health_due = Instant::now() + health::PERIOD;
-                    }
-                    if waiting.is_some_and(|(_, since)| since.elapsed() >= ACK_TIMEOUT) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "the host acknowledged nothing for 5 s",
-                        ));
-                    }
-                }
+                _ = sleep_until(&self.clock, deadline) => {}
                 sample = self.samples.recv() => match sample {
                     Some(sample) => {
                         telemetry.record(sample);
                         settle().await;
                     }
                     // The control loop has stopped.
-                    None => return Ok(()),
+                    None => return self.end(Event::Closed, Ok(())),
                 },
             }
         }
+    }
+
+    /// Tells the rules the connection is over, takes the close they answer
+    /// with, so the next poll backs off, and returns `result`.
+    fn end(&mut self, event: Event, result: io::Result<()>) -> io::Result<()> {
+        let now = self.clock.now();
+        self.rules.handle(now, event);
+        let _ = self.rules.poll(now);
+        result
+    }
+}
+
+/// What a close the rules decided on says in the log.
+fn close_error(why: Why) -> io::Error {
+    match why {
+        Why::Silent => io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the host acknowledged nothing for 5 s",
+        ),
+        other => io::Error::other(format!("{other:?}")),
     }
 }
 
@@ -247,21 +291,37 @@ async fn send_within<W: AsyncWrite + Unpin>(write: &mut W, message: &FromSite) -
     }
 }
 
-/// Up to one more retry period, at random, so sites that lost the host
-/// together don't all come back at the same instant.
-pub fn jitter() -> Duration {
-    let ms = getrandom::u32().unwrap_or(0) % 1000;
-    Duration::from_millis(u64::from(ms))
+/// The session's rules, with a seed for their jitter from the system's
+/// random source.
+pub fn rules(config: link::Config) -> link::Session {
+    link::Session::new(config, getrandom::u64().unwrap_or(0))
+}
+
+/// When tokio's timers should wake for a deadline on `clock`.
+pub fn tokio_deadline(
+    clock: &Clock,
+    deadline: governor_core::time::Instant,
+) -> tokio::time::Instant {
+    tokio::time::Instant::now() + deadline.saturating_duration_since(clock.now())
+}
+
+/// Sleeps until a deadline on `clock`, or forever without one.
+pub async fn sleep_until(clock: &Clock, deadline: Option<governor_core::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio_deadline(clock, deadline)).await,
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health::LeaseHealth;
+    use crate::health::{self, LeaseHealth};
     use crate::store::Store;
     use crate::telemetry::{Backlog, Behind};
     use governor_uplink::send;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
+    use tokio::time::Instant;
 
     const STREAM: u64 = 9;
 
@@ -294,12 +354,21 @@ mod tests {
             boot_nonce: BootNonce(1),
             // Tokio's clock, which these tests pause.
             clock: Clock::tokio(),
+            rules: rules(CONFIG),
             last_sequence,
             leases,
             samples,
             health: Meter::new(watch::channel(LeaseHealth::default()).1, Clock::tokio()),
         };
         (link, telemetry(16), samples_tx, leases_rx)
+    }
+
+    /// The link with fresh rules that have just asked it to connect, as
+    /// `run` has before each connection it hands to `session`.
+    fn connecting(link: &mut Link) -> &mut Link {
+        link.rules = rules(CONFIG);
+        assert_eq!(link.rules.poll(link.clock.now()), Some(Action::Connect));
+        link
     }
 
     /// Telemetry over a store in RAM with room for `capacity` samples.
@@ -376,7 +445,10 @@ mod tests {
             );
             assert_eq!((second.backlog, second.oldest_unacked_ms), (0, None));
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
     }
 
@@ -393,7 +465,10 @@ mod tests {
             let mut receiver = Receiver::new(BufReader::new(host_read));
             assert_eq!(next_health(&mut receiver).await.replay_per_s, 0);
         };
-        let (_, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (_, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         telemetry.reconnected();
         // The second sends them again as replays, and says so.
         let (read, write, host) = connection();
@@ -403,7 +478,10 @@ mod tests {
             assert_eq!(next_record(&mut receiver).await, (1, true));
             assert_eq!(next_health(&mut receiver).await.replay_per_s, 3);
         };
-        let (_, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (_, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -424,7 +502,10 @@ mod tests {
             send(&mut host_write, &ack).await.unwrap();
             // Then the host hangs up.
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
         assert_eq!(telemetry.pending(), 0);
         assert_eq!(telemetry.acked(), Some(2));
@@ -437,7 +518,10 @@ mod tests {
         // The host keeps the connection open but never answers, as if hung.
         let (read, write, _host) = connection();
         let started = Instant::now();
-        let error = link.session(read, write, &mut telemetry).await.unwrap_err();
+        let error = connecting(&mut link)
+            .session(read, write, &mut telemetry)
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= ACK_TIMEOUT);
         assert_eq!(
@@ -459,7 +543,10 @@ mod tests {
             let mut receiver = Receiver::new(BufReader::new(host_read));
             assert_eq!(next_record(&mut receiver).await, (1, false));
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
         telemetry.reconnected();
 
@@ -473,7 +560,10 @@ mod tests {
             assert_eq!(next_record(&mut receiver).await, (1, true));
             assert_eq!(next_record(&mut receiver).await, (2, false));
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
         assert_eq!(telemetry.pending(), 2, "nothing was acknowledged");
     }
@@ -497,7 +587,10 @@ mod tests {
             // The control loop doesn't get to it for another 3 s.
             tokio::time::sleep(Duration::from_secs(3)).await;
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
         let received = leases.try_recv().unwrap();
         assert_eq!(received.lease.sequence, 1);
@@ -525,7 +618,10 @@ mod tests {
             send(&mut host_write, &lease).await.unwrap();
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
         let lease = leases.try_recv().unwrap().lease;
         assert_eq!(lease.issuer, IssuerId(1));
@@ -556,7 +652,10 @@ mod tests {
                 other => panic!("expected a record, got {other:?}"),
             }
         };
-        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        let (session, ()) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
         session.unwrap();
     }
 
@@ -578,6 +677,7 @@ mod tests {
             site: "bench-1".into(),
             boot_nonce: BootNonce(1),
             clock: Clock::start().unwrap(),
+            rules: rules(CONFIG),
             last_sequence,
             leases,
             samples,

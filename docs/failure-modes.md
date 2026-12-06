@@ -16,15 +16,15 @@ The JSON-lines link, which the gateway runs with `--uplink json`.
 | Failure | Noticed by | What the gateway does | Shown by |
 | --- | --- | --- | --- |
 | The host stops, or the connection drops | the read ends, or connecting fails | Connects again every 1 to 2 s (1 s plus up to 1 s of jitter) and logs the outage once. Keeps recording samples. With no renewals the lease lapses within its duration, 6 s on the bench, and the output ramps to 0 W | drill, phase 1 |
-| The host hangs: its process is stopped, but the kernel keeps its connections open and even accepts new ones | no acknowledgment for 5 s while records are out | Drops the connection, connects again, and sends everything unacknowledged once more, marked as replays | drill, phase 2; `a_silent_host_is_given_up_on_and_nothing_is_lost` (gateway) |
-| The host stops reading, so writes block | a write that takes over 2 s | Drops the connection and connects again | `send_within` in the gateway's `link.rs` |
-| Connecting hangs | a connect that takes over 2 s | Tries again | the connect timeout in the gateway's `link.rs` |
+| The host hangs: its process is stopped, but the kernel keeps its connections open and even accepts new ones | no acknowledgment for 5 s while records are out | Drops the connection, connects again, and sends everything unacknowledged once more, marked as replays | drill, phase 2; `a_silent_host_is_given_up_on_after_5_s` (core) and `a_silent_host_is_given_up_on_and_nothing_is_lost` (gateway), and the link's property test |
+| The host stops reading, so writes block | a write that takes over 2 s | Drops the connection and connects again | `send_within` in the gateway's `link.rs`, timed by the link rules' write timeout |
+| Connecting hangs | a connect that takes over 2 s | Tries again | the connect timeout in `governor_core::link`, unit and property tests |
 | An acknowledgment is lost | the record is still in the store | Sends it again after the next reconnect; the host drops it as a duplicate | drill, check 2; `after_a_reconnect_unacknowledged_records_go_up_again_as_replays` (gateway) |
 | An acknowledgment arrives late, or reaches past what was sent | the outbox's two guards | A stale one changes nothing; one past what was sent deletes only what was sent | `a_stale_ack_changes_nothing`, `an_ack_never_reaches_past_what_was_sent` (core) |
 | An acknowledgment names another stream | its stream ID | Ignores it, and logs it | the gateway's `link.rs` |
 | A line from the host isn't a message | it doesn't parse | Skips it | `a_line_that_isnt_a_message_is_skipped` (uplink) |
 | A line runs past 64 KiB | the receiver's limit | Ends the connection | `a_line_over_the_limit_ends_the_link` (uplink) |
-| Many sites come back at once | | Jitter spreads their reconnects over a second, and each sends its backlog at 500 records a second at most | the gateway's `link.rs` |
+| Many sites come back at once | | Jitter spreads their reconnects over a second, and each sends its backlog at 500 records a second at most | `governor_core::link`'s property test (the backoff stays between 1 and 2 s, and no more than 50 records go each 100 ms) |
 
 ## The Sparkplug uplink
 
