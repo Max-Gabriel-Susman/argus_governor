@@ -81,7 +81,15 @@
 #      namespace where it can't change nftables, and fails on a rule nft
 #      rejects or a `ct original proto-dst` without `meta l4proto tcp` in
 #      front of it, which nftables 1.0.2 rejects; this script fails if nft
-#      could have checked it and the drill doesn't say it did.
+#      could have checked it and the drill doesn't say it did;
+#  14. the update drill (scripts/update-drill.sh): an update server, two
+#      sites (each an updater supervising a gateway) and the stand-in host,
+#      as plain processes on loopback, through every case docs/ota.md
+#      lists: a forged targets list and expired metadata refused, a bundle
+#      changed after signing refused, a killed download resumed, the canary
+#      ring confirming before the fleet ring starts, a release that fails
+#      its health check rolled back, and a release below the security floor
+#      refused.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace, mosquitto
@@ -251,5 +259,8 @@ for profile in flapping slow lossy; do
         exit 1
     fi
 done
+
+step "Update drill"
+scripts/update-drill.sh
 
 printf '\nci: all checks passed\n'
