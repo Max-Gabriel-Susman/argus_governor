@@ -9,7 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use governor_updater::metadata::Ring;
+use governor_updater::metadata::{Revocations, Ring, Rollout};
+use governor_updater::repo;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +169,30 @@ pub fn confirmed(reports: &str, part: &str, version: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The rollout after `current`, with new rings. The revocation list is
+/// carried forward: every rollout that changes the rings, and every renewal,
+/// keeps naming it, so a site never takes a stage or a renewal as a list
+/// withdrawn.
+pub fn next(current: &Rollout, expires: &str, rings: Vec<Ring>) -> Rollout {
+    repo::rollout(
+        current.version + 1,
+        expires,
+        rings,
+        current.revocations.clone(),
+    )
+}
+
+/// The rollout after `current`, with the same rings and a new revocation
+/// list.
+pub fn revoking(current: &Rollout, expires: &str, revocations: Revocations) -> Rollout {
+    repo::rollout(
+        current.version + 1,
+        expires,
+        current.rings.clone(),
+        Some(revocations),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +298,22 @@ mod tests {
         empty.rings[1].sites.clear();
         assert!(empty.check().is_err());
         assert!(Manifest { rings: vec![] }.check().is_err());
+    }
+
+    #[test]
+    fn a_new_rollout_keeps_the_revocation_list() {
+        let first = repo::rollout(1, "2027-01-01T00:00:00Z", Vec::new(), None);
+        let list = repo::revocations("revoked-00.krl", b"SSHKRL\n\0");
+        let revoked = revoking(&first, "2027-01-01T00:00:00Z", list.clone());
+        assert_eq!(revoked.version, 2);
+        assert_eq!(revoked.revocations.as_ref(), Some(&list));
+        let staged = next(
+            &revoked,
+            "2027-01-02T00:00:00Z",
+            apply(&manifest(), &revoked.rings),
+        );
+        assert_eq!(staged.version, 3);
+        assert_eq!(staged.revocations, Some(list));
+        assert_eq!(staged.rings.len(), manifest().rings.len());
     }
 }

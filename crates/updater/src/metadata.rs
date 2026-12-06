@@ -157,6 +157,35 @@ pub struct Rollout {
     pub version: u64,
     pub expires: String,
     pub rings: Vec<Ring>,
+    /// The SSH key revocation list every site's sshd refuses certificates
+    /// from (docs/remote-access.md), if one has been published. It rides
+    /// in the rollout, signed by the online key, so a revocation reaches
+    /// the sites at their next check, without a release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocations: Option<Revocations>,
+}
+
+/// The revocation list's file, served under `/targets/` by name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revocations {
+    pub name: String,
+    pub length: u64,
+    pub hashes: Hashes,
+}
+
+/// The largest revocation list a site fetches. A list of a few thousand
+/// serials and keys is tens of kilobytes.
+pub const REVOCATIONS_LIMIT: u64 = 1024 * 1024;
+
+/// Whether `name` can be the revocation list's file name: one plain file
+/// name, which the server serves and nothing can turn into a path.
+pub fn revocations_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 /// Why metadata wasn't believed.
@@ -512,6 +541,20 @@ impl Trust {
             });
         }
         fresh("rollout", &r.expires, now)?;
+        if let Some(list) = &r.revocations {
+            let hash_ok = list.hashes.sha256.len() == 64
+                && list
+                    .hashes
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !revocations_name_ok(&list.name) || !hash_ok || list.length > REVOCATIONS_LIMIT {
+                return Err(Refused::Malformed {
+                    role: "rollout",
+                    why: format!("a revocation list named {:?} can't be fetched", list.name),
+                });
+            }
+        }
         for ring in &r.rings {
             for (part, version) in &ring.versions {
                 if find(targets, part, version).is_none() {

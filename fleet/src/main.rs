@@ -12,11 +12,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use governor_fleet::repository::{self, Lives, Repository, expires, load_key};
+use governor_fleet::repository::{self, Lives, Repository, expires, load_key, replace};
 use governor_fleet::rollout::{self, Manifest};
 use governor_fleet::server::{self, Server};
 use governor_updater::bundle::Manifest as BundleManifest;
-use governor_updater::keys::{SigningKey, hex};
+use governor_updater::keys::{SigningKey, hex, sha256_hex};
 use governor_updater::metadata::{Rollout, Targets, sign};
 use governor_updater::{pack, repo};
 use tracing::{info, warn};
@@ -46,12 +46,15 @@ On the update server:
   promote --repo DIR --keys DIR --manifest FILE --part PART --version V
       gives it to the next ring, if every site of the ring before has
       reported it confirmed, then publishes
+  revocations --repo DIR --keys DIR --krl FILE
+      publishes an SSH key revocation list (governor_access revoke makes
+      one) in the rollout, for every site's sshd, then publishes
   serve --repo DIR --listen ADDRESS --cert FILE --key FILE [--client-ca FILE]
         [--keys DIR] [--no-refresh] [--rate BYTES_PER_SECOND]
       serves the repository over HTTPS and takes the sites' reports; with
       --keys, re-signs the timestamp, snapshot and rollout before they expire
 
-  --timestamp-life S  with publish, stage, promote or serve: how long a new
+  --timestamp-life S  with publish, stage, promote, revocations or serve: how long a new
       timestamp is good for (default 86400)";
 
 #[tokio::main(flavor = "current_thread")]
@@ -74,6 +77,7 @@ async fn main() -> ExitCode {
         "publish" => publish(&args),
         "stage" => change_rollout(&args, false),
         "promote" => change_rollout(&args, true),
+        "revocations" => revocations(&args),
         "serve" => serve(&args).await,
         other => Err(format!("unknown command {other}")),
     };
@@ -231,7 +235,7 @@ fn init(args: &[String]) -> Result<(), String> {
         .write("targets", 1, &sign(&list, &[&targets]))
         .map_err(io)?;
     let rings = rollout::apply(&manifest, &[]);
-    let plan = repo::rollout(1, &expires(now, lives.rollout), rings);
+    let plan = repo::rollout(1, &expires(now, lives.rollout), rings, None);
     repository
         .write("rollout", 1, &sign(&plan, &[&rollout]))
         .map_err(io)?;
@@ -423,7 +427,7 @@ fn change_rollout(args: &[String], promote: bool) -> Result<(), String> {
         (rollout::stage(&rings, part, version), first)
     };
     let now = now();
-    let plan = repo::rollout(latest + 1, &expires(now, Lives::DEFAULT.rollout), rings);
+    let plan = rollout::next(&current, &expires(now, Lives::DEFAULT.rollout), rings);
     repository
         .write("rollout", latest + 1, &sign(&plan, &[&key]))
         .map_err(io)?;
@@ -432,6 +436,53 @@ fn change_rollout(args: &[String], promote: bool) -> Result<(), String> {
         .map_err(io)?;
     println!(
         "{part} {version} goes to ring {ring} (rollout version {})",
+        latest + 1
+    );
+    Ok(())
+}
+
+/// The magic every OpenSSH key revocation list starts with (PROTOCOL.krl).
+const KRL_MAGIC: &[u8] = b"SSHKRL\n\0";
+
+fn revocations(args: &[String]) -> Result<(), String> {
+    let args = parse(args)?;
+    args.only(&["--repo", "--keys", "--krl", "--timestamp-life"])?;
+    let repository = Repository::open(&args.path("--repo")?).map_err(io)?;
+    let keys_dir = args.path("--keys")?;
+    let key = load_key(&keys_dir, "rollout")?;
+    let keys = online(&keys_dir)?;
+    let krl = args.path("--krl")?;
+    let bytes = std::fs::read(&krl).map_err(|e| format!("{}: {e}", krl.display()))?;
+    if !bytes.starts_with(KRL_MAGIC) {
+        return Err(format!(
+            "{} isn't an OpenSSH key revocation list",
+            krl.display()
+        ));
+    }
+    if bytes.len() as u64 > governor_updater::metadata::REVOCATIONS_LIMIT {
+        return Err(format!("{} is larger than a site fetches", krl.display()));
+    }
+    // Named by its hash, so a site never fetches one list under another's
+    // name, and a list already published keeps its file.
+    let name = format!("revoked-{}.krl", &sha256_hex(&bytes)[..16]);
+    replace(&repository.targets().join(&name), &bytes).map_err(io)?;
+    let latest = repository.latest("rollout").map_err(io)?;
+    let current: Rollout = repository.signed("rollout", latest).map_err(io)?;
+    let now = now();
+    let plan = rollout::revoking(
+        &current,
+        &expires(now, Lives::DEFAULT.rollout),
+        repo::revocations(&name, &bytes),
+    );
+    repository
+        .write("rollout", latest + 1, &sign(&plan, &[&key]))
+        .map_err(io)?;
+    repository
+        .publish(&keys.snapshot, &keys.timestamp, &args.lives()?, now)
+        .map_err(io)?;
+    println!(
+        "{name} ({} bytes) goes to every site (rollout version {})",
+        bytes.len(),
         latest + 1
     );
     Ok(())
@@ -503,7 +554,11 @@ fn renew(
     if left("rollout") < lives.rollout / 2 || left("snapshot") < lives.snapshot / 2 {
         let latest = repository.latest("rollout").map_err(io)?;
         let current: Rollout = repository.signed("rollout", latest).map_err(io)?;
-        let plan = repo::rollout(latest + 1, &expires(now, lives.rollout), current.rings);
+        let plan = rollout::next(
+            &current,
+            &expires(now, lives.rollout),
+            current.rings.clone(),
+        );
         repository
             .write("rollout", latest + 1, &sign(&plan, &[rollout]))
             .map_err(io)?;

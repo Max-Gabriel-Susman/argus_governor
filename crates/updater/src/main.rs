@@ -17,11 +17,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use governor_updater::bundle;
 use governor_updater::check::{check, report_path, target_path};
 use governor_updater::http::{Client, Key, Ranged};
-use governor_updater::keys::hex;
+use governor_updater::keys::{hex, sha256_hex};
 use governor_updater::machine::{
     Action, Config, GATEWAY, HOST_OS, Input, Outcome, State, Window, step,
 };
-use governor_updater::metadata::{Trust, assigned};
+use governor_updater::metadata::{Revocations, Trust, assigned};
 use governor_updater::pack;
 use governor_updater::service::{Backend, Service};
 use governor_updater::slots::Slots;
@@ -38,6 +38,7 @@ const USAGE: &str = "usage: governor_updater --server https://HOST:PORT --ca FIL
                         --state DIR --slots DIR --health FILE
                         [--poll S] [--trial S] [--hold S] [--probe S] [--retry S]
                         [--window HH:MM-HH:MM] [--host-os-command PROGRAM]
+                        [--revocations FILE]
                         (--systemd UNIT | --run PROGRAM [ARGS...])
   --server   the update server
   --ca       the certificate authority the server's certificate is checked
@@ -63,6 +64,9 @@ const USAGE: &str = "usage: governor_updater --server https://HOST:PORT --ca FIL
   --host-os-command  the program that moves the host to an archive snapshot,
              given the snapshot's date (deploy/host-os-update.sh); without it,
              host OS bundles are refused
+  --revocations  where to keep the SSH key revocation list the rollout names,
+             for the gateway's sshd (its RevokedKeys); without it, the list
+             isn't fetched
   --systemd  run the gateway as this systemd unit, the way a site does
   --run      run the gateway as a child process, the way the update drill
              does: PROGRAM and its arguments, the rest of the command line";
@@ -78,6 +82,7 @@ struct Options {
     health: PathBuf,
     config: Config,
     host_os_command: Option<PathBuf>,
+    revocations: Option<PathBuf>,
     backend: Backend,
 }
 
@@ -93,6 +98,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     let mut health = None;
     let mut config = Config::DEFAULT;
     let mut host_os_command = None;
+    let mut revocations = None;
     let mut backend = None;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -135,6 +141,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--retry" => config.retry_s = seconds(&value)?,
             "--window" => config.window = Some(window(&value)?),
             "--host-os-command" => host_os_command = Some(PathBuf::from(value)),
+            "--revocations" => revocations = Some(PathBuf::from(value)),
             "--systemd" => backend = Some(Backend::Systemd { unit: value }),
             other => return Err(format!("unknown option {other}")),
         }
@@ -156,6 +163,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         health: health.ok_or_else(|| need("--health"))?,
         config,
         host_os_command,
+        revocations,
         backend: backend.ok_or("--systemd or --run is required")?,
     }))
 }
@@ -214,6 +222,7 @@ struct Updater {
     slots: Slots,
     service: Service,
     host_os_command: Option<PathBuf>,
+    revocations: Option<PathBuf>,
     saved: Saved,
 }
 
@@ -239,6 +248,7 @@ async fn run(options: Options) -> Result<(), String> {
         slots,
         service: Service::new(options.backend, options.health),
         host_os_command: options.host_os_command,
+        revocations: options.revocations,
         saved,
     };
     updater.save()?;
@@ -440,6 +450,13 @@ impl Updater {
             Ok(fresh) => {
                 self.saved.trust.accept(&fresh);
                 self.save()?;
+                if let (Some(path), Some(list)) = (&self.revocations, &fresh.rollout.revocations) {
+                    // A list that can't be fetched now leaves the one in
+                    // place, and is tried again at the next check.
+                    if let Err(why) = self.fetch_revocations(path, list).await {
+                        warn!("revocation list not installed: {why}");
+                    }
+                }
                 let offers: Vec<_> = [GATEWAY, HOST_OS]
                     .into_iter()
                     .filter_map(|part| assigned(&self.site, part, &fresh))
@@ -452,6 +469,30 @@ impl Updater {
                 Input::CheckFailed { why }
             }
         })
+    }
+
+    /// Installs the revocation list the rollout names at `path`, unless the
+    /// file there is already that list. It's checked against the rollout's
+    /// length and hash before it replaces anything.
+    async fn fetch_revocations(&self, path: &Path, list: &Revocations) -> Result<(), String> {
+        if std::fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == list.hashes.sha256) {
+            return Ok(());
+        }
+        let response = self
+            .client
+            .get(&target_path(&list.name), list.length)
+            .await?;
+        if response.status != 200 {
+            return Err(format!("{}: status {}", list.name, response.status));
+        }
+        if response.body.len() as u64 != list.length
+            || sha256_hex(&response.body) != list.hashes.sha256
+        {
+            return Err(format!("{} isn't the list the rollout names", list.name));
+        }
+        replace_file(path, &response.body).map_err(|e| format!("{}: {e}", path.display()))?;
+        info!(name = %list.name, length = list.length, "revocation list installed");
+        Ok(())
     }
 
     fn install_gateway(
@@ -557,6 +598,23 @@ async fn hash(path: &Path) -> Result<(u64, String), String> {
         context.update(&chunk[..n]);
     }
     Ok((length, hex(context.finish().as_ref())))
+}
+
+/// Writes `bytes` to `path` whole or not at all: a temporary file beside
+/// it, synced, renamed over it, and the directory synced. sshd reads the
+/// list at each login, so it never sees half of one.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temporary = path.with_extension("next");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, path)?;
+    std::fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use crate::keys::{Key, sha256_hex};
 use crate::metadata::{
-    DelegatedRole, Delegations, Hashes, MetaFile, Ring, Role, Rollout, Root, SPEC_VERSION,
-    Snapshot, TargetCustom, TargetFile, Targets, Timestamp,
+    DelegatedRole, Delegations, Hashes, MetaFile, Revocations, Ring, Role, Rollout, Root,
+    SPEC_VERSION, Snapshot, TargetCustom, TargetFile, Targets, Timestamp,
 };
 
 /// The keys each top-level role signs with.
@@ -92,13 +92,30 @@ pub fn targets(
     }
 }
 
-pub fn rollout(version: u64, expires: &str, rings: Vec<Ring>) -> Rollout {
+pub fn rollout(
+    version: u64,
+    expires: &str,
+    rings: Vec<Ring>,
+    revocations: Option<Revocations>,
+) -> Rollout {
     Rollout {
         kind: "rollout".into(),
         spec_version: SPEC_VERSION.into(),
         version,
         expires: expires.into(),
         rings,
+        revocations,
+    }
+}
+
+/// The rollout's entry for a revocation list published as `name`.
+pub fn revocations(name: &str, bytes: &[u8]) -> Revocations {
+    Revocations {
+        name: name.into(),
+        length: bytes.len() as u64,
+        hashes: Hashes {
+            sha256: sha256_hex(bytes),
+        },
     }
 }
 

@@ -17,6 +17,11 @@
 # --server, --ca, --cert, --key, --site, --root, and --window for the ring's
 # maintenance window. The update server's address goes in a drop-in, as for
 # the gateway.
+#
+# It also installs the SSH key revocation list the rollout names, where the
+# remote access sshd reads it (docs/remote-access.md). The previous binary's
+# unit doesn't pass --revocations: that binary may predate the option, and a
+# fallback that won't start is worse than one that leaves the list as it is.
 
 [Unit]
 Description=Governor updater: signed updates for the gateway and the host
@@ -31,7 +36,7 @@ Type=exec
 Restart=on-failure
 RestartSec=5s
 EnvironmentFile=/etc/governor/updater.env
-ExecStart=/opt/governor/updater/governor_updater $GOVERNOR_UPDATER_ARGS --state %S/governor-updater --slots /opt/governor --health %t/governor/health.json --host-os-command /opt/governor/deploy/host-os-update.sh --systemd governor-gateway.service
+ExecStart=/opt/governor/updater/governor_updater $GOVERNOR_UPDATER_ARGS --state %S/governor-updater --slots /opt/governor --health %t/governor/health.json --host-os-command /opt/governor/deploy/host-os-update.sh --systemd governor-gateway.service --revocations %S/governor-updater/revoked.krl
 StateDirectory=governor-updater
 StateDirectoryMode=0700
 

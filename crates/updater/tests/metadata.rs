@@ -104,7 +104,7 @@ impl Repo {
             &[&self.targets],
         );
         let rollout = sign(
-            &repo::rollout(ro, ro_e, spec.rings.clone()),
+            &repo::rollout(ro, ro_e, spec.rings.clone(), None),
             &[&self.rollout],
         );
         let snapshot = sign(&repo::snapshot(sn, sn_e, tg, ro), &[&self.snapshot]);
@@ -222,7 +222,10 @@ fn the_rollout_must_be_signed_by_its_delegated_key_and_name_listed_bundles() {
     let repo = Repo::new();
     let trust = trusting(&repo);
     let mut files = repo.files(&spec());
-    files.rollout = sign(&repo::rollout(1, LATER, spec().rings), &[&repo.targets]);
+    files.rollout = sign(
+        &repo::rollout(1, LATER, spec().rings, None),
+        &[&repo.targets],
+    );
     assert!(matches!(
         check(&trust, &files, NOW),
         Err(Refused::Signatures {
@@ -240,6 +243,55 @@ fn the_rollout_must_be_signed_by_its_delegated_key_and_name_listed_bundles() {
             version: "9.9.9".into()
         }
     );
+}
+
+#[test]
+fn a_revocation_list_rides_in_the_rollout_and_a_bad_entry_is_refused() {
+    let repo = Repo::new();
+    let trust = trusting(&repo);
+    let list = b"SSHKRL\n\0 the list";
+    let with = |revocations| {
+        let mut files = repo.files(&spec());
+        files.rollout = sign(
+            &repo::rollout(1, LATER, spec().rings, Some(revocations)),
+            &[&repo.rollout],
+        );
+        check(&trust, &files, NOW)
+    };
+    let good = repo::revocations("revoked-0123456789abcdef.krl", list);
+    let fresh = with(good.clone()).unwrap();
+    let named = fresh.rollout.revocations.unwrap();
+    assert_eq!(named, good);
+    assert_eq!(named.length, list.len() as u64);
+    assert_eq!(
+        named.hashes.sha256,
+        governor_updater::keys::sha256_hex(list)
+    );
+
+    let mut bad = Vec::new();
+    for name in ["", ".hidden", "../targets.json", "a/b", &"x".repeat(129)] {
+        let mut r = good.clone();
+        r.name = name.into();
+        bad.push(r);
+    }
+    let mut big = good.clone();
+    big.length = governor_updater::metadata::REVOCATIONS_LIMIT + 1;
+    bad.push(big);
+    let mut hash = good.clone();
+    hash.hashes.sha256 = "ABCD".into();
+    bad.push(hash);
+    for r in bad {
+        assert!(
+            matches!(
+                with(r.clone()),
+                Err(Refused::Malformed {
+                    role: "rollout",
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    }
 }
 
 #[test]
