@@ -24,6 +24,9 @@
 #   crates/mqtt       the MQTT 3.1.1 client Sparkplug needs: the packets and
 #                     the client's session, with no I/O, and behind features,
 #                     the task that runs it over a stream, and TLS
+#   crates/updater    governor_updater, the site's updater (docs/ota.md): TUF
+#                     metadata, bundles and the update's states, with no I/O,
+#                     and the process that downloads, installs and rolls back
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
@@ -40,6 +43,7 @@ members = [
     "crates/platform",
     "crates/proto",
     "crates/sparkplug",
+    "crates/updater",
     "crates/uplink",
     "sim/upstream",
     "xtask",
@@ -52,6 +56,15 @@ default-members = ["xtask"]
 # check the no_std crates for the host: unwinding needs std.
 [profile.dev]
 panic = "abort"
+
+# Packing and unpacking update bundles goes through these. Unoptimized,
+# compressing one debug build of the gateway takes some 20 s, and the update
+# drill packs five.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
 
 [profile.release]
 panic = "abort"
@@ -102,6 +115,12 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 # PEM files, read with the parser rustls's own types carry, rather than
 # rustls-pemfile, which RustSec lists as unmaintained (RUSTSEC-2025-0134).
 rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+# Ed25519 and SHA-256 for the updater's metadata, from the ring rustls uses.
+ring = "=0.17.14"
+# The updater's bundles: gzip-compressed tar archives. Without tar's default
+# xattr feature, which bundles never carry.
+tar = { version = "=0.4.46", default-features = false }
+flate2 = "=1.1.11"
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }

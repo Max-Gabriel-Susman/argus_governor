@@ -1,0 +1,27 @@
+[package]
+name = "governor_updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Ed25519 and SHA-256: ring, which the workspace has for TLS already.
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The bundle archive: a gzip-compressed tar.
+tar = { workspace = true }
+flate2 = { workspace = true }
+# HTTPS to the update server, the same TLS the MQTT client uses.
+rustls = { workspace = true }
+tokio = { workspace = true, features = ["fs", "process"] }
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+getrandom = { workspace = true }
+libc = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
