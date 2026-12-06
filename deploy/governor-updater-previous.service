@@ -1,0 +1,45 @@
+# The previous updater, which systemd starts if the current one fails to
+# start three times in two minutes (its unit's OnFailure=). It is the same
+# service with the binary kept from before the last update of the updater.
+# Starting the current one again (systemctl start governor-updater) stops
+# this one.
+
+[Unit]
+Description=Governor updater, the previous version
+After=network-online.target time-sync.target
+Wants=network-online.target
+Conflicts=governor-updater.service
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=5s
+EnvironmentFile=/etc/governor/updater.env
+ExecStart=/opt/governor/updater/governor_updater.previous $GOVERNOR_UPDATER_ARGS --state %S/governor-updater --slots /opt/governor --health %t/governor/health.json --host-os-command /opt/governor/deploy/host-os-update.sh --systemd governor-gateway.service
+StateDirectory=governor-updater
+StateDirectoryMode=0700
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/governor
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077

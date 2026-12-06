@@ -1,0 +1,9 @@
+# The host's only package sources: one dated snapshot of the Ubuntu archive,
+# written by deploy/apt-snapshot.sh, which puts the date in place of
+# @STAMP@. Every site moves from one tested date to the next through the
+# update server's rollout, never to the live archive.
+Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/@STAMP@
+Suites: jammy jammy-updates jammy-security
+Components: main restricted universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg

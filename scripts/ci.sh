@@ -89,10 +89,17 @@
 #      changed after signing refused, a killed download resumed, the canary
 #      ring confirming before the fleet ring starts, a release that fails
 #      its health check rolled back, and a release below the security floor
-#      refused.
+#      refused;
+#  15. the deployment files (scripts/deploy-check.sh): every systemd unit in
+#      deploy/ through systemd-analyze verify, with nothing for it to warn
+#      about, every unit they name present, the archive snapshot script's
+#      sources and its refusals, and the gateway's notify messages (ready,
+#      the watchdog, stopping) as systemd would hear them.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
-# objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace, mosquitto
+# objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace,
+# systemd (for systemd-analyze, which runs without systemd running),
+# mosquitto
 # (with its system service disabled: the test runs its own), openssl,
 # python3 with its venv module (python3-venv), git, and curl, xz and g++
 # for the PLC's check; pip fetches pymodbus, and the PLC's check fetches
@@ -262,5 +269,8 @@ done
 
 step "Update drill"
 scripts/update-drill.sh
+
+step "Deployment files"
+scripts/deploy-check.sh
 
 printf '\nci: all checks passed\n'

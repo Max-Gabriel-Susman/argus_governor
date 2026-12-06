@@ -1,0 +1,15 @@
+# Moves the host to one dated snapshot of the Ubuntu archive, the instance
+# name (such as governor-apt-snapshot@20261201T000000Z.service). The updater
+# starts it, through deploy/host-os-update.sh, when the rollout gives this
+# site's ring a new host OS target. A unit of its own because apt reaches
+# snapshot.ubuntu.com, which the updater's own unit may not.
+
+[Unit]
+Description=Move the host to Ubuntu archive snapshot %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/governor/deploy/apt-snapshot.sh %i
+TimeoutStartSec=30min

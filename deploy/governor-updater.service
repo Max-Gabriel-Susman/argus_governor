@@ -1,0 +1,64 @@
+# The updater: polls the update server, checks what it's offered against
+# signed metadata, and installs gateway releases and host OS snapshots, with
+# a trial and a rollback for the gateway. Installed as
+# /etc/systemd/system/governor-updater.service.
+#
+# A process of its own, so a broken gateway can't stop its own rollback. It
+# runs as root: it switches /opt/governor/current, stops and starts the
+# gateway's unit, and starts the unit that moves the host to a new archive
+# snapshot.
+#
+# Its binary is kept with the previous one beside it
+# (/opt/governor/updater/governor_updater.previous). If the new one fails to
+# start three times in two minutes, systemd starts the previous one instead
+# (governor-updater-previous.service).
+#
+# Site settings go in /etc/governor/updater.env, as GOVERNOR_UPDATER_ARGS:
+# --server, --ca, --cert, --key, --site, --root, and --window for the ring's
+# maintenance window. The update server's address goes in a drop-in, as for
+# the gateway.
+
+[Unit]
+Description=Governor updater: signed updates for the gateway and the host
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+OnFailure=governor-updater-previous.service
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=5s
+EnvironmentFile=/etc/governor/updater.env
+ExecStart=/opt/governor/updater/governor_updater $GOVERNOR_UPDATER_ARGS --state %S/governor-updater --slots /opt/governor --health %t/governor/health.json --host-os-command /opt/governor/deploy/host-os-update.sh --systemd governor-gateway.service
+StateDirectory=governor-updater
+StateDirectoryMode=0700
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/governor
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

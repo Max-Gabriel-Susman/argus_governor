@@ -1,0 +1,10 @@
+# The addresses one site's gateway may reach, as a drop-in:
+# /etc/systemd/system/governor-gateway.service.d/site.conf. The gateway's
+# unit denies every address but loopback; each line here allows one peer.
+# The addresses below are examples: use the site's own.
+
+[Service]
+# The MQTT broker the uplink goes through.
+IPAddressAllow=203.0.113.10
+# The battery's controller and the PLC, on the site's LAN.
+IPAddressAllow=192.168.10.20 192.168.10.30

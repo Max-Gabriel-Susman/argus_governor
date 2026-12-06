@@ -1,0 +1,72 @@
+# The gateway, as a site runs it: the site's control loop and its uplink to
+# the primary host. Installed as /etc/systemd/system/governor-gateway.service.
+#
+# The release it runs is the one /opt/governor/current names. The updater
+# (governor-updater.service) switches that symlink between /opt/governor/a
+# and /opt/governor/b and restarts this unit; it judges a new release from
+# the health file below and from systemd's count of this unit's restarts.
+#
+# Site settings go in /etc/governor/gateway.env, as GOVERNOR_GATEWAY_ARGS:
+# the uplink, the broker's address, the certificates' directory, the site's
+# name and, with --battery modbus, the battery's address and its profile.
+# The addresses the gateway may reach go in a drop-in
+# (governor-gateway.service.d/site.conf.example shows one).
+
+[Unit]
+Description=Governor gateway: site control and its uplink to the primary host
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+# READY=1 once its uplink and control loop have started, WATCHDOG=1 every
+# second from the control loop, STOPPING=1 on SIGTERM.
+Type=notify
+NotifyAccess=main
+WatchdogSec=10s
+Restart=on-failure
+RestartSec=2s
+# Its stop takes at most 2 s.
+TimeoutStopSec=5s
+EnvironmentFile=/etc/governor/gateway.env
+ExecStart=/opt/governor/current/governor_gateway --store %S/governor/telemetry.db --health %t/governor/health.json $GOVERNOR_GATEWAY_ARGS
+
+User=governor
+Group=governor
+StateDirectory=governor
+StateDirectoryMode=0700
+# The health file, which the updater (root) reads.
+RuntimeDirectory=governor
+RuntimeDirectoryMode=0755
+
+# The network: no address at all but loopback, unless a drop-in allows it.
+# There is no listening socket to protect, so the addresses allowed are the
+# peers of the connections the gateway opens: the broker, and the battery
+# and PLC on the site's LAN.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Everything else it doesn't need.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
