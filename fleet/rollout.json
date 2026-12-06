@@ -1,0 +1,6 @@
+{
+  "rings": [
+    { "name": "canary", "sites": ["bench-1"] },
+    { "name": "fleet", "sites": ["bench-2"] }
+  ]
+}

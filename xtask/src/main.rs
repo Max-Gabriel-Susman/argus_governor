@@ -18,6 +18,12 @@
 //! `run` builds the QEMU image and boots it with scripts/qemu-run.sh. It is the
 //! default command, and this crate is the workspace's default member, so plain
 //! `cargo run` builds and boots as well.
+//!
+//! `bundle` and `release` are the build machine's half of updates
+//! (docs/ota.md): `bundle` builds the gateway and packs it with its
+//! `bundle.json`, and `release` signs a new targets list naming the bundles.
+//! Both run `governor_fleet`, which holds the archive and the signing code, so
+//! this crate keeps its no-dependency build.
 
 use std::env;
 use std::ffi::OsString;
@@ -32,6 +38,12 @@ commands:
   run     build the QEMU image and boot it (exit status as in the README).
           The default, so plain `cargo run` does the same.
   build   build both images, for QEMU and for the hardware
+  bundle --version V --security-version N --out FILE [--release]
+          build the gateway and pack it as an update bundle, its store
+          layouts asked of the binary itself
+  release --repo DIR --keys DIR BUNDLE...
+          copy the bundles into the update repository and sign a new targets
+          list with them, with the targets key in DIR (governor_fleet release)
   help    print this text
 
 options:
@@ -109,6 +121,14 @@ const LOADER: Artifact = Artifact {
 const ALLOWED_TARGET_CPUS: [&str; 3] = ["x86-64", "x86-64-v2", "goldmont"];
 
 fn main() -> ExitCode {
+    let first = env::args().nth(1);
+    match first.as_deref() {
+        Some("bundle") => return bundle(env::args().skip(2).collect()).unwrap_or_else(|code| code),
+        Some("release") => {
+            return release(env::args().skip(2).collect()).unwrap_or_else(|code| code);
+        }
+        _ => {}
+    }
     let mut action = None;
     let mut release = false;
     let mut tcg = false;
@@ -303,4 +323,145 @@ fn workspace_root() -> PathBuf {
         .parent()
         .expect("xtask/ has a parent directory")
         .to_path_buf()
+}
+
+/// `cargo build` of a host package, release or not, and the path of its
+/// binary.
+fn build_host(root: &Path, package: &str, release: bool) -> Result<PathBuf, ExitCode> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(root).args(["build", "--package", package]);
+    // `cargo run` gives xtask its own package's variables. A build script
+    // that watches one (ring's watches CARGO_MANIFEST_DIR) would then rerun,
+    // and everything above it rebuild, each time a plain `cargo build` and
+    // this one take turns.
+    for (name, _) in env::vars_os() {
+        if let Some(name) = name.to_str()
+            && (name.starts_with("CARGO_PKG_")
+                || matches!(
+                    name,
+                    "CARGO_MANIFEST_DIR"
+                        | "CARGO_MANIFEST_PATH"
+                        | "CARGO_CRATE_NAME"
+                        | "CARGO_BIN_NAME"
+                        | "CARGO_PRIMARY_PACKAGE"
+                ))
+        {
+            cmd.env_remove(name);
+        }
+    }
+    if release {
+        cmd.arg("--release");
+    }
+    let status = cmd.status().map_err(|err| {
+        eprintln!("xtask: can't run cargo: {err}");
+        ExitCode::FAILURE
+    })?;
+    if !status.success() {
+        return Err(exit_code(status));
+    }
+    let target_dir =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    Ok(target_dir
+        .join(if release { "release" } else { "debug" })
+        .join(package))
+}
+
+/// Runs `program` with `args`, and fails as it does.
+fn run_tool(program: &Path, args: &[String]) -> Result<String, ExitCode> {
+    let output = Command::new(program).args(args).output().map_err(|err| {
+        eprintln!("xtask: can't run {}: {err}", program.display());
+        ExitCode::FAILURE
+    })?;
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        return Err(exit_code(output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The value after `flag` in `args`, taken out of them.
+fn take(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let at = args.iter().position(|a| a == flag)?;
+    if at + 1 >= args.len() {
+        return None;
+    }
+    let value = args.remove(at + 1);
+    args.remove(at);
+    Some(value)
+}
+
+fn bundle(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let release = match args.iter().position(|a| a == "--release") {
+        Some(at) => {
+            args.remove(at);
+            true
+        }
+        None => false,
+    };
+    let (Some(version), Some(security_version), Some(out)) = (
+        take(&mut args, "--version"),
+        take(&mut args, "--security-version"),
+        take(&mut args, "--out"),
+    ) else {
+        return Err(usage_error(
+            "bundle needs --version, --security-version and --out",
+        ));
+    };
+    if let Some(extra) = args.first() {
+        return Err(usage_error(&format!("unexpected argument {extra}")));
+    }
+    check_target_cpu()?;
+    let root = workspace_root();
+    let gateway = build_host(&root, "governor_gateway", release)?;
+    let fleet = build_host(&root, "governor_fleet", false)?;
+    // The layouts come from the build itself, so bundle.json can't claim
+    // what the binary doesn't do.
+    let layouts = run_tool(&gateway, &["--store-layouts".into()])?;
+    let field = |name: &str| -> Option<String> {
+        let start = layouts.find(&format!("\"{name}\":"))? + name.len() + 3;
+        let rest = &layouts[start..];
+        let end = rest.find(if rest.starts_with('[') { ']' } else { '}' })?;
+        Some(
+            rest[..=end]
+                .trim_matches(|c| c == '[' || c == ']' || c == '}')
+                .to_string(),
+        )
+    };
+    let (Some(reads), Some(writes)) = (field("reads"), field("writes")) else {
+        eprintln!("xtask: the gateway's --store-layouts said {layouts:?}");
+        return Err(ExitCode::FAILURE);
+    };
+    let printed = run_tool(
+        &fleet,
+        &[
+            "bundle".into(),
+            "--part".into(),
+            "gateway".into(),
+            "--version".into(),
+            version,
+            "--security-version".into(),
+            security_version,
+            "--reads".into(),
+            reads,
+            "--writes".into(),
+            writes,
+            "--exec".into(),
+            "governor_gateway".into(),
+            "--out".into(),
+            out,
+            format!("governor_gateway={}", gateway.display()),
+        ],
+    )?;
+    print!("{printed}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn release(args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let root = workspace_root();
+    let fleet = build_host(&root, "governor_fleet", false)?;
+    let mut line = vec!["release".to_string()];
+    line.extend(args);
+    print!("{}", run_tool(&fleet, &line)?);
+    Ok(ExitCode::SUCCESS)
 }

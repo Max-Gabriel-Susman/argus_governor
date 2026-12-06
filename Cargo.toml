@@ -27,6 +27,7 @@
 #   crates/updater    governor_updater, the site's updater (docs/ota.md): TUF
 #                     metadata, bundles and the update's states, with no I/O,
 #                     and the process that downloads, installs and rolls back
+#   fleet             governor_fleet, the update server and its staged rollout
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
@@ -45,6 +46,7 @@ members = [
     "crates/sparkplug",
     "crates/updater",
     "crates/uplink",
+    "fleet",
     "sim/upstream",
     "xtask",
 ]
@@ -129,4 +131,5 @@ governor_mqtt = { path = "crates/mqtt" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }
 governor_sparkplug = { path = "crates/sparkplug" }
+governor_updater = { path = "crates/updater" }
 governor_uplink = { path = "crates/uplink" }

@@ -304,6 +304,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_fleet"
+version = "0.1.0"
+dependencies = [
+ "governor_updater",
+ "proptest",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "governor_gateway"
 version = "0.1.0"
 dependencies = [
