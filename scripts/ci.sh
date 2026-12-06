@@ -105,7 +105,8 @@
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace,
 # systemd (for systemd-analyze, which runs without systemd running),
-# swtpm, swtpm-tools and tpm2-tools, mosquitto
+# swtpm, swtpm-tools and tpm2-tools, openssh-client, openssh-server and
+# autossh, mosquitto
 # (with its system service disabled: the test runs its own), openssl,
 # python3 with its venv module (python3-venv), git, and curl, xz and g++
 # for the PLC's check; pip fetches pymodbus, and the PLC's check fetches

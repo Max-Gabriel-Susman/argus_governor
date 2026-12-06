@@ -1,0 +1,10 @@
+# The PLC, for a site whose grants include the plc role, as a drop-in:
+# /etc/systemd/system/governor-sshd.service.d/plc.conf. The sshd unit
+# denies every address but loopback, and a plc grant's forward is a
+# connection sshd opens, so without this line the forward fails even though
+# the principals file allows it. The address is the bench Opta's: use the
+# site's PLC, the same address as in the principals file's permitopen. A
+# site with no plc role needs no drop-in.
+
+[Service]
+IPAddressAllow=10.98.0.10

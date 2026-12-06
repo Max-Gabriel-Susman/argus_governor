@@ -1,0 +1,5 @@
+# The address the tunnel may reach: the relay. Installed as
+# /etc/systemd/system/governor-tunnel.service.d/relay.conf, with the
+# relay's address (and the resolver's, if RELAY_HOST is a name).
+[Service]
+IPAddressAllow=203.0.113.10

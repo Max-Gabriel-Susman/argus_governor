@@ -1,0 +1,60 @@
+# The relay's sshd (fleet operations): where each site's tunnel ends, and
+# the jump host operators reach a site through (docs/remote-access.md).
+# An example for the relay's own /etc/ssh/sshd_config; scripts/access-drill.sh
+# runs it on loopback, and it hasn't run on a real relay.
+#
+# Two accounts, and nothing else logs in:
+#   tunnel    the sites' tunnels, each by its own key in tunnel_keys
+#             (governor_access tunnel-key), which may only listen on its
+#             site's port on the relay's loopback
+#   operator  operators, by the access service's certificates, which may
+#             only open their grant's site's port (governor_access
+#             relay-principals)
+# The files under /etc/governor-relay come from the access service.
+
+Port 22
+ListenAddress 0.0.0.0
+PidFile /run/sshd.pid
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
+
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+HostbasedAuthentication no
+PermitRootLogin no
+AllowUsers tunnel operator
+UsePAM yes
+StrictModes yes
+# A copy of the access service's revocation list, kept current: a revoked
+# certificate is refused here too, before it reaches any site.
+RevokedKeys /etc/governor-relay/revoked.krl
+
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+PermitUserRC no
+PermitTTY no
+ForceCommand /bin/false
+
+# Every login, and each forward refused.
+LogLevel VERBOSE
+ClientAliveInterval 15
+ClientAliveCountMax 3
+LoginGraceTime 30
+MaxAuthTries 3
+
+Match User tunnel
+    AuthorizedKeysFile /etc/governor-relay/tunnel_keys
+    AuthorizedPrincipalsFile none
+    AllowTcpForwarding remote
+
+Match User operator
+    AuthorizedKeysFile none
+    TrustedUserCAKeys /etc/governor-relay/user_ca.pub
+    AuthorizedPrincipalsFile /etc/governor-relay/principals
+    AllowTcpForwarding local

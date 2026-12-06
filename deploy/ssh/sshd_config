@@ -1,0 +1,60 @@
+# The gateway's sshd for remote access (docs/remote-access.md): its own
+# instance, apart from any sshd the host runs for its console, listening on
+# loopback only. Every session comes in through the tunnel to the relay
+# (governor-tunnel.service), so nothing reaches it from the site's network.
+# Installed as /etc/governor/ssh/sshd_config and run by governor-sshd.service.
+
+Port 2222
+ListenAddress 127.0.0.1
+PidFile /run/governor-sshd.pid
+
+# The host key is made on the host at install (ssh-keygen -t ed25519) and
+# signed by the access service's host CA (governor_access host-cert), so
+# operators trust it through an @cert-authority line, not by hand.
+HostKey /etc/governor/ssh/ssh_host_ed25519_key
+HostCertificate /etc/governor/ssh/ssh_host_ed25519_key-cert.pub
+
+# Certificates from the access service's user CA, and nothing else: no
+# passwords, and no plain keys. sshd's default reads ~/.ssh/authorized_keys,
+# so AuthorizedKeysFile has to say none.
+TrustedUserCAKeys /etc/governor/ssh/user_ca.pub
+AuthorizedKeysFile none
+AuthorizedPrincipalsFile /etc/governor/ssh/principals
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+HostbasedAuthentication no
+PermitRootLogin no
+AllowUsers governor-operator
+# The list the updater installs from the rollout metadata. A missing file
+# makes sshd refuse every key, so the install puts an empty list here first.
+RevokedKeys /var/lib/governor-updater/revoked.krl
+# Ubuntu's default, so the account checks run (an expired account is
+# refused) and a locked password doesn't block a key.
+UsePAM yes
+
+# What a session may do is the principal's line in the principals file. The
+# plc role's one forward is a local one; nothing here gives more.
+AllowTcpForwarding local
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+PermitUserRC no
+# No sftp or other subsystem.
+
+# Who connected, with which certificate (key ID and serial), and every
+# forward refused. The reaper reads the accepted lines from the journal.
+LogLevel VERBOSE
+SyslogFacility AUTH
+
+# A dead connection is dropped within 90 s; a slow login within 30.
+ClientAliveInterval 30
+ClientAliveCountMax 3
+LoginGraceTime 30
+MaxAuthTries 3
+MaxSessions 4
+MaxStartups 4:50:10

@@ -1,0 +1,35 @@
+# Remote access: the gateway's own sshd, on 127.0.0.1:2222, which every
+# session reaches through the tunnel to the relay (docs/remote-access.md).
+# Installed as /etc/systemd/system/governor-sshd.service.
+#
+# Its configuration is /etc/governor/ssh/sshd_config (deploy/ssh/), checked
+# with sshd -t before each start. Ubuntu's sshd tells systemd when it's
+# ready, hence Type=notify.
+
+[Unit]
+Description=Governor remote access: sshd for grants, on loopback
+After=network.target
+
+[Service]
+Type=notify
+ExecStartPre=/usr/sbin/sshd -t -f /etc/governor/ssh/sshd_config
+ExecStart=/usr/sbin/sshd -D -f /etc/governor/ssh/sshd_config
+ExecReload=/usr/sbin/sshd -t -f /etc/governor/ssh/sshd_config
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+Restart=on-failure
+RestartSec=5s
+# Privilege separation's empty directory, which the host's own ssh.service
+# also uses: kept when this unit stops.
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+# Loopback only: the tunnel's end is local. A site with a plc role adds the
+# PLC's address in a drop-in (governor-sshd.service.d/plc.conf.example),
+# since the forward to it is a connection sshd opens.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

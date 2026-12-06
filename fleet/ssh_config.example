@@ -1,0 +1,34 @@
+# An operator's ~/.ssh/config for reaching a site through the relay
+# (docs/remote-access.md). The certificate comes from the access service
+# (governor_access approve --out), for one site and one role, and goes
+# beside the key it signs. The same certificate logs in at the relay and at
+# the site's gateway. scripts/access-drill.sh uses this file on loopback.
+#
+# ~/.ssh/governor_known_hosts holds one line, the access service's host CA,
+# so the relay's and the gateways' host keys need no accepting by hand:
+#   @cert-authority * ssh-ed25519 AAAA... access service host CA
+#
+# With a plc grant:   ssh -N -L 127.0.0.1:1502:<plc address>:502 bench-1
+# With a shell grant: ssh bench-1
+
+Host governor-relay
+    HostName relay.example.net
+    Port 22
+    User operator
+    HostKeyAlias relay
+
+# One block per site. Its port is the relay's port for the site.
+Host bench-1
+    HostName 127.0.0.1
+    Port 10001
+    User governor-operator
+    HostKeyAlias bench-1
+    ProxyJump governor-relay
+
+Host governor-relay bench-1
+    IdentityFile ~/.ssh/governor
+    CertificateFile ~/.ssh/governor-cert.pub
+    IdentitiesOnly yes
+    UserKnownHostsFile ~/.ssh/governor_known_hosts
+    StrictHostKeyChecking yes
+    ExitOnForwardFailure yes

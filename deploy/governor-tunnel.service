@@ -1,0 +1,71 @@
+# Remote access: the gateway's outbound tunnel to the relay, so operators
+# reach the gateway's sshd without anything dialing in (docs/remote-access.md).
+# Installed as /etc/systemd/system/governor-tunnel.service.
+#
+# autossh keeps ssh -N -R up: the relay's loopback port for this site leads
+# to the gateway's sshd on 127.0.0.1:2222. ExitOnForwardFailure makes ssh
+# exit when the relay won't give it the port, and ServerAliveInterval when
+# the link has died, and autossh starts it again. With -M 0 autossh opens no
+# monitor port of its own and leans on those two; AUTOSSH_GATETIME=0 keeps
+# it trying even if the first connection fails, and AUTOSSH_POLL=30 caps its
+# wait between tries at 30 s, so the tunnel is back within about that long
+# of the relay coming back.
+#
+# Site settings go in /etc/governor/tunnel.env: RELAY_HOST, RELAY_PORT and
+# SITE_PORT (the relay's port for this site). The relay's host certificate
+# names it "relay", whatever its address, and HostKeyAlias makes that the
+# name checked, so RELAY_HOST can be an address or any name. The tunnel's key and the
+# relay's host key are made and pinned at install, in /etc/governor/tunnel/
+# (docs/deployment.md); neither is in the repository. The relay's address
+# goes in a drop-in (governor-tunnel.service.d/relay.conf.example).
+
+[Unit]
+Description=Governor remote access: outbound tunnel to the relay
+After=network-online.target governor-sshd.service
+Wants=network-online.target governor-sshd.service
+
+[Service]
+Type=exec
+User=governor-tunnel
+Group=governor-tunnel
+EnvironmentFile=/etc/governor/tunnel.env
+Environment=AUTOSSH_GATETIME=0 AUTOSSH_POLL=30
+ExecStart=/usr/bin/autossh -M 0 -N -T \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/etc/governor/tunnel/known_hosts \
+    -o HostKeyAlias=relay \
+    -o IdentitiesOnly=yes -i /etc/governor/tunnel/id_ed25519 \
+    -p ${RELAY_PORT} -R 127.0.0.1:${SITE_PORT}:127.0.0.1:2222 \
+    tunnel@${RELAY_HOST}
+Restart=always
+RestartSec=10s
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

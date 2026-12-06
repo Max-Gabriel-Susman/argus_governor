@@ -1,0 +1,48 @@
+# Remote access: the reaper, which ends a session when its grant does or
+# when the revocation list names its certificate (docs/remote-access.md).
+# OpenSSH 8.9 checks a certificate only when a session starts. Installed as
+# /etc/systemd/system/governor-reaper.service.
+#
+# It follows governor-sshd.service's messages in the journal, reading back
+# the longest grant's 8 hours at start so a session that began before it did
+# is still watched. It runs as root: it reads every process's descriptors to
+# find the sshd processes that hold a connection, and signals them. It ships
+# in the gateway's release, beside the gateway.
+
+[Unit]
+Description=Governor remote access: ends sessions whose grant has run out
+After=governor-sshd.service
+BindsTo=governor-sshd.service
+
+[Service]
+Type=exec
+ExecStart=/opt/governor/current/governor_reaper --journal governor-sshd.service --revoked /var/lib/governor-updater/revoked.krl --port 2222
+Restart=always
+RestartSec=2s
+
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_KILL CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=governor-sshd.service
