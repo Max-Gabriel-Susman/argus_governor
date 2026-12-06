@@ -10,6 +10,11 @@
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
 //!         [--site NAME] [--store PATH] [--capacity SAMPLES]
 //!         [--battery internal|modbus] [--modbus ADDRESS] [--profile PATH]
+//!         [--health PATH]
+//!     cargo run -p governor_gateway -- --store-layouts
+//!
+//! Under systemd (deploy/governor-gateway.service) it speaks the notify
+//! protocol, and SIGTERM stops it the way Ctrl-C does.
 
 mod battery;
 mod clock;
@@ -17,6 +22,7 @@ mod health;
 mod link;
 mod modbus;
 mod profile;
+mod service;
 mod site;
 mod sparkplug;
 mod store;
@@ -56,7 +62,8 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
                         [--broker ADDRESS] [--certs DIR] [--group ID]
                         [--primary-host ID] [--site NAME] [--store PATH]
                         [--capacity SAMPLES] [--battery internal|modbus]
-                        [--modbus ADDRESS] [--profile PATH]
+                        [--modbus ADDRESS] [--profile PATH] [--health PATH]
+       governor_gateway --store-layouts
   --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
               (the default), or json, JSON lines over TCP to the host
   --upstream  with --uplink json, the primary host, or its stand-in
@@ -78,7 +85,14 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
   --modbus    with --battery modbus, the battery's IP address and port
               (default 127.0.0.1:1502)
   --profile   with --battery modbus, its register map, a device profile
-              (default profiles/sunspec.json)";
+              (default profiles/sunspec.json)
+  --health    a file to rewrite every second with the gateway's health, for
+              the updater: its process ID, the time, whether the link is
+              streaming and when records were last acknowledged
+  --store-layouts
+              prints the telemetry store layouts this build reads and the one
+              it writes, as JSON, and exits (the bundle's bundle.json says the
+              same)";
 
 /// What the command line asks for.
 struct Options {
@@ -88,6 +102,7 @@ struct Options {
     capacity: usize,
     /// The battery over Modbus, or None for the one inside the gateway.
     modbus: Option<ModbusOptions>,
+    health: Option<PathBuf>,
 }
 
 /// Which way the site reaches the primary host.
@@ -230,6 +245,7 @@ async fn main() -> ExitCode {
     // Where the lease stands, for the link's health reports.
     let (lease_health_tx, lease_health_rx) = watch::channel(LeaseHealth::default());
     let health = Meter::new(lease_health_rx, clock);
+    let link_status = health.status();
     // A minute of samples. If the link falls further behind than that, the
     // control loop drops the next ones and counts them.
     let (sample_tx, sample_rx) = mpsc::channel(64);
@@ -319,7 +335,24 @@ async fn main() -> ExitCode {
     };
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
-    info!(boot_nonce = boot_nonce.0, "starting at 0 W, with no lease");
+    // systemd stops a unit with SIGTERM: the same stop as Ctrl-C.
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(e) => {
+                eprintln!("governor_gateway: can't take SIGTERM: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let notify = service::Notify::from_env();
+    info!(
+        boot_nonce = boot_nonce.0,
+        systemd = notify.enabled(),
+        "starting at 0 W, with no lease"
+    );
+    if let Err(e) = notify.send("READY=1") {
+        warn!("can't tell systemd the gateway is ready: {e}");
+    }
 
     loop {
         tokio::select! {
@@ -346,9 +379,29 @@ async fn main() -> ExitCode {
                 }
                 sequence_tx.send_replace(site.last_lease_sequence());
             }
-            _ = report.tick() => reporter.report(&site, clock.now()),
-            _ = &mut shutdown => {
-                info!("stopping");
+            _ = report.tick() => {
+                reporter.report(&site, clock.now());
+                // Both from the control loop, so a loop that has stopped
+                // stops them too.
+                let _ = notify.send("WATCHDOG=1");
+                if let Some(path) = &options.health {
+                    let status = *link_status.borrow();
+                    let time_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |since| since.as_millis() as u64);
+                    if let Err(e) = service::HealthFile::now(status, time_ms).write(path) {
+                        warn!(path = %path.display(), "can't write the health file: {e}");
+                    }
+                }
+            }
+            stop = async {
+                tokio::select! {
+                    _ = &mut shutdown => "an interrupt",
+                    _ = terminate.recv() => "SIGTERM",
+                }
+            } => {
+                info!(by = stop, "stopping");
+                let _ = notify.send("STOPPING=1");
                 // The Sparkplug uplink publishes the NDEATH and disconnects,
                 // for at most this long. The JSON-lines link takes no notice
                 // and simply ends with the process, as it always has.
@@ -494,6 +547,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         store: PathBuf::from("telemetry.db"),
         capacity: CAPACITY,
         modbus: None,
+        health: None,
     };
     let mut modbus = false;
     let mut address = None;
@@ -553,6 +607,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
                 )
             }
             "--profile" => profile = Some(PathBuf::from(value()?)),
+            "--health" => options.health = Some(PathBuf::from(value()?)),
+            "--store-layouts" => {
+                // Asked of a build, by the tool that packs it: nothing else runs.
+                println!(
+                    "{{\"reads\":[{}],\"writes\":{}}}",
+                    (1..=store::VERSION)
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    store::VERSION
+                );
+                std::process::exit(0);
+            }
             "--help" | "-h" => return Ok(None),
             _ => return Err(format!("unknown argument {flag}")),
         }

@@ -139,6 +139,7 @@ impl Uplink {
                                         Ended::Down
                                     }
                                 };
+                            self.health.dropped();
                             if let Ended::Stopped = ended {
                                 return;
                             }
@@ -382,6 +383,7 @@ impl Uplink {
                 }
                 Action::Ack { through } => {
                     telemetry.ack(through);
+                    self.health.acked();
                     settle().await;
                 }
                 Action::Disconnect => handle.disconnect().await,

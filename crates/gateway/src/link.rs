@@ -85,6 +85,7 @@ impl Link {
                                 Ok(()) => warn!("the host closed the link"),
                                 Err(e) => warn!("lost the link: {e}"),
                             }
+                            self.health.dropped();
                             telemetry.reconnected();
                         }
                         Ok(Err(e)) => {
@@ -222,6 +223,7 @@ impl Link {
                     }
                     Ok(Some(FromHost::Ack { stream: acked, through })) if acked == stream => {
                         telemetry.ack(through);
+                        self.health.acked();
                         settle().await;
                         self.rules.handle(self.clock.now(), Event::Acked { through });
                     }

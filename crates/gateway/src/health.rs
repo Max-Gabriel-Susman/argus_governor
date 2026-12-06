@@ -40,6 +40,17 @@ impl LeaseHealth {
     }
 }
 
+/// Where the link stands, for the gateway's own health file (`--health`),
+/// which the updater reads while a new release is on trial.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkStatus {
+    /// Born and sending: the link's rules are streaming.
+    pub streaming: bool,
+    /// When the host last acknowledged records, in milliseconds since the
+    /// Unix epoch.
+    pub acked_ms: Option<u64>,
+}
+
 /// What the link keeps to report the site's health.
 pub struct Meter {
     lease: watch::Receiver<LeaseHealth>,
@@ -47,6 +58,7 @@ pub struct Meter {
     /// Replays sent since the last report, and when that was.
     replays: u32,
     since: Instant,
+    status: watch::Sender<LinkStatus>,
 }
 
 impl Meter {
@@ -57,13 +69,32 @@ impl Meter {
             clock,
             replays: 0,
             since,
+            status: watch::Sender::new(LinkStatus::default()),
         }
     }
 
-    /// A new connection: the replay rate counts from here.
+    /// Where the link stands, as it changes.
+    pub fn status(&self) -> watch::Receiver<LinkStatus> {
+        self.status.subscribe()
+    }
+
+    /// A new connection, born: the replay rate counts from here, and the
+    /// link is streaming.
     pub fn connected(&mut self) {
         self.replays = 0;
         self.since = self.clock.now();
+        self.status.send_modify(|s| s.streaming = true);
+    }
+
+    /// The connection is over.
+    pub fn dropped(&mut self) {
+        self.status.send_modify(|s| s.streaming = false);
+    }
+
+    /// The host acknowledged records.
+    pub fn acked(&mut self) {
+        let now = unix_ms();
+        self.status.send_modify(|s| s.acked_ms = Some(now));
     }
 
     /// One more record sent as a replay.
