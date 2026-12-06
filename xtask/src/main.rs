@@ -20,8 +20,8 @@
 //! `cargo run` builds and boots as well.
 //!
 //! `bundle` and `release` are the build machine's half of updates
-//! (docs/ota.md): `bundle` builds the gateway and packs it with its
-//! `bundle.json`, and `release` signs a new targets list naming the bundles.
+//! (docs/ota.md): `bundle` builds the gateway and the reaper and packs them
+//! with their `bundle.json`, and `release` signs a new targets list naming the bundles.
 //! Both run `governor_fleet`, which holds the archive and the signing code, so
 //! this crate keeps its no-dependency build.
 
@@ -39,8 +39,8 @@ commands:
           The default, so plain `cargo run` does the same.
   build   build both images, for QEMU and for the hardware
   bundle --version V --security-version N --out FILE [--release]
-          build the gateway and pack it as an update bundle, its store
-          layouts asked of the binary itself
+          build the gateway and the reaper and pack them as an update
+          bundle, the store layouts asked of the gateway itself
   release --repo DIR --keys DIR BUNDLE...
           copy the bundles into the update repository and sign a new targets
           list with them, with the targets key in DIR (governor_fleet release)
@@ -414,6 +414,9 @@ fn bundle(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
     check_target_cpu()?;
     let root = workspace_root();
     let gateway = build_host(&root, "governor_gateway", release)?;
+    // The reaper ships with the gateway: it ends remote sessions on the same
+    // host (docs/remote-access.md), and comes through the same signed updates.
+    let reaper = build_host(&root, "governor_access", release)?.with_file_name("governor_reaper");
     let fleet = build_host(&root, "governor_fleet", false)?;
     // The layouts come from the build itself, so bundle.json can't claim
     // what the binary doesn't do.
@@ -447,10 +450,11 @@ fn bundle(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
             "--writes".into(),
             writes,
             "--exec".into(),
-            "governor_gateway".into(),
+            "governor_gateway,governor_reaper".into(),
             "--out".into(),
             out,
             format!("governor_gateway={}", gateway.display()),
+            format!("governor_reaper={}", reaper.display()),
         ],
     )?;
     print!("{printed}");

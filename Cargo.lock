@@ -297,6 +297,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_access"
+version = "0.1.0"
+dependencies = [
+ "governor_updater",
+ "libc",
+ "proptest",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "governor_core"
 version = "0.1.0"
 dependencies = [

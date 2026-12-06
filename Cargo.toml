@@ -27,12 +27,17 @@
 #   crates/updater    governor_updater, the site's updater (docs/ota.md): TUF
 #                     metadata, bundles and the update's states, with no I/O,
 #                     and the process that downloads, installs and rolls back
+#   crates/access     governor_access and governor_reaper, remote access
+#                     (docs/remote-access.md): grants, their certificates and
+#                     record, the sshd files, and the reaper, with the rules
+#                     kept apart from the I/O
 #   fleet             governor_fleet, the update server and its staged rollout
 #   sim/upstream      a stand-in for the primary host, for development and drills
 
 [workspace]
 resolver = "3"
 members = [
+    "crates/access",
     "crates/core",
     "crates/gateway",
     "crates/input",

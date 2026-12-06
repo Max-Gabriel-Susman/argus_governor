@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc de4268c21fb918fa18265298a9700e8d1c435120503ce477c72bfa79bd336ec6 # shrinks to steps = [Login { port: 0, serial: 7, length: 1 }, Revoke { serial: 7 }]
+cc 955e7afbafc4e088e07c058b62fbd0fce20cec5266f2344a6c5038dd29a99dde # shrinks to steps = [Login { port: 0, serial: 1, length: 195 }, Wait { seconds: 63 }, Wait { seconds: 50 }, Wait { seconds: 82 }]

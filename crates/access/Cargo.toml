@@ -1,0 +1,18 @@
+[package]
+name = "governor_access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The time format the update metadata uses, for the grants' end times.
+governor_updater = { workspace = true }
+# SHA-256, for the fingerprints sshd logs and revocation lists hold.
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
