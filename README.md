@@ -212,6 +212,7 @@ argus_governor/
 ├── plc/                        the PLC's trip, for the Arduino Opta under OpenPLC v4
 │   ├── governor_plc/           the OpenPLC Editor project: the program, its task, the board and the Modbus server
 │   ├── compile.mjs             checks the project's files and compiles it with STruC++ as the editor does
+│   ├── edit_project.py         edits a copy of project.json the way the editor saves it, for the check
 │   ├── package.json            the npm packages the compile needs, pinned in package-lock.json
 │   ├── harness.cpp             runs the compiled program a scan at a time, for the checks
 │   ├── check_trip.py           its state table as scenarios, on the compiled program
@@ -458,7 +459,7 @@ The project's files are as the editor writes them, and the board, slot and I/O m
 2. Build it, and read the build's output for errors. The editor writes its build into `plc/governor_plc/build/`, which git ignores.
 3. With the Opta on USB, upload it. The Opta then answers Modbus TCP at 10.98.0.10, port 502, unit 1.
 
-The editor may write the files back with their keys in another order when it saves; that changes nothing it reads.
+The editor may write the files back with their keys in another order when it saves, and it writes the debugger's watch list into `project.json` as `debugVariables` whenever a variable is watched; neither changes what the build reads. `scripts/plc-check.sh` compiles a copy of the project saved that way and checks the output is the same, byte for byte, and that a key the editor never writes is still refused.
 
 How CI checks it: `scripts/plc-check.sh` checks the project's files against the shapes the editor's schemas accept and that every located variable is backed by an I/O channel or the Modbus server, compiles the program to C++ with STruC++ 0.8.1 the way the editor does (`plc/compile.mjs`), builds that C++ with `plc/harness.cpp` into a library, and runs `plc/check_trip.py`: 27 scenarios that walk every row of the state table, each timing just under and just over its limit, on the compiled program, a 10 ms scan at a time on a stepped clock, with the button and the feedback set through their input bits, and one that turns each of the board's outputs on between scans and checks that the next scan puts it back. It fetches STruC++ from its release, checked against its SHA-256, and the npm packages `plc/package-lock.json` pins, into `target/plc/`, once; it needs Node.js 22 or later, and without it on PATH it fetches a pinned Node.js release, or says SKIP and why where it can't. `scripts/ci.sh`, and CI on every push, run it; it takes about 10 s the first time and a few seconds after.
 

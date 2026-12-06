@@ -135,6 +135,34 @@ fi
 
 rm -rf "$build"
 "$node" plc/compile.mjs --modules "$modules" --out "$build"
+
+# What the editor writes into project.json by itself, which the build
+# ignores: a copy of the project saved the way OpenPLC Editor 4.4.0 saved it
+# with a variable watched (the debugger's watch list as debugVariables, and
+# the instance's keys in another order) must compile to the same files, and
+# a key the editor doesn't write must still fail.
+echo "plc-check: a project file with the editor's watch list compiles the same"
+edited="$work/edited"
+rm -rf "$edited" "$work/edited-build" "$work/stray-build"
+cp -r plc/governor_plc "$edited"
+"$python" -I plc/edit_project.py watched "$edited/project.json"
+"$node" plc/compile.mjs --modules "$modules" --project "$edited" --out "$work/edited-build"
+if ! diff -r "$build" "$work/edited-build" >/dev/null; then
+    echo "plc-check: the watch list changed what the build wrote:" >&2
+    diff -r "$build" "$work/edited-build" >&2 || true
+    exit 1
+fi
+"$python" -I plc/edit_project.py stray "$edited/project.json"
+if "$node" plc/compile.mjs --modules "$modules" --project "$edited" --out "$work/stray-build" 2>"$work/stray.err"; then
+    echo "plc-check: a key the editor doesn't write got past the project check" >&2
+    exit 1
+fi
+if ! grep -q "doesn't fit what the build reads" "$work/stray.err"; then
+    echo "plc-check: a stray key failed, but not at the project check:" >&2
+    cat "$work/stray.err" >&2
+    exit 1
+fi
+echo "plc-check: same output with the watch list, and a stray key still refused"
 runtime="$modules/node_modules/strucpp/src/runtime/include"
 g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$build" -o "$build/libtrip.so" \
     plc/harness.cpp "$build"/*.cpp

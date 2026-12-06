@@ -28,7 +28,9 @@
 //      bundled .stlib (sorted by file name), no provided headers, no POU
 //      includes, and the MD5 of program.st.
 // Before that, it checks the project files against the shapes the editor's
-// schemas accept, narrowed to what this project uses, and that every
+// schemas accept, narrowed to what this project uses (with one thing the
+// build ignores: the debugger's watch list, debugVariables, which the editor
+// writes into project.json whenever a variable is watched), and that every
 // located variable is backed, as the editor's I/O image check does: a bit
 // by a channel in the board's I/O mapping, a %MW word by the Modbus
 // server's %MW count. When this was written, its output was compared byte
@@ -119,6 +121,15 @@ function schemas(z) {
             })
             .strict(),
           libraries: z.array(z.never()),
+          // The debugger's watch list, which the editor saves into
+          // project.json by itself whenever a variable is watched: names
+          // of global variables, and of each POU's variables. The build
+          // never reads it, so it's accepted in the shape the editor
+          // writes and ignored.
+          debugVariables: z
+            .object({ global: z.array(z.string()).optional(), pous: z.record(z.string(), z.array(z.string())).optional() })
+            .strict()
+            .optional(),
         })
         .strict(),
     })
