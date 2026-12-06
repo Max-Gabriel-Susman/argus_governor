@@ -24,13 +24,16 @@
 # one address at a time, writes the heartbeat to holding register 0 every
 # 100 ms (Enter toggles it), prints each change it reads with the time it
 # saw it, and logs to target/plc-bench/. Readings show order, not timing.
+# bench --probe-coil-2 does none of that: with the field fuse open, it
+# writes coil 2 (relay 3, the Opta's O3) on once, reads it back, and says
+# whether the Opta refused the write, kept it, or the program cleared it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode="${1:-compile}"
 case "$mode" in
 -h | --help)
-    sed -n '2,26p' "$0" | sed -E 's/^# ?//'
+    sed -n '2,29p' "$0" | sed -E 's/^# ?//'
     exit 0
     ;;
 compile) ;;

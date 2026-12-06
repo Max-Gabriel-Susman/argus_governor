@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
 
-READ_HOLDING, WRITE_SINGLE, WRITE_MULTIPLE = 3, 6, 16
+READ_COILS, READ_HOLDING, WRITE_COIL, WRITE_SINGLE, WRITE_MULTIPLE = 1, 3, 5, 6, 16
 
 
 def free_port():
@@ -35,12 +35,23 @@ class SimulatedOpta:
     """Holding registers 0 to 19, as the project's server publishes them, in
     a thread of its own. `extra` adds function codes that answer at address
     0 (a coil, say), to stand in for a map that doesn't match. Every write
-    is recorded as (address, values)."""
+    is recorded as (address, values).
 
-    def __init__(self, extra=()):
+    `coil2` stands in for the three ways the Opta might take the probe's
+    write to coil 2: None refuses it with exception 2, as the project's
+    server would by its counts; 'keep' takes it and keeps it on; 'clear'
+    takes it and reads on once, then off, as a program that holds the
+    output off would on its next scan; 'off' takes it and reads off from
+    the start. Coil writes, taken or refused, are recorded as (address,
+    values) in `coil_writes`."""
+
+    def __init__(self, extra=(), coil2=None):
         self.regs = [0] * bench.HOLDING_COUNT
         self.writes = []
         self.extra = set(extra)
+        self.coil2 = coil2
+        self.coil = 0
+        self.coil_writes = []
         self.port = free_port()
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
@@ -49,6 +60,20 @@ class SimulatedOpta:
     async def action(self, function_code, start_address, address, count, registers, set_values):
         from pymodbus.constants import ExcCodes
 
+        if self.coil2 is not None and function_code in (READ_COILS, WRITE_COIL) and address == bench.PROBE_COIL:
+            # Coils share the simulator's scratch registers with the
+            # holding registers, bit (address % 16) of register `address`;
+            # the holding registers' values live in self.regs, so this
+            # doesn't touch them.
+            if set_values is not None:
+                self.coil_writes.append((address, [int(v) for v in set_values]))
+                self.coil = int(set_values[0]) if self.coil2 != 'off' else 0
+            registers[address - start_address] = self.coil << (address % 16)
+            if function_code == READ_COILS and self.coil2 == 'clear':
+                self.coil = 0
+            return None
+        if function_code == WRITE_COIL and set_values is not None:
+            self.coil_writes.append((address, [int(v) for v in set_values]))
         if function_code in self.extra and address == 0:
             registers[address - start_address:address - start_address + count] = [1] * count
             return None
@@ -105,6 +130,7 @@ class Bench(unittest.TestCase):
         self.assertIn(f'map: {len(bench.CHECKS)} of {len(bench.CHECKS)} as expected', text)
         self.assertIn('map: coil 0: exception 2, as expected', text)
         self.assertEqual(opta.writes, [])
+        self.assertEqual(opta.coil_writes, [])
 
     def test_the_map_it_checks_is_the_one_the_projects_modbus_server_publishes(self):
         with open(os.path.join(HERE, 'governor_plc', 'devices', 'servers', 'modbus.json')) as f:
@@ -129,6 +155,7 @@ class Bench(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertTrue(opta.writes, text)
         self.assertEqual({a for a, _ in opta.writes}, {bench.HEARTBEAT})
+        self.assertEqual(opta.coil_writes, [])
         beats = [v[0] for _, v in opta.writes]
         self.assertEqual(beats, list(range(1, len(beats) + 1)))
         self.assertGreaterEqual(len(beats), 9)
@@ -166,6 +193,104 @@ class Bench(unittest.TestCase):
                 client.close()
         self.assertEqual(opta.writes, [(0, [1]), (0, [2])])
         self.assertEqual(opta.regs[0], 2)
+
+    def test_the_probe_reports_a_refused_write_and_writes_nothing_else(self):
+        with SimulatedOpta() as opta:
+            code, text = self.run_bench(opta, '--probe-coil-2')
+        self.assertEqual(code, 0, text)
+        self.assertIn('probe: coil 2 before the write: exception 2', text)
+        self.assertIn('probe: refused: the write answered exception 2, so coil 2 can\'t be written', text)
+        self.assertNotIn('read back', text)
+        self.assertEqual(opta.coil_writes, [(bench.PROBE_COIL, [1])])
+        self.assertEqual(opta.writes, [])
+
+    def test_the_probe_reports_a_write_the_program_clears_on_its_next_scan(self):
+        with SimulatedOpta(coil2='clear') as opta:
+            code, text = self.run_bench(opta, '--probe-coil-2')
+        self.assertEqual(code, 0, text)
+        self.assertIn('probe: coil 2 before the write: value (off)', text)
+        self.assertIn('probe: read back 1, 0 ms after the write: value (on)', text)
+        self.assertIn('probe: read back 2, 100 ms after the write: value (off)', text)
+        self.assertIn('probe: read back 3, 500 ms after the write: value (off)', text)
+        self.assertIn('probe: cleared: the write was taken, and coil 2 read on, then off, so the program put it '
+                      'back on a following scan', text)
+        self.assertEqual(opta.coil_writes, [(bench.PROBE_COIL, [1])])
+        self.assertEqual(opta.writes, [])
+
+    def test_the_probe_reports_a_kept_write_as_a_failure_and_leaves_it_on(self):
+        with SimulatedOpta(coil2='keep') as opta:
+            code, text = self.run_bench(opta, '--probe-coil-2')
+        self.assertEqual(code, 1, text)
+        self.assertIn('probe: read back 3, 500 ms after the write: value (on)', text)
+        self.assertIn('probe: kept: the write was taken, and coil 2 still on 500 ms after the write', text)
+        self.assertIn('it is left on, since the probe writes once', text)
+        self.assertEqual(opta.coil_writes, [(bench.PROBE_COIL, [1])])
+        self.assertEqual(opta.coil, 1)
+
+    def test_a_taken_write_that_never_reads_on_is_cleared_and_says_the_readings_cant_tell_why(self):
+        with SimulatedOpta(coil2='off') as opta:
+            code, text = self.run_bench(opta, '--probe-coil-2')
+        self.assertEqual(code, 0, text)
+        self.assertIn('probe: cleared: the write was taken, and coil 2 read off from the first read back on, so '
+                      'either the program put it back before the first read or the write never reached the '
+                      'output; the readings can\'t tell which', text)
+        self.assertEqual(opta.coil_writes, [(bench.PROBE_COIL, [1])])
+
+    def test_a_read_back_that_doesnt_answer_with_a_value_cant_tell_and_fails(self):
+        verdict, why, code = bench.classify([('value', [True]), ('exception 2', None), ('value', [False])])
+        self.assertEqual((verdict, code), ('unknown', 1))
+        self.assertEqual(why, 'read back 2 got exception 2, so it can\'t tell')
+        verdict, why, code = bench.classify([('value', [False]), ('value', [False]), ('no answer', 'timed out')])
+        self.assertEqual((verdict, code), ('unknown', 1))
+        self.assertIn('read back 3 got no answer (timed out)', why)
+
+    def test_no_answer_to_the_probes_write_cant_tell_and_fails(self):
+        from pymodbus.exceptions import ModbusException
+
+        class Silent:
+            def read_coils(self, *args, **kwargs):
+                raise ModbusException('timed out')
+
+            write_coil = read_coils
+
+        lines = io.StringIO()
+        code = bench.probe(Silent(), 1, bench.Out(io.StringIO(), lines))
+        self.assertEqual(code, 1)
+        self.assertIn('probe: unknown: no answer to the write', lines.getvalue())
+        self.assertIn('so it can\'t tell whether it took', lines.getvalue())
+
+    def test_the_probe_reads_back_at_once_then_100_ms_and_500_ms_after_the_write(self):
+        class Answer:
+            def __init__(self, bits):
+                self.bits = bits
+
+            def isError(self):
+                return False
+
+        class Keeps:
+            def __init__(self):
+                self.calls = []
+
+            def read_coils(self, address, **kwargs):
+                self.calls.append(('read', address))
+                return Answer([True])
+
+            def write_coil(self, address, value, **kwargs):
+                self.calls.append(('write', address))
+                return Answer([value])
+
+        client, waits = Keeps(), []
+        bench.probe(client, 1, bench.Out(io.StringIO(), io.StringIO()), sleep=waits.append)
+        self.assertEqual(client.calls, [('read', 2), ('write', 2), ('read', 2), ('read', 2), ('read', 2)])
+        self.assertEqual(len(waits), 2, waits)
+        self.assertAlmostEqual(waits[0], 0.1, delta=0.02)
+        self.assertAlmostEqual(waits[1], 0.5, delta=0.02)
+
+    def test_the_probe_runs_on_its_own(self):
+        for more in (['--map-only'], ['--duration', '1']):
+            with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
+                bench.parse_args(['--probe-coil-2', *more])
+            self.assertEqual(raised.exception.code, 2)
 
     def test_no_server_is_a_failure_that_says_so(self):
         port = free_port()

@@ -3,7 +3,7 @@
 
     .venv/bin/python plc/bench.py [--host 10.98.0.10] [--port 502] [--unit 1]
 
-scripts/plc-check.sh bench runs it. It does three things, in order:
+scripts/plc-check.sh bench runs it. By default it does three things, in order:
 
 1. Checks the register map, one address at a time: holding registers 0 to
    19 must answer, and holding register 20 (the first past the block),
@@ -13,7 +13,7 @@ scripts/plc-check.sh bench runs it. It does three things, in order:
    mismatch is reported and the bench goes on; the exit status says
    whether the map matched.
 2. Writes the heartbeat, holding register 0, every 100 ms, counting up
-   and wrapping at 65535. It is the only thing this tool writes. Enter
+   and wrapping at 65535. It is the only thing a default run writes. Enter
    toggles it, so the heartbeat can go stale on purpose and the trip can
    be watched; it starts on.
 3. Polls holding registers 0 to 19 and prints each change with the time
@@ -28,7 +28,26 @@ the timings are checked on the compiled program, on a stepped clock, by
 plc/check_trip.py.
 
 Stop it with Ctrl-C. --duration stops it after that many seconds, and
---map-only after the map check. Needs pymodbus, as pinned in
+--map-only after the map check.
+
+--probe-coil-2 does none of that, and is the only way this tool writes
+anything but the heartbeat. It is for a bench with the field fuse open,
+since coil 2 is relay 3, the Opta's O3, which nothing in the program uses
+and which it switches off every scan (docs/register-map.md). It reads
+coil 2, writes it on once, reads it back at once, 100 ms later and 500 ms
+after the write, and says which of three things happened:
+
+- refused: the write answered with an exception, so coil 2 can't be
+  written;
+- cleared: the write was taken and coil 2 read off by the last read back,
+  so the program put it back on a following scan (if it never read on at
+  all, the readings can't tell that from a write that never reached the
+  output, and the report says so);
+- kept: coil 2 still read on 500 ms after the write, so the program isn't
+  holding it off. The probe doesn't switch it back, since it writes once.
+
+It exits 0 for refused or cleared and 1 for kept, or when an answer is
+missing and it can't tell. Needs pymodbus, as pinned in
 sim/battery/requirements.txt and installed in .venv/ by scripts/ci.sh.
 """
 
@@ -58,6 +77,11 @@ NAMES = {
     18: 'relay 2',
     19: 'feedback',
 }
+# The probe: coil 2 is %QX0.2, relay 3, the Opta's O3. It reads it back at
+# these times after the write, in seconds.
+PROBE_COIL = 2
+PROBE_READS_S = (0.0, 0.1, 0.5)
+
 NOTE = ('readings show order, not timing: a change is stamped when the poll saw it, '
         'up to 100 ms and a round trip after the Opta made it')
 
@@ -176,6 +200,60 @@ class Bench:
         self.last = values
 
 
+def classify(readings):
+    """What the read backs after an accepted write say: (verdict, why,
+    exit status). `readings` are ask()'s answers, in order."""
+    for i, (got, detail) in enumerate(readings, 1):
+        if got != 'value':
+            extra = f' ({detail})' if got == 'no answer' else ''
+            return 'unknown', f'read back {i} got {got}{extra}, so it can\'t tell', 1
+    bits = [detail[0] for _, detail in readings]
+    if bits[-1]:
+        return ('kept', f'coil {PROBE_COIL} still on {PROBE_READS_S[-1] * 1000:.0f} ms after the write, so the '
+                'program isn\'t holding it off; it is left on, since the probe writes once', 1)
+    if any(bits):
+        return ('cleared', f'coil {PROBE_COIL} read on, then off, so the program put it back on a following scan',
+                0)
+    return ('cleared', f'coil {PROBE_COIL} read off from the first read back on, so either the program put it '
+            'back before the first read or the write never reached the output; the readings can\'t tell which',
+            0)
+
+
+def coil(got, detail):
+    """ask()'s answer for a coil, as printed."""
+    if got == 'value':
+        return f'{got} ({"on" if detail[0] else "off"})'
+    return f'{got} ({detail})' if got == 'no answer' else got
+
+
+def probe(client, unit, out, sleep=time.sleep):
+    """Writes coil 2 on once and reads it back; returns the exit status."""
+    from pymodbus.exceptions import ModbusException
+
+    out(f'probe: coil {PROBE_COIL} before the write: {coil(*ask(client, "read_coils", PROBE_COIL, unit))}')
+    out(f'probe: writing coil {PROBE_COIL} on, once')
+    try:
+        w = client.write_coil(PROBE_COIL, True, device_id=unit)
+    except ModbusException as e:
+        out(f'probe: unknown: no answer to the write ({e}), so it can\'t tell whether it took')
+        return 1
+    if w.isError():
+        out(f'probe: refused: the write answered exception {getattr(w, "exception_code", "?")}, '
+            f'so coil {PROBE_COIL} can\'t be written')
+        return 0
+    start = time.monotonic()
+    readings = []
+    for at in PROBE_READS_S:
+        wait = start + at - time.monotonic()
+        if wait > 0:
+            sleep(wait)
+        readings.append(ask(client, 'read_coils', PROBE_COIL, unit))
+        out(f'probe: read back {len(readings)}, {at * 1000:.0f} ms after the write: {coil(*readings[-1])}')
+    verdict, why, code = classify(readings)
+    out(f'probe: {verdict}: the write was taken, and {why}')
+    return code
+
+
 def run(bench, duration, stdin):
     """Ticks every PERIOD_S until Ctrl-C or `duration` seconds; a line on
     `stdin`, when there is one, toggles the heartbeat."""
@@ -210,7 +288,13 @@ def parse_args(argv):
                    help='where the log goes (default target/plc-bench/)')
     p.add_argument('--duration', type=float, help='stop after this many seconds')
     p.add_argument('--map-only', action='store_true', help='stop after the map check')
-    return p.parse_args(argv)
+    p.add_argument('--probe-coil-2', action='store_true',
+                   help='instead of the rest, write coil 2 (relay 3, O3) on once, read it back and say whether '
+                        'the write was refused, kept or cleared by the program; only with the field fuse open')
+    args = p.parse_args(argv)
+    if args.probe_coil_2 and (args.map_only or args.duration is not None):
+        p.error('--probe-coil-2 runs on its own, without --map-only or --duration')
+    return args
 
 
 def main(argv=None, stdin=sys.stdin):
@@ -232,6 +316,10 @@ def main(argv=None, stdin=sys.stdin):
             out(f'bench: no connection to {args.host}:{args.port}')
             return 1
         try:
+            if args.probe_coil_2:
+                out(f'bench: probing coil {PROBE_COIL}, relay 3, the Opta\'s O3; '
+                    'only with the field fuse open; no map check and no heartbeat')
+                return probe(client, args.unit, out)
             bad = check_map(client, args.unit, out)
             if not args.map_only:
                 interactive = stdin is not None and stdin.isatty()
