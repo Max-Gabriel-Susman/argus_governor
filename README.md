@@ -204,6 +204,7 @@ argus_governor/
 │   │   ├── box-linux.txt       what Linux reported on the box, from a live session
 │   │   ├── box.txt             the box's inventory, from its first boot
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
+│   ├── leases.md               the lease contract as built, with the code and tests behind each rule
 │   ├── ota.md                  over-the-air updates: the specification, planned
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip
@@ -401,7 +402,7 @@ The node only runs on a lease: permission to run at a setpoint, for a limited ti
 - Its sequence number must be above the last accepted one, so a lease that arrives late or twice can't take effect.
 - It carries a duration, not an expiry time. The node counts the duration from receipt on its own monotonic clock, so the machines' clocks never need to agree, and caps it, which bounds how long a delayed lease can keep the power on.
 
-A rejected lease changes nothing: the lease in force, if any, stays as it was.
+A rejected lease changes nothing: the lease in force, if any, stays as it was. [docs/leases.md](docs/leases.md) sets out the whole contract as built, from what a lease carries to what happens on a lapse, with the code and the tests behind each rule.
 
 The setpoint then goes through the battery's limits, in `governor_core::dispatch`. It's held to the power ratings; there's no discharging at or below the state-of-charge floor and no charging at or above the ceiling; and without a lease, or without a known state of charge, the target is 0 W. The output moves toward the target no faster than the ramp limit, so a lapsed lease ramps the battery down to 0 W at the fastest rate allowed instead of dropping it at once. Each step moves the output by the ramp for the time since the last step, but a move away from 0 W counts that time only up to `max_step_interval`, two control loop periods (200 ms) in the gateway. So when a stalled loop runs again, its first step moves the output away from 0 W by 200 W at most, not by every second it missed, while a move toward 0 W gets all the time that passed. The limits come with the node's image, and nothing that arrives over a link changes them, so even a forged lease can't command more than they allow. `governor_core::controller` puts the two together: leases in, the battery's output out.
 
