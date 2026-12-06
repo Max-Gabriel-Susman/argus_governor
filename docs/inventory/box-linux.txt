@@ -1,0 +1,119 @@
+linux-report: 2026-12-05, kernel 6.8.0-40-generic
+
+== firmware
+	Vendor: American Megatrends Inc.
+	Version: 1.2
+	Release Date: 12/17/2018
+	BIOS Revision: 5.12
+	Manufacturer: Supermicro
+	Product Name: SYS-E100-9AP-IA
+	Version: 0123456789
+	SKU Number: To be filled by O.E.M.
+	Family: To be filled by O.E.M.
+	Manufacturer: Supermicro
+	Product Name: A2SAN-E-WOHS
+	Version: 1.02A
+booted: UEFI
+
+== memory
+	Size: 8 GB
+	Form Factor: SODIMM
+	Locator: SODIMM (1.35V Only)
+	Type: DDR3
+	Speed: 1600 MT/s
+	Manufacturer: Undefined           
+	Part Number: TIMETEC-SD3-1600              
+	Configured Memory Speed: 1600 MT/s
+	Configured Voltage: 1.35 V
+MemTotal:        7944396 kB
+memory: 8010 MiB of System RAM and 4 MiB of ACPI memory, RAM ends at 0x280000000, 27 map entries
+(Linux merges neighboring entries of the same type, so it lists fewer than the UEFI map)
+
+== cpu
+microcode: 0x48
+flags: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 ds_cpl vmx est tm2 ssse3 sdbg cx16 xtpr pdcm sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave rdrand lahf_lm 3dnowprefetch cpuid_fault cat_l2 ibrs ibpb stibp tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust smep erms mpx rdt_a rdseed smap clflushopt intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves dtherm ida arat pln pts vnmi md_clear arch_capabilities
+
+== tsc
+tsc: Detected 1593.600 MHz processor
+clocksource: Switched to clocksource tsc-early
+clocksource: Switched to clocksource tsc
+current clocksource: tsc
+
+== acpi
+tables: APIC BGRT DBG2 DBGP DSDT FACP FACS FIDT FPDT HPET LPIT MCFG NPKT PRAM PSDS SSDT1 SSDT2 SSDT3 SSDT4 SSDT5 SSDT6 SSDT7 TPM2 UEFI WDAT
+
+== serial ports
+00:01: ttyS0 at I/O 0x3f8 (irq = 4, base_baud = 115200) is a 16550A
+00:02: ttyS1 at I/O 0x2f8 (irq = 3, base_baud = 115200) is a 16550A
+00:03: ttyS2 at I/O 0x3e8 (irq = 7, base_baud = 115200) is a 16550A
+00:04: ttyS3 at I/O 0x2e8 (irq = 7, base_baud = 115200) is a 16550A
+
+== pci
+00:00.0 Host bridge [0600]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series Host Bridge [8086:5af0] (rev 0b)
+00:02.0 VGA compatible controller [0300]: Intel Corporation HD Graphics 500 [8086:5a85] (rev 0b)
+00:0e.0 Audio device [0403]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series Audio Cluster [8086:5a98] (rev 0b)
+00:0f.0 Communication controller [0780]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series Trusted Execution Engine [8086:5a9a] (rev 0b)
+00:12.0 SATA controller [0106]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series SATA AHCI Controller [8086:5ae3] (rev 0b)
+00:13.0 PCI bridge [0604]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series PCI Express Port A #1 [8086:5ad8] (rev fb)
+00:13.1 PCI bridge [0604]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series PCI Express Port A #2 [8086:5ad9] (rev fb)
+00:13.2 PCI bridge [0604]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series PCI Express Port A #3 [8086:5ada] (rev fb)
+00:13.3 PCI bridge [0604]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series PCI Express Port A #4 [8086:5adb] (rev fb)
+00:14.0 PCI bridge [0604]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series PCI Express Port B #1 [8086:5ad6] (rev fb)
+00:15.0 USB controller [0c03]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series USB xHCI [8086:5aa8] (rev 0b)
+00:19.0 Signal processing controller [1180]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series SPI Controller #1 [8086:5ac2] (rev 0b)
+00:19.1 Signal processing controller [1180]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series SPI Controller #2 [8086:5ac4] (rev 0b)
+00:19.2 Signal processing controller [1180]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series SPI Controller #3 [8086:5ac6] (rev 0b)
+00:1f.0 ISA bridge [0601]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series Low Pin Count Interface [8086:5ae8] (rev 0b)
+00:1f.1 SMBus [0c05]: Intel Corporation Celeron N3350/Pentium N4200/Atom E3900 Series SMBus Controller [8086:5ad4] (rev 0b)
+02:00.0 Ethernet controller [0200]: Intel Corporation I210 Gigabit Network Connection [8086:1533] (rev 03)
+03:00.0 Ethernet controller [0200]: Intel Corporation I210 Gigabit Network Connection [8086:1533] (rev 03)
+
+== network
+eno1: driver igb, down, -1 Mb/s
+eno2: driver igb, down, -1 Mb/s
+
+== usb
+Bus 002 Device 001: ID 1d6b:0003 Linux Foundation 3.0 root hub
+Bus 001 Device 004: ID 9129:1583 General USB Flash Disk
+Bus 001 Device 006: ID 1532:0a24 Razer USA, Ltd Razer BlackWidow V3 Tenkeyless
+Bus 001 Device 003: ID 154b:1006 PNY USB 3.2.1 FD
+Bus 001 Device 005: ID 046d:c542 Logitech, Inc. Wireless Receiver
+Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+/:  Bus 02.Port 1: Dev 1, Class=root_hub, Driver=xhci_hcd/7p, 5000M
+/:  Bus 01.Port 1: Dev 1, Class=root_hub, Driver=xhci_hcd/8p, 480M
+    |__ Port 3: Dev 5, If 0, Class=Human Interface Device, Driver=usbhid, 12M
+    |__ Port 4: Dev 3, If 0, Class=Mass Storage, Driver=usb-storage, 480M
+    |__ Port 5: Dev 6, If 0, Class=Human Interface Device, Driver=usbhid, 12M
+    |__ Port 5: Dev 6, If 1, Class=Human Interface Device, Driver=usbhid, 12M
+    |__ Port 5: Dev 6, If 2, Class=Human Interface Device, Driver=usbhid, 12M
+    |__ Port 5: Dev 6, If 3, Class=Human Interface Device, Driver=usbhid, 12M
+    |__ Port 6: Dev 4, If 0, Class=Mass Storage, Driver=usb-storage, 480M
+
+== tpm
+ACPI TPM2 table: start method 6, the FIFO (TIS) interface, usual for a discrete TPM
+tpm0: TPM 2
+efi: TPMFinalLog=0x79cd4000 ACPI=0x79cb8000 ACPI 2.0=0x79cb8000 SMBIOS=0x79f7d000 SMBIOS 3.0=0x79f7c000 ESRT=0x72104558 MOKvar=0x79dc0000 TPMEventLog=0x669ec018 
+ACPI: TPM2 0x0000000079CC7FC0 000034 (v04 SUPERM SMCI--MB 00000001 AMI  00000000)
+ACPI: Reserving TPM2 table memory at [mem 0x79cc7fc0-0x79cc7ff3]
+tpm_tis MSFT0101:00: 2.0 TPM (device-id 0x1A, rev-id 16)
+
+== secure boot
+SecureBoot: 0
+SetupMode: 1
+platform key: none (the firmware is in setup mode, or this isn't UEFI)
+
+== watchdog and super i/o
+
+== thermal, now
+acpitz: 33 C
+x86_pkg_temp: 35 C
+
+== the inventory's lines, as Linux sees them
+inventory:
+  cpu: GenuineIntel, family 6, model 0x5c, stepping 9: Intel(R) Atom(TM) Processor E3940 @ 1.60GHz
+  hypervisor: none
+  has: sse4.2 popcnt movbe aes sha rdrand rdseed x2apic tsc-deadline invariant-tsc
+  lacks: avx avx2 fma bmi1 bmi2 lzcnt
+  tsc: CPUID 0x15: crystal 19200000 Hz, ratio 249/3, so 1593600000 Hz
+  acpi: RSDP at 0x79cb8000
+  com ports: 0x3f8 yes, 0x2f8 yes, 0x3e8 yes, 0x2e8 yes

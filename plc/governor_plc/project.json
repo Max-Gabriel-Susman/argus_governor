@@ -20,13 +20,20 @@
         "instances": [
           {
             "name": "instance0",
-            "program": "trip",
-            "task": "task0"
+            "task": "task0",
+            "program": "trip"
           }
         ],
         "globalVariables": []
       }
     },
-    "libraries": []
+    "libraries": [],
+    "debugVariables": {
+      "pous": {
+        "trip": [
+          "reset_button"
+        ]
+      }
+    }
   }
 }

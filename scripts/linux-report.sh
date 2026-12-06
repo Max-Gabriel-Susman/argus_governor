@@ -202,15 +202,40 @@ for name in SecureBoot SetupMode; do
         echo "$name: $(od -A n -t u1 -j 4 -N 1 "$efivars/$name-$global" | xargs)"
     fi
 done
+# A key's readable strings, which include the names in its certificate, and a
+# warning if it's AMI's test key. A certificate kept as DER has its names in
+# plain text. One kept as PEM text, as this box's factory default is, is base64
+# between BEGIN and END lines, so that part is decoded first.
+show_key() {
+    local name=$1 file=$2 advice=$3 strings=""
+    if grep -a -q -e '-----BEGIN' "$file"; then
+        strings=$(tr '\r' '\n' <"$file" | sed -n '/-----BEGIN/,/-----END/{/-----/d;p}' |
+            base64 -d -i 2>/dev/null | grep -a -o -E '[[:print:]]{6,}')
+    fi
+    if [[ -z $strings ]]; then
+        strings=$(grep -a -o -E '[[:print:]]{6,}' "$file")
+    fi
+    echo "$name, its readable strings:"
+    grep -E '[A-Za-z]{3}' <<<"$strings" | head -n 12 | sed 's/^/  /'
+    if grep -q -i 'DO NOT TRUST' <<<"$strings"; then
+        echo "$name: an AMI test key (DO NOT TRUST), the PKfail problem: $advice"
+    fi
+}
 pk=$efivars/PK-$global
 if [[ -r $pk ]]; then
-    echo "platform key, its readable strings:"
-    grep -a -o -E '[[:print:]]{6,}' "$pk" | grep -E '[A-Za-z]{3}' | head -n 12 | sed 's/^/  /'
-    if grep -a -q -i 'DO NOT TRUST' "$pk"; then
-        echo "PK: an AMI test key (DO NOT TRUST), the PKfail problem: look for a newer BIOS"
-    fi
+    show_key "platform key" "$pk" "look for a newer BIOS"
 else
     echo "platform key: none (the firmware is in setup mode, or this isn't UEFI)"
+fi
+# The factory default, which setup enrolls when told to restore the factory
+# keys. With no platform key enrolled there's nothing else to check, but this
+# says whether restoring the defaults would bring in AMI's test key.
+pkdefault=$efivars/PKDefault-$global
+if [[ -r $pkdefault ]]; then
+    show_key "factory default platform key (PKDefault)" "$pkdefault" \
+        "don't restore the factory keys, and look for a newer BIOS"
+else
+    echo "factory default platform key (PKDefault): none"
 fi
 
 section "watchdog and super i/o"

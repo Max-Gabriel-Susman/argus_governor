@@ -26,7 +26,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 4.1 Build tool | `cargo xtask` builds the loader and an empty kernel for their own targets and lays out the ESP | Done |
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
-| H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Next |
+| H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Done: the box's [inventory](docs/inventory/box.txt) and Linux's [report](docs/inventory/box-linux.txt) from the same box agree on every line they share, but for the RSDP's address, which [depends on the boot](#hardware-inventory); what else the first boot found is under [Target hardware](#target-hardware) |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise and measures the link's [bytes per site per day](#bandwidth), steady and in a replay |
@@ -44,23 +44,37 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 5 to 7 Control on the node | The core on bare-metal Embassy with Modbus RTU to the gateway and the field (5), the kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md), with the UEFI handoff that comes first and milestone 5's RTU checklist. Nothing in it is built |
 | DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
 
-Next: the first boot on the box when it arrives. After that, site control moves from the gateway to the node, over a serial cable.
+Next: COM2's RS-485 check on the box. After that, site control moves from the gateway to the node, over a serial cable.
 
 ## Target hardware
 
-A Supermicro SYS-E100-9AP-IA, board A2SAN-E:
+A Supermicro SYS-E100-9AP-IA, board A2SAN-E (A2SAN-E-WOHS, revision 1.02A, on this box):
 
 | Part | Details |
 | --- | --- |
-| CPU | Intel Atom x5-E3940: an Apollo Lake SoC with four Goldmont cores, CPUID family 6, model 0x5C. SSE4.2, AES-NI, SHA-NI and RDRAND; no AVX, AVX2 or BMI |
-| RAM | 8 GB DDR3L in the one SO-DIMM socket (1.35 V, unbuffered, non-ECC), bought separately: the box ships without memory |
-| Storage | None needed: the node boots from a USB stick, and later over the network |
-| Serial | Four DB9 COM ports, legacy 16550s in a Nuvoton NCT6106D Super I/O. COM1 is at 0x3F8 (IRQ 4) and COM2 at 0x2F8 (IRQ 3), and either can be set to RS-232, RS-422 or RS-485 in the firmware setup. COM3 and COM4 are RS-232 only; their addresses come from the firmware (ACPI), not from constants here |
-| Ethernet | Two Intel I210-IT: igb family, with IEEE 1588 timestamping, Qav and LaunchTime |
-| Firmware | AMI UEFI with UEFI, legacy and dual boot modes, Secure Boot, PXE and serial console redirection |
-| TPM | TPM support in the firmware (TPM 1.2 or 2.0). Which device is fitted is checked on the first boot |
+| CPU | Intel Atom x5-E3940: an Apollo Lake SoC with four Goldmont cores, CPUID family 6, model 0x5C, stepping 9 on this box. SSE4.2, AES-NI, SHA-NI and RDRAND; no AVX, AVX2 or BMI. Its TSC runs at 1593.6 MHz, a 19.2 MHz crystal times 249/3 (CPUID leaf 0x15) |
+| RAM | 8 GB DDR3L in the one SO-DIMM socket (1.35 V, unbuffered, non-ECC), bought separately: the box ships without memory, and without it shows no picture at all. This one is a Timetec DDR3L-1600, running at 1600 MT/s |
+| Storage | None for the node, which boots from a USB stick, and later over the network. An M.2 SATA SSD holds Ubuntu 22.04, so the box can also run the gateway itself, with the node as a KVM guest beside it |
+| Serial | Four DB9 COM ports, legacy 16550s in a Nuvoton NCT6106D Super I/O. COM1 is at 0x3F8 (IRQ 4) and COM2 at 0x2F8 (IRQ 3), and either can be set to RS-232, RS-422 or RS-485 in the firmware setup. COM3 and COM4 are RS-232 only; their addresses come from the firmware (ACPI), not from constants here. On this box the firmware puts them at 0x3E8 and 0x2E8, both on IRQ 7. The panel's labels run the other way: see [The COM ports' labels](#the-com-ports-labels) |
+| Ethernet | Two Intel I210-IT: igb family, with IEEE 1588 timestamping, Qav and LaunchTime. Linux names them eno1, the left jack, and eno2, the right |
+| Firmware | AMI UEFI with UEFI, legacy and dual boot modes, Secure Boot, PXE and serial console redirection. This box came with BIOS 1.2 of Dec 17, 2018; Supermicro's latest for the board is 2.0, which fixes LogoFAIL (CVE-2023-39538 and CVE-2023-39539). BIOS 1.2 loads microcode revision 0x32, and Ubuntu loads 0x48 over it, so the node, which loads none, runs an older revision than Linux does. Secure Boot is in setup mode, with no platform key enrolled, and the factory default that setup enrolls when told to restore the factory keys is Supermicro's own `Super Micro Corporation ApolloLake Platform Key`, not AMI's test key |
+| TPM | A discrete Infineon SLB9665, a TPM 2.0 on the FIFO (TIS) interface: the ACPI TPM2 table gives start method 6, and Linux's tpm_tis driver reads device ID 0x1A. Setup reports its firmware as 5.51, which has the ROCA flaw (CVE-2017-15361): an RSA key the TPM generates can be factored from its public half. Firmware 5.62 and later fix it, and Supermicro publishes an update package for the SLB9665; until the TPM is updated, nothing generates RSA keys on it |
+| Power | A 12 V, 60 W adapter into a 2-pin terminal block. The spec page lists 9 to 36 V DC in, but the manual gives 12 VDC (MNL-1985 p. 22), so the box stays on its own adapter |
 
-The console is a USB-to-RS-232 adapter (FTDI) and a DB9 null-modem cable from the dev box to COM1, at 115200 8N1. COM1 is the same kind of 16550, at the same port, as QEMU's, so the serial code is the same on both.
+The console is a USB-to-RS-232 adapter (FTDI) and a DB9 null-modem cable from the dev box to COM1, the connector labeled COM4, at 115200 8N1. On the dev box the adapter goes by its `/dev/serial/by-id/` name, which carries its serial number, rather than a `/dev/ttyUSB` number, which follows plug order. COM1 is the same kind of 16550, at the same port, as QEMU's, so the serial code is the same on both.
+
+### The COM ports' labels
+
+Here COM1 to COM4 name the ports by address, in the order the firmware setup and Linux (ttyS0 to ttyS3) number them. The labels on the box's panel run the other way, as the first boot found by passing bytes both ways through each connector:
+
+| Port | Address | IRQ | Linux | Panel label |
+| --- | --- | --- | --- | --- |
+| COM1 | 0x3F8 | 4 | ttyS0 | COM4 |
+| COM2 | 0x2F8 | 3 | ttyS1 | COM3 |
+| COM3 | 0x3E8 | 7 | ttyS2 | COM2 |
+| COM4 | 0x2E8 | 7 | ttyS3 | COM1 |
+
+So the console is on the connector labeled COM4, and COM2's RS-485 should be on the one labeled COM3. The RS-485 check confirms which connector the setting reaches before milestone 5 relies on it.
 
 ## Layout
 
@@ -186,6 +200,8 @@ argus_governor/
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
 │   ├── inventory/
+│   │   ├── box-linux.txt       what Linux reported on the box, from a live session
+│   │   ├── box.txt             the box's inventory, from its first boot
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   ├── ota.md                  over-the-air updates: the specification, planned
 │   ├── references.md           public specifications and documents the code follows
@@ -890,28 +906,30 @@ It's a bench demonstration on replayed macaque data, not a medical or assistive 
 
 After the bare-metal greeting, the loader prints what the machine says about itself, one subject per line, so the box's first boot can be compared line by line with a run in QEMU. The code is in `governor_platform::inventory`, where the kernel can use it too.
 
-| Line | Comes from | In QEMU | On the box, expected |
+| Line | Comes from | In QEMU | On the box |
 | --- | --- | --- | --- |
-| `cpu` | CPUID leaves 0, 1 and 0x80000002 to 0x80000004 | `GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)` | `GenuineIntel, family 6, model 0x5c`, then `Intel(R) Atom(TM) Processor E3940 @ 1.60GHz` |
+| `cpu` | CPUID leaves 0, 1 and 0x80000002 to 0x80000004 | `GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)` | `GenuineIntel, family 6, model 0x5c, stepping 9: Intel(R) Atom(TM) Processor E3940 @ 1.60GHz` |
 | `hypervisor` | CPUID leaf 0x40000000, when leaf 1 says there is one | `KVMKVMKVM` under KVM, `TCGTCGTCGTCG` under TCG | `none` |
-| `has`, `lacks` | CPUID leaves 1, 7, 0x80000001 and 0x80000007 | the model's flags, minus what the accelerator can't provide | `sse4.2 popcnt movbe aes sha rdrand rdseed x2apic tsc-deadline invariant-tsc`, and none of the others |
-| `tsc` | CPUID leaf 0x15 | all zeros under TCG | a 19.2 MHz crystal, and the TSC at the 1.6 GHz base clock |
-| `memory` | the memory map ExitBootServices returns | 8191 MiB of RAM, ending at 0x280000000 | close to 8 GiB, part of it above 4 GiB |
-| `acpi` | the UEFI configuration table | the RSDP's address | the RSDP's address |
-| `com ports` | the scratch register test at 0x3F8, 0x2F8, 0x3E8 and 0x2E8 | `0x3f8` only | `0x3f8` and `0x2f8`, plus `0x3e8` and `0x2e8` if the firmware put COM3 and COM4 there |
+| `has`, `lacks` | CPUID leaves 1, 7, 0x80000001 and 0x80000007 | the model's flags, minus what the accelerator can't provide | `sse4.2 popcnt movbe aes sha rdrand rdseed x2apic tsc-deadline invariant-tsc`; it lacks `avx avx2 fma bmi1 bmi2 lzcnt` |
+| `tsc` | CPUID leaf 0x15 | all zeros under TCG | `CPUID 0x15: crystal 19200000 Hz, ratio 249/3, so 1593600000 Hz`, the 1593.6 MHz Linux detects too |
+| `memory` | the memory map ExitBootServices returns | 8191 MiB of RAM, ending at 0x280000000 | `8018 MiB of RAM, 8014 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 38 map entries`: the same top of RAM as QEMU's |
+| `acpi` | the UEFI configuration table | the RSDP's address | `RSDP at 0x79cb6000`, which depends on the boot (below) |
+| `com ports` | the scratch register test at 0x3F8, 0x2F8, 0x3E8 and 0x2E8 | `0x3f8` only | all four: `0x3f8 yes, 0x2f8 yes, 0x3e8 yes, 0x2e8 yes` |
 
 Under TCG, QEMU drops the model's tsc-deadline and x2apic flags, and QEMU 6.2 also sha and rdseed. Under KVM, a flag is missing only if KVM can't provide it on your CPU, and QEMU warns about that at startup. With this model, neither accelerator reports an invariant TSC.
 
+On the box, Linux reads the same values as the loader on every line they share ([docs/inventory/box-linux.txt](docs/inventory/box-linux.txt), from an Ubuntu 22.04 live session), except the RSDP's address, which depends on the boot. The live session, started with both sticks plugged in, found the RSDP at 0x79cb8000. Ubuntu on the box's SSD, started with the same devices as the loader's run, found it at 0x79cb6000, where the loader did. Linux sorts memory its own way, 8010 MiB of System RAM and 4 MiB of ACPI memory, but RAM ends at 0x280000000 for it too.
+
 Free memory includes what boot services used, the firmware's stack among it, which the loader still runs on. The scratch register test reads and writes only register 7 of each UART, which no driver uses, so COM1 keeps working while the loader prints through it.
 
-`scripts/inventory.sh` takes the inventory out of a console log, without the firmware's terminal escape sequences, so two runs compare with diff. `docs/inventory/qemu-tcg.txt` is the inventory under TCG with Ubuntu 22.04's QEMU 6.2, to compare the box's with. `scripts/linux-report.sh` prints what Linux sees on the same machine; its `cpu`, `hypervisor`, `has`, `lacks`, `tsc`, `acpi` and `com ports` lines use the inventory's format, so the loader and Linux can be checked against each other line by line.
+`scripts/inventory.sh` takes the inventory out of a console log, without the firmware's terminal escape sequences, so two runs compare with diff. `docs/inventory/qemu-tcg.txt` is the inventory under TCG with Ubuntu 22.04's QEMU 6.2, to compare the box's with, and `docs/inventory/box.txt` is the box's own, from its first boot. `scripts/linux-report.sh` prints what Linux sees on the same machine; its `cpu`, `hypervisor`, `has`, `lacks`, `tsc`, `acpi` and `com ports` lines use the inventory's format, so the loader and Linux can be checked against each other line by line. `docs/inventory/box-linux.txt` is its report from the box.
 
 ## On the box
 
 Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 
 1. In setup, confirm the CPU is an Atom x5-E3940 and 8 GB is detected, and write down the BIOS version and what setup reports about the TPM.
-2. Set: boot mode UEFI; Secure Boot off, for development; console redirection on COM1 at 115200 8N1; COM1 in RS-232 mode at 3F8h/IRQ4; the watchdog off.
+2. Set: boot mode UEFI; Secure Boot off, for development; console redirection on COM1, the connector labeled COM4, at 115200 8N1; COM1 in RS-232 mode at 3F8h/IRQ4; the watchdog off.
 3. Build the hardware image and copy it to a USB stick that is already FAT32-formatted and mounted, with `scripts/linux-report.sh` beside it for step 6. Nothing in this repo formats a stick or writes to a block device.
 
    ```bash
@@ -921,10 +939,10 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
    sync
    ```
 
-4. Open the console on the dev box, with a log: `picocom -b 115200 --logfile box-console.log /dev/ttyUSB0`. picocom adds to a log that already exists, so give each boot a new one. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
-5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh box-console.log | diff docs/inventory/qemu-tcg.txt -`.
+4. With the null-modem cable in the connector labeled COM4, open the console on the dev box, with a log. The adapter's name is in `ls /dev/serial/by-id/`, something like `usb-FTDI_FT232R_USB_UART_<serial>-if00-port0`: `picocom -b 115200 --logfile box-console.log /dev/serial/by-id/<adapter>`. picocom adds to a log that already exists, so give each boot a new one. It doesn't echo what you type, and Ctrl-A then Ctrl-X quits it. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
+5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh box-console.log | diff docs/inventory/qemu-tcg.txt -`, or with the first boot's: `scripts/inventory.sh box-console.log | diff docs/inventory/box.txt -`, where only the memory line and the RSDP's address may differ, with what's plugged in.
 6. For Linux's view of the same machine, boot an Ubuntu 22.04 live session from another stick, with the hardware image's stick plugged in too, and run the script step 3 put on it: `sudo bash /media/ubuntu/<stick>/linux-report.sh | tee /media/ubuntu/<stick>/linux-report.txt`.
-7. Plug a cable into each I210 port and check for link.
+7. Plug a cable into each I210 port and check for link. Linux calls the left jack eno1 and the right one eno2.
 
 ## How it boots
 
@@ -960,7 +978,7 @@ Version 2 turns off MPX and MONITOR, which KVM hosts rarely provide, so KVM runs
 
 KVM and TCG check different things:
 
-- **KVM**, the default, runs guest code on the host CPU. The guest sees the model's CPUID, but an instruction the model lacks still runs if the host has it. A stray BMI or AVX instruction passes under KVM on a modern host, then faults with #UD on the box.
+- **KVM**, the default, runs guest code on the host CPU. The guest sees the model's CPUID, but an instruction the model lacks still runs if the host has it. A stray BMI or AVX instruction passes under KVM on a modern host, then faults with #UD on the box. With the box itself as the host, it faults under KVM too, since the Atom has neither.
 - **TCG**, with `--tcg`, decodes every instruction itself and raises #UD for extensions the model lacks. It's slower, but it's the run that says whether code will run on Goldmont, so use it before trusting a change on the box.
 
 TCG also can't emulate a few of the model's features and drops them: TSC-deadline mode, x2APIC, XSAVEC and some speculation-control bits in both versions, plus SHA-NI and RDSEED in 22.04's QEMU 6.2. The script adds `check=off` under TCG, so QEMU doesn't print one warning per feature per core.
@@ -974,7 +992,7 @@ Both targets compile for baseline x86-64 with soft float: `x86_64-unknown-uefi` 
 - Build for baseline x86-64, or Goldmont at most, and run `cargo xtask run --tcg` before trusting a change on the box.
 - After ExitBootServices, program every device in use from scratch. Don't rely on the state the firmware left, its serial console redirection included. The 16550 driver already works this way.
 - Before the loader waits for anything inside boot services, a key press for example, call `SetWatchdogTimer(0)`. UEFI arms a five-minute watchdog before it starts a boot option, and resets the machine when it fires. The loader doesn't wait anywhere yet.
-- Take the addresses of COM3 and COM4 from the firmware (ACPI). Only COM1 at 0x3F8 and COM2 at 0x2F8 are fixed.
+- Take the addresses of COM3 and COM4 from the firmware (ACPI). Only COM1 at 0x3F8 and COM2 at 0x2F8 are fixed. On the box COM3 and COM4 share IRQ 7, so an interrupt handler there has to check both.
 - Once code touches memory-mapped devices (the local APIC, the I/O APIC, the HPET, PCIe configuration space, the I210s, the TPM), stop relying on the firmware's page tables. Build an identity map covering RAM and those regions, with the devices mapped uncached. OVMF and the box's AMI firmware lay memory out differently, and code that only works with OVMF's layout will fault on the box.
 
 ## Troubleshooting
@@ -1043,7 +1061,13 @@ If `/dev/kvm` exists, run `sudo usermod -aG kvm "$USER"`, log out and back in, a
 The host CPU lacks one of the model's features, SHA-NI on older Intel CPUs for example, and QEMU drops it under KVM. That's harmless here: the code uses none of them, and `--tcg` is the strict test anyway.
 
 **On the box: nothing on the serial terminal**
-Check that the cable is a null-modem one, that the adapter is `/dev/ttyUSB0` (`ls /dev/ttyUSB*`), that the terminal is at 115200 8N1, and that setup has console redirection on COM1 and COM1 in RS-232 mode.
+Check that the cable is in the connector labeled COM4, which is COM1 ([the labels](#the-com-ports-labels)), that it's a null-modem cable, that picocom is on the adapter's `/dev/serial/by-id/` name, that the terminal is at 115200 8N1, and that setup has console redirection on COM1 and COM1 in RS-232 mode. picocom doesn't echo what you type, so a quiet terminal may still be working.
+
+**On the box: picocom won't open the port**
+Another picocom still has it open, often one in another terminal. Quit that one with Ctrl-A then Ctrl-X, or run `pkill picocom`, and start again.
+
+**On the box: the boot ends at a `Shell>` prompt**
+The firmware started its built-in UEFI shell instead of the stick. Type `map -r` to list the drives, then the stick's name, such as `fs0:`, and then `\EFI\BOOT\BOOTX64.EFI` to start its loader.
 
 ## Later
 
@@ -1053,7 +1077,7 @@ Check that the cable is a null-modem one, that the adapter is `/dev/ttyUSB0` (`l
 - The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE. Then `cargo xtask usb` and `cargo xtask console`, and PXE from the dev box over a direct cable to one I210 port.
 - A time driver on the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET, wake-ups through the local APIC timer, and both 8259 PICs masked.
 - An I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later) or `e1000e` on older QEMU.
-- RS-485 on COM2, and the TPM, once the first boot shows which one is fitted, through the firmware's EFI_TCG2 protocol first.
+- RS-485 on COM2, and the TPM, an SLB9665 TPM 2.0, through the firmware's EFI_TCG2 protocol first, after its firmware update.
 
 ## Provenance
 
