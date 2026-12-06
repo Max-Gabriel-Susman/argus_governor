@@ -4,13 +4,15 @@
 #
 #     scripts/plc-check.sh [compile]      the compiled program, here
 #     scripts/plc-check.sh bench [ARGS]   the program on the Opta, over Modbus
+#     scripts/plc-check.sh standin [ARGS] the compiled program behind Modbus
 #
 # compile, the default, and what scripts/ci.sh runs: runs the bench tool's
 # tests against a simulated Opta (plc/test_bench.py), then checks the
 # project's files and compiles the program to C++ with STruC++ the way the
 # editor does (plc/compile.mjs), builds that C++ with plc/harness.cpp into
 # a shared library, and drives it through every row of its state table on
-# a stepped clock (plc/check_trip.py). It installs, under target/plc/ and
+# a stepped clock (plc/check_trip.py), then checks the PLC stand-in on that
+# library (plc/check_standin.py). It installs, under target/plc/ and
 # once: STruC++ 0.8.1 from its release, checked against the SHA-256 below,
 # and the packages plc/package-lock.json pins, with npm ci, which checks
 # each against the lock's hash. It needs Node.js 22 or later; without it on
@@ -27,13 +29,19 @@
 # bench --probe-coil-2 does none of that: with the field fuse open, it
 # writes coil 2 (relay 3, the Opta's O3) on once, reads it back, and says
 # whether the Opta refused the write, kept it, or the program cleared it.
+# bench --rtu DEVICE talks Modbus RTU on the Opta's RS-485 port instead,
+# through a USB adapter.
+#
+# standin: plc/standin.py, the compiled program from the last compile,
+# scanned on the real clock behind Modbus TCP and RTU, with a simulated
+# panel, for the drills; ARGS are passed on (--help lists them).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode="${1:-compile}"
 case "$mode" in
 -h | --help)
-    sed -n '2,29p' "$0" | sed -E 's/^# ?//'
+    sed -n '2,37p' "$0" | sed -E 's/^# ?//'
     exit 0
     ;;
 compile) ;;
@@ -45,8 +53,16 @@ bench)
     fi
     exec "$python" -I plc/bench.py "$@"
     ;;
+standin)
+    shift
+    python=python3
+    if [[ -x .venv/bin/python ]]; then
+        python=.venv/bin/python
+    fi
+    exec "$python" -I plc/standin.py --lib "${CARGO_TARGET_DIR:-target}/plc/build/libtrip.so" "$@"
+    ;;
 *)
-    echo "plc-check: say compile or bench, not '$1' (--help says more)" >&2
+    echo "plc-check: say compile, bench or standin, not '$1' (--help says more)" >&2
     exit 2
     ;;
 esac
@@ -170,3 +186,5 @@ echo "plc-check: built with g++ $(g++ -dumpfullversion) against STruC++ $strucpp
 
 echo "plc-check: the state table on the compiled program"
 "$python" -I plc/check_trip.py --compiled "$build/libtrip.so"
+echo "plc-check: the PLC stand-in on the compiled program"
+"$python" -I plc/check_standin.py --compiled "$build/libtrip.so"

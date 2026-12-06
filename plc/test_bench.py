@@ -132,6 +132,17 @@ class Bench(unittest.TestCase):
         self.assertEqual(opta.writes, [])
         self.assertEqual(opta.coil_writes, [])
 
+    def test_it_names_the_transport_it_talks(self):
+        self.assertEqual(bench.describe_transport(bench.parse_args([])), 'Modbus TCP at 10.98.0.10:502, unit 1')
+        self.assertEqual(bench.describe_transport(bench.parse_args(['--rtu', '/dev/ttyUSB0', '--parity', 'E'])),
+                         'Modbus RTU on /dev/ttyUSB0 at 19200 8E1, unit 1')
+        self.assertEqual(bench.describe_transport(bench.parse_args(['--rtu-tcp', '127.0.0.1:1503'])),
+                         'Modbus RTU framed on TCP at 127.0.0.1:1503, unit 1')
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.parse_args(['--rtu', '/dev/ttyUSB0', '--rtu-tcp', '127.0.0.1:1503'])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.parse_args(['--rtu-tcp', 'nowhere'])
+
     def test_the_map_it_checks_is_the_one_the_projects_modbus_server_publishes(self):
         with open(os.path.join(HERE, 'governor_plc', 'devices', 'servers', 'modbus.json')) as f:
             mapping = json.load(f)['modbusSlaveConfig']['bufferMapping']

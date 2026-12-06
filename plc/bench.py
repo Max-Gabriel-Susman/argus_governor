@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""The bench check for the PLC's trip on the Arduino Opta, over Modbus TCP.
+"""The bench check for the PLC's trip on the Arduino Opta, over Modbus TCP
+or Modbus RTU.
 
     .venv/bin/python plc/bench.py [--host 10.98.0.10] [--port 502] [--unit 1]
+    .venv/bin/python plc/bench.py --rtu /dev/ttyUSB0 [--baud 19200] [--parity N]
+
+The first talks Modbus TCP to the Opta on the field network; the second
+Modbus RTU on its RS-485 port, through a USB adapter on the workstation
+(--rtu-tcp HOST:PORT talks RTU framed on a TCP stream instead, which is
+how plc/standin.py serves it to a QEMU guest's COM port). Each check below
+works the same way on either.
 
 scripts/plc-check.sh bench runs it. By default it does three things, in order:
 
@@ -47,8 +55,9 @@ after the write, and says which of three things happened:
   holding it off. The probe doesn't switch it back, since it writes once.
 
 It exits 0 for refused or cleared and 1 for kept, or when an answer is
-missing and it can't tell. Needs pymodbus, as pinned in
-sim/battery/requirements.txt and installed in .venv/ by scripts/ci.sh.
+missing and it can't tell. Needs pymodbus, and pyserial for --rtu, as
+pinned in sim/battery/requirements.txt and installed in .venv/ by
+scripts/ci.sh.
 """
 
 import argparse
@@ -277,13 +286,61 @@ def run(bench, duration, stdin):
                     bench.toggle()
 
 
+def parse_host_port(text):
+    host, sep, port = text.rpartition(':')
+    if not sep or not port.isdigit() or not 0 < int(port) < 65536:
+        raise argparse.ArgumentTypeError(f'{text!r} is not HOST:PORT')
+    return host.strip('[]'), int(port)
+
+
+def add_transport_args(p):
+    """The options that pick the transport, shared with plc/soak.py."""
+    p.add_argument('--host', default='10.98.0.10', help='the Opta, for Modbus TCP (default 10.98.0.10)')
+    p.add_argument('--port', type=int, default=502, help='Modbus TCP port (default 502)')
+    p.add_argument('--rtu', metavar='DEVICE', help='talk Modbus RTU on this serial device instead (needs pyserial)')
+    p.add_argument('--rtu-tcp', type=parse_host_port, metavar='HOST:PORT',
+                   help='talk Modbus RTU framed on a TCP stream instead')
+    p.add_argument('--baud', type=int, default=19200, help='the serial line\'s speed, for --rtu (default 19200)')
+    p.add_argument('--parity', choices='NEO', default='N', help='its parity (default N)')
+    p.add_argument('--stop-bits', type=int, choices=(1, 2), default=1, help='its stop bits (default 1)')
+    p.add_argument('--unit', type=int, default=1, help='unit id (default 1)')
+
+
+def endpoint(args):
+    """Where the transport `args` picks connects: HOST:PORT or the device."""
+    if args.rtu:
+        return args.rtu
+    host, port = args.rtu_tcp or (args.host, args.port)
+    return f'{host}:{port}'
+
+
+def describe_transport(args):
+    if args.rtu:
+        return f'Modbus RTU on {args.rtu} at {args.baud} 8{args.parity}{args.stop_bits}, unit {args.unit}'
+    if args.rtu_tcp:
+        return f'Modbus RTU framed on TCP at {args.rtu_tcp[0]}:{args.rtu_tcp[1]}, unit {args.unit}'
+    return f'Modbus TCP at {args.host}:{args.port}, unit {args.unit}'
+
+
+def make_client(args, timeout=1):
+    """A pymodbus client for the transport `args` picks, not yet connected."""
+    from pymodbus.client import ModbusSerialClient, ModbusTcpClient
+    from pymodbus.framer import FramerType
+
+    if args.rtu:
+        return ModbusSerialClient(args.rtu, framer=FramerType.RTU, baudrate=args.baud, bytesize=8,
+                                  parity=args.parity, stopbits=args.stop_bits, timeout=timeout, retries=0)
+    if args.rtu_tcp:
+        return ModbusTcpClient(args.rtu_tcp[0], port=args.rtu_tcp[1], framer=FramerType.RTU, timeout=timeout,
+                               retries=0)
+    return ModbusTcpClient(args.host, port=args.port, timeout=timeout, retries=0)
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(
         description='Check the Opta\'s register map, write the heartbeat and watch the trip.',
         epilog='Readings show order, not timing. See the module docstring for more.')
-    p.add_argument('--host', default='10.98.0.10', help='the Opta (default 10.98.0.10)')
-    p.add_argument('--port', type=int, default=502, help='Modbus TCP port (default 502)')
-    p.add_argument('--unit', type=int, default=1, help='unit id (default 1)')
+    add_transport_args(p)
     p.add_argument('--log-dir', default=os.path.join(ROOT, 'target', 'plc-bench'),
                    help='where the log goes (default target/plc-bench/)')
     p.add_argument('--duration', type=float, help='stop after this many seconds')
@@ -292,6 +349,8 @@ def parse_args(argv):
                    help='instead of the rest, write coil 2 (relay 3, O3) on once, read it back and say whether '
                         'the write was refused, kept or cleared by the program; only with the field fuse open')
     args = p.parse_args(argv)
+    if args.rtu and args.rtu_tcp:
+        p.error('say --rtu or --rtu-tcp, not both')
     if args.probe_coil_2 and (args.map_only or args.duration is not None):
         p.error('--probe-coil-2 runs on its own, without --map-only or --duration')
     return args
@@ -299,7 +358,6 @@ def parse_args(argv):
 
 def main(argv=None, stdin=sys.stdin):
     args = parse_args(argv)
-    from pymodbus.client import ModbusTcpClient
 
     # pymodbus logs its own retries and traffic; this tool says what matters.
     logging.getLogger('pymodbus').setLevel(logging.CRITICAL)
@@ -309,11 +367,11 @@ def main(argv=None, stdin=sys.stdin):
     path = os.path.join(args.log_dir, name)
     with open(path, 'a', encoding='utf-8') as log:
         out = Out(log)
-        out(f'bench: {args.host}:{args.port}, unit {args.unit}; logging to {path}')
+        out(f'bench: {describe_transport(args)}; logging to {path}')
         out(f'bench: {NOTE}')
-        client = ModbusTcpClient(args.host, port=args.port, timeout=1, retries=0)
+        client = make_client(args)
         if not client.connect():
-            out(f'bench: no connection to {args.host}:{args.port}')
+            out(f'bench: no connection to {endpoint(args)}')
             return 1
         try:
             if args.probe_coil_2:
