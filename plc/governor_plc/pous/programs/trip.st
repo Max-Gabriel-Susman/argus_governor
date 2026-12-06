@@ -34,7 +34,7 @@ PROGRAM trip
     heartbeat : INT AT %MW0; (* holding register 0: the node's counter; any change is a beat *)
     current : INT AT %MW8; (* holding register 8: the measured current, tenths of an amp, signed (simulated) *)
     current_count : INT AT %MW9; (* holding register 9: bumped with every write of the current *)
-    reset_button : BOOL AT %IX0.0; (* the USER button, TRUE while pressed *)
+    reset_button : BOOL AT %IX0.0; (* the USER button: TRUE at rest, FALSE while held *)
     feedback_contact : BOOL AT %IX0.1; (* input I1, the contactor's feedback contact, TRUE while closed *)
     relay1 : BOOL AT %QX0.0; (* relay 1, the contactor *)
     relay2 : BOOL AT %QX0.1; (* relay 2, the enable *)
@@ -71,9 +71,11 @@ PROGRAM trip
     stop_limit : TON; (* STOPPING for 2 s *)
   END_VAR
 
-(* The inputs. *)
+(* The inputs. The Opta's USER button reads TRUE at rest and FALSE while
+   held (checked in the editor's debugger on the board), so it is inverted
+   here: a press is the input going FALSE. *)
 feedback := feedback_contact;
-reset_pressed := reset_button;
+reset_pressed := NOT reset_button;
 reset_edge := reset_pressed AND NOT reset_prev;
 reset_prev := reset_pressed;
 

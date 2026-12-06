@@ -19,6 +19,11 @@ checks that the relays are the state's one pattern and that the board's
 unused outputs, %QX0.2 to %QX0.7, are off. The registers are
 docs/register-map.md's ("The PLC's trip").
 
+The button's bit is TRUE at rest and FALSE while held, as the Opta's USER
+button reads. Each scenario starts with it written released before the
+first scan, as the board reads its inputs before every scan, the first
+included; left as the power-up leaves it, FALSE, it would read held.
+
 Timings are checked in a window, from the nominal value to two scans
 after it.
 
@@ -48,6 +53,11 @@ OUTPUT_RELAYS = ("%QX0.0", "%QX0.1")
 # The board's outputs the trip doesn't use, which it holds off every scan.
 OUTPUTS_HELD = {"%QX0.2": "relay 3", "%QX0.3": "relay 4", "%QX0.4": "LED 1",
                 "%QX0.5": "LED 2", "%QX0.6": "LED 3", "%QX0.7": "LED 4"}
+
+# The Opta's USER button, %IX0.0, reads TRUE at rest and FALSE while held
+# (checked on the board in the editor's debugger), and the program inverts
+# it; the panel here writes it the same way.
+RELEASED, HELD = 1, 0
 
 # The project's one task, as docs/register-map.md gives it.
 SCAN_MS = 10
@@ -173,6 +183,7 @@ class Run:
         self.count = 0
         self.next_feed = 0.0
         self.toggle = None  # (input, [(value, ms), ...], index, until)
+        self.release_reset()
 
     # The node.
     def start_beating(self):
@@ -197,12 +208,18 @@ class Run:
     def stop_feeding(self):
         self.feeding = False
 
-    # The panel.
+    # The panel. The button's bit is HELD (FALSE) while it's pressed.
+    def hold_reset(self):
+        self.plc.write("reset", HELD)
+
+    def release_reset(self):
+        self.plc.write("reset", RELEASED)
+
     def press_reset(self):
-        self.plc.write("reset", 1)
+        self.hold_reset()
         pressed = self.plc.now_ms()
         self.wait(50)
-        self.plc.write("reset", 0)
+        self.release_reset()
         return pressed
 
     def set_feedback(self, closed):
@@ -354,21 +371,26 @@ def a_reset_with_a_stale_heartbeat_starts_nothing(run):
 
 @scenario()
 def a_held_reset_starts_nothing_until_it_is_released_and_pressed_again(run):
-    run.plc.write("reset", 1)
+    run.hold_reset()
     run.wait(100)
     run.start_beating()
     run.holds(TRIPPED, 500, "the reset held while the heartbeat became healthy")
-    run.plc.write("reset", 0)
+    run.release_reset()
     run.wait(50)
     pressed = run.press_reset()
     run.until(STARTING, 0, pressed, "the reset released and pressed again")
 
 
 @scenario()
-def a_reset_held_through_power_up_is_no_press(run):
-    run.plc.write("reset", 1)
+def a_reset_held_through_power_up_is_no_press_and_letting_go_is_none_either(run):
+    run.hold_reset()
     run.start_beating()
     run.holds(TRIPPED, 500, "the reset held from power-up")
+    # Letting go takes the input from FALSE to TRUE, which mustn't count.
+    run.release_reset()
+    run.holds(TRIPPED, 300, "the reset let go after being held from power-up")
+    pressed = run.press_reset()
+    run.until(STARTING, 0, pressed, "the reset pressed after it was let go")
 
 
 @scenario()

@@ -70,7 +70,11 @@ static void discover(void)
 extern "C" {
 
 /* A power-up: the program's variables at their initial values, located
-   ones included (none has one, so 0 or FALSE), and the clock at 0. */
+   ones included (none has one, so 0 or FALSE), and the clock at 0. The
+   caller writes the inputs before the first scan, as the board reads them
+   before every scan, the first included (the glue's updateInputBuffers):
+   left at FALSE, the USER button's bit would read held, since the Opta's
+   button reads TRUE at rest. */
 void trip_power_up(void)
 {
     g_config.~Configuration_CONFIG0();
