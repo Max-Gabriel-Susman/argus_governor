@@ -176,5 +176,97 @@ class CommandLine(unittest.TestCase):
             check_fits(regmap.load(os.path.join(PROFILES, name)), Config(**settings))
 
 
+class FakePlc:
+    """The PLC's 20 holding registers on a pymodbus server, for the link."""
+
+    def __init__(self):
+        self.regs = [0] * 20
+        self.writes = []
+
+    async def action(self, function_code, start_address, address, count, registers, set_values):
+        from pymodbus.constants import ExcCodes
+
+        if function_code not in (3, 6, 16) or address + count > 20:
+            return ExcCodes.ILLEGAL_ADDRESS
+        if set_values is None:
+            registers[address - start_address:address - start_address + count] = self.regs[address:address + count]
+        else:
+            self.writes.append((address, [int(v) for v in set_values]))
+            self.regs[address:address + count] = [int(v) for v in set_values]
+        return None
+
+
+class ThePlcLink(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from pymodbus.client import AsyncModbusTcpClient
+        from pymodbus.server import ModbusTcpServer
+        from pymodbus.simulator import DataType, SimData, SimDevice
+
+        self.plc = FakePlc()
+        port = free_port()
+        sim = SimDevice(id=1, simdata=[SimData(address=0, count=32, values=0, datatype=DataType.REGISTERS)],
+                        action=self.plc.action)
+        self.server = ModbusTcpServer(sim, address=('127.0.0.1', port))
+        await self.server.serve_forever(background=True)
+        self.addAsyncCleanup(self.server.shutdown)
+        self.client = AsyncModbusTcpClient('127.0.0.1', port=port, timeout=1, retries=0)
+        self.assertTrue(await self.client.connect())
+        self.addCleanup(self.client.close)
+        profile = regmap.load(os.path.join(PROFILES, 'sunspec.json'))
+        self.device = Device(profile, Config(), 0)
+        b = self.device.battery
+        for name, value in (('enable', 1), ('wset_ena', 1), ('wset_mw', 2_000_000)):
+            b.set(name, value, 0)
+        b.beat(1, 0)
+        self.lines = []
+        self.link = battery_sim.PlcLink(self.device, self.client, 1, self.lines.append)
+
+    async def test_relay_2_enables_the_battery_and_the_current_goes_to_holding_8_with_its_counter(self):
+        self.plc.regs[16:20] = [2, 1, 1, 1]  # RUNNING, both relays closed, the feedback closed
+        for t in range(0, 1001, 100):
+            self.device.battery.beat(t + 2, t)
+            await self.link.step(t)
+        self.assertTrue(self.device.battery.plc_enable)
+        self.assertEqual(self.device.battery.output_mw, 2_000_000)
+        # 2000 W over 400 V is 5 A: 50 tenths, and the counter one up a write.
+        self.assertEqual(self.plc.regs[8:10], [50, 11])
+        self.assertEqual(self.lines[0], 'battery plc t_ms=0 plc_enable=1 contactor=closed link=ok '
+                                        'heartbeat_age_ms=0 output_w=0')
+
+    async def test_a_charging_current_is_negative(self):
+        self.device.battery.set('wset_mw', -1_000_000, 0)
+        self.plc.regs[16:20] = [2, 1, 1, 1]
+        for t in range(0, 1001, 100):
+            self.device.battery.beat(t + 2, t)
+            await self.link.step(t)
+        self.assertEqual(self.plc.regs[8], 0x10000 - 25)
+
+    async def test_relay_2_open_holds_the_battery_and_an_open_contactor_isolates_it(self):
+        self.plc.regs[16:20] = [1, 1, 0, 0]  # STARTING: relay 2 open, the feedback still open
+        await self.link.step(0)
+        self.assertFalse(self.device.battery.plc_enable)
+        self.assertTrue(self.device.battery.isolated)
+        self.assertIn('plc_enable=0 contactor=open', self.device.status(0))
+
+    async def test_a_lost_link_counts_as_the_enable_off_once_300_ms_have_gone(self):
+        self.plc.regs[16:20] = [2, 1, 1, 1]
+        await self.link.step(0)
+        await self.server.shutdown()
+        self.client.close()
+        await self.link.step(100)
+        self.assertTrue(self.device.battery.plc_enable, 'one missed read dropped the wire')
+        await self.link.step(200)
+        await self.link.step(300)
+        self.assertTrue(self.device.battery.plc_enable)
+        await self.link.step(400)
+        self.assertFalse(self.device.battery.plc_enable)
+        self.assertIn('link=stale', self.lines[-1])
+
+    def test_the_plc_may_be_anywhere(self):
+        self.assertEqual(battery_sim.parse_host_port('10.98.0.10:502'), ('10.98.0.10', 502))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            battery_sim.parse_host_port('10.98.0.10')
+
+
 if __name__ == '__main__':
     unittest.main()

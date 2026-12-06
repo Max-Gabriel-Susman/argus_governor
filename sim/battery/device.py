@@ -74,6 +74,13 @@ def check_fits(profile, config):
                 f'{shown(high, sf)}')
 
 
+def current_tenths(output_mw):
+    """The DC current the PLC's input would read, in tenths of an amp,
+    signed (positive discharging): the output over the bank's voltage,
+    held to an INT's range."""
+    return max(-32768, min(32767, divide(output_mw, BANK_V * 100)))
+
+
 def divide(n, d):
     """n over d, rounded to the nearest whole number, halves away from zero."""
     q, r = divmod(abs(n), d)
@@ -221,11 +228,14 @@ class Device:
         def ms(value):
             return 'none' if value is None else str(value)
 
-        return (f'battery t_ms={b.now_ms} output_w={to_raw(b.output_mw, 0, MILLI)} '
+        line = (f'battery t_ms={b.now_ms} output_w={to_raw(b.output_mw, 0, MILLI)} '
                 f'output_var={to_raw(b.output_mvar, 0, MILLI)} '
                 f'soc_permille={b.soc_milli_pct() // 100} '
                 f'state={STATE_NAMES[b.state()]} w_zero_age_ms={ms(b.zero_w_age_ms)} '
                 f'var_zero_age_ms={ms(b.zero_var_age_ms)} heartbeat_age_ms={age}')
+        if b.plc_enable is not None:
+            line += f' plc_enable={int(b.plc_enable)} contactor={"open" if b.isolated else "closed"}'
+        return line
 
 
 STATE_NAMES = {0: 'stopped', 1: 'running', 2: 'heartbeat_lost'}

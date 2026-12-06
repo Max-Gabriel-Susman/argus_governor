@@ -17,12 +17,18 @@ battery holds to 0 until a beat revives it, so a master that writes its
 setpoints before its heartbeat revives the battery on its current setpoint.
 That's fail-safe behavior, simulated: it needs nothing from the gateway once
 the beats stop. Until the first beat, the heartbeat counts as lost.
+
+Linked to the PLC (battery_sim.py --plc), it also has the PLC's side, as
+on a site: relay 2 is a wire to the controller's enable input, so with the
+wire off it holds 0 and ramps there as it would without the enable, and
+the contactor sits between the inverter and the bus, so with it open no
+current flows at all.
 """
 
 from dataclasses import dataclass
 
 # The state the device reports.
-STOPPED = 0       # not enabled
+STOPPED = 0       # not enabled, by the register or the PLC's wire
 RUNNING = 1       # enabled, with a live heartbeat
 HEARTBEAT_LOST = 2  # enabled, but the heartbeat has stopped changing
 
@@ -77,6 +83,12 @@ class Battery:
         self.varset_ena = 0
         self.varset_mod = VARSET_MOD_VARS
         self.enable = 0
+        # The PLC's side, when the simulator is linked to it (--plc): relay
+        # 2, the enable wire, as last read (None without a link, so the
+        # enable register alone counts), and whether the contactor's
+        # feedback reads open, which isolates the bank: no current flows.
+        self.plc_enable = None
+        self.isolated = False
         self.heartbeat = 0
         self.last_beat_ms = None
         # How long after the last beat each output reached 0, once the
@@ -114,7 +126,12 @@ class Battery:
         before_var = self.output_mvar
         self.output_mw = toward(self.output_mw, target_mw, limit)
         self.output_mvar = toward(self.output_mvar, target_mvar, limit)
-        if self.last_beat_ms is not None and not self.alive():
+        if self.isolated:
+            # The contactor is open: whatever the inverter was doing, no
+            # current flows through it, so the output is 0 at once.
+            self.output_mw = 0
+            self.output_mvar = 0
+        elif self.last_beat_ms is not None and not self.alive():
             # Without a heartbeat the step runs straight down to 0 at the
             # ramp rate, so an output that ends it at 0 got there
             # |before| / rate into it, rounded up to the millisecond it was
@@ -141,9 +158,9 @@ class Battery:
 
     def targets(self):
         """Where the output heads now: the setpoints, within the ratings and
-        what the state of charge allows, or 0 without the enable and a live
-        heartbeat."""
-        if not (self.enable == 1 and self.alive()):
+        what the state of charge allows, or 0 without the enable (and the
+        PLC's enable wire, when linked) and a live heartbeat."""
+        if not (self.enabled() and self.alive()) or self.isolated:
             return 0, 0
         w = self.wset_mw if self.wset_ena == 1 and self.wset_mod == WSET_MOD_WATTS else 0
         var = self.varset_mvar if self.varset_ena == 1 and self.varset_mod == VARSET_MOD_VARS else 0
@@ -175,6 +192,16 @@ class Battery:
             raise KeyError(name)
         setattr(self, name, value)
 
+    def plc(self, enable, isolated, now_ms):
+        """The PLC's side, as the link last read it: the enable wire on or
+        off, and the contactor open (isolated) or closed."""
+        self.advance(now_ms)
+        self.plc_enable = bool(enable)
+        self.isolated = bool(isolated)
+
+    def enabled(self):
+        return self.enable == 1 and self.plc_enable is not False
+
     # Readings.
 
     def soc_milli_pct(self):
@@ -185,7 +212,7 @@ class Battery:
         return self.energy_uj // 3_600_000
 
     def state(self):
-        if self.enable != 1:
+        if not self.enabled():
             return STOPPED
         return RUNNING if self.alive() else HEARTBEAT_LOST
 

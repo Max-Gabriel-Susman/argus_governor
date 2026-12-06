@@ -60,6 +60,53 @@ class Ramp(unittest.TestCase):
         self.assertEqual(b.output_mvar, 2_200_000)
 
 
+
+class ThePlcsSide(unittest.TestCase):
+    """Linked to the PLC: relay 2 as the enable wire, the contactor's
+    feedback as whether the bank is isolated."""
+
+    def test_without_a_link_the_enable_register_alone_counts(self):
+        b = running(w_mw=2 * KW)
+        keep_beating(b, 2000)
+        self.assertIsNone(b.plc_enable)
+        self.assertEqual(b.output_mw, 2 * KW)
+
+    def test_the_wire_off_holds_the_output_at_zero_and_reads_stopped(self):
+        b = running(w_mw=2 * KW)
+        b.plc(False, False, 0)
+        keep_beating(b, 2000)
+        self.assertEqual(b.output_mw, 0)
+        self.assertEqual(b.state(), battery.STOPPED)
+
+    def test_the_wire_dropping_ramps_the_output_down_at_the_ramp_rate(self):
+        b = running(w_mw=3 * KW)
+        b.plc(True, False, 0)
+        keep_beating(b, 2000)
+        self.assertEqual(b.output_mw, 3 * KW)
+        b.plc(False, False, 2000)
+        keep_beating(b, 2500)
+        self.assertEqual(b.output_mw, 2 * KW)
+        keep_beating(b, 3500)
+        self.assertEqual(b.output_mw, 0)
+
+    def test_an_open_contactor_stops_the_current_at_once(self):
+        b = running(w_mw=3 * KW)
+        b.plc(True, False, 0)
+        keep_beating(b, 2000)
+        b.plc(True, True, 2000)
+        keep_beating(b, 2001)
+        self.assertEqual(b.output_mw, 0)
+        self.assertEqual(b.output_mvar, 0)
+
+    def test_closing_the_contactor_again_ramps_up_from_zero(self):
+        b = running(w_mw=3 * KW)
+        b.plc(True, True, 0)
+        keep_beating(b, 1000)
+        self.assertEqual(b.output_mw, 0)
+        b.plc(True, False, 1000)
+        keep_beating(b, 1500)
+        self.assertEqual(b.output_mw, 1 * KW)
+
 class Gates(unittest.TestCase):
     def test_without_the_enable_the_output_stays_at_zero(self):
         b = running(w_mw=3 * KW)

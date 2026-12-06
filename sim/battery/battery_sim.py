@@ -29,6 +29,22 @@ var_zero_age_ms say how long after the last beat each output reached 0,
 to the millisecond, worked out from the ramp rather than from when a line
 was printed; they're none until it has, and again after a beat.
 
+With --plc HOST:PORT it plays its part on the PLC's registers too, as
+docs/register-map.md ("The PLC's trip") says, simulated: every 100 ms it
+reads holding registers 16 to 19 there (the state, relay 1, relay 2 and
+the contactor's feedback), takes relay 2 as the wire to the controller's
+enable input and the feedback as the contactor, and writes the DC current
+(the output over the bank's 400 V, in tenths of an amp, positive
+discharging) to holding register 8 with its counter, one up each write,
+in 9. It fails the way the wire would: a read that fails, or none that
+worked for 300 ms, counts as the enable off. Each change prints a line:
+
+    battery plc t_ms=12340 plc_enable=0 contactor=closed link=ok
+        heartbeat_age_ms=1010 output_w=2980
+
+(one line). The PLC may be anywhere: the Opta on the field network, or
+plc/standin.py on loopback.
+
 It listens only on a loopback address, and runs until stopped with Ctrl-C
 or SIGTERM.
 
@@ -50,7 +66,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import battery  # noqa: E402
 import regmap  # noqa: E402
-from device import Device, check_fits  # noqa: E402
+from device import Device, check_fits, current_tenths  # noqa: E402
 
 # The function codes for holding registers: read (3), write one (6) and
 # write several (16). The map is all holding registers, as SunSpec's is.
@@ -72,6 +88,14 @@ def parse_listen(text):
     if not 0 <= port <= 65535:
         raise argparse.ArgumentTypeError(f'port {port} is out of range')
     return host, port
+
+
+def parse_host_port(text):
+    """`HOST:PORT`, any host: the PLC needn't be on loopback."""
+    host, sep, port = text.rpartition(':')
+    if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise argparse.ArgumentTypeError(f'{text!r} is not HOST:PORT')
+    return host.strip('[]'), int(port)
 
 
 def monotonic_ms():
@@ -98,6 +122,90 @@ def make_action(device, clock):
     return action
 
 
+# The PLC's registers, as docs/register-map.md gives them.
+PLC_CURRENT = 8
+PLC_STATE_BLOCK = 16  # the state, relay 1, relay 2, the feedback
+PLC_PERIOD_MS = 100
+PLC_STALE_MS = 300
+
+
+class PlcLink:
+    """The simulator's side of the PLC: one step every PLC_PERIOD_MS. Reads
+    the state block, applies relay 2 and the feedback to the battery, and
+    writes the current and its counter. A failed read, or none that worked
+    for PLC_STALE_MS, counts as the enable off and leaves the contactor
+    as last read."""
+
+    def __init__(self, device, client, unit, out):
+        self.device = device
+        self.client = client
+        self.unit = unit
+        self.out = out
+        self.count = 0
+        self.last_ok = None
+        self.isolated = True  # until the first read: no current flows
+        self.shown = None
+
+    async def step(self, now_ms):
+        from pymodbus.exceptions import ModbusException
+
+        battery = self.device.battery
+        enable = False
+        try:
+            r = await self.client.read_holding_registers(PLC_STATE_BLOCK, count=4, device_id=self.unit)
+            ok = not r.isError() and len(r.registers) == 4
+        except (ModbusException, OSError, asyncio.TimeoutError):
+            ok = False
+        if ok:
+            _, _, relay2, feedback = r.registers
+            self.last_ok = now_ms
+            enable = relay2 == 1
+            self.isolated = feedback != 1
+        link = 'ok' if ok else 'stale' if self.last_ok is None or now_ms - self.last_ok > PLC_STALE_MS else 'late'
+        if link == 'late':
+            # A read missed, but one worked within PLC_STALE_MS: the wire is
+            # taken as it last was.
+            enable = bool(battery.plc_enable)
+        battery.plc(enable, self.isolated, now_ms)
+        shown = (int(enable), self.isolated, link == 'stale')
+        if shown != self.shown:
+            self.shown = shown
+            age = 'none' if battery.last_beat_ms is None else str(now_ms - battery.last_beat_ms)
+            self.out(f'battery plc t_ms={now_ms} plc_enable={int(enable)} '
+                     f'contactor={"open" if self.isolated else "closed"} link={"stale" if shown[2] else "ok"} '
+                     f'heartbeat_age_ms={age} output_w={regmap.to_raw(battery.output_mw, 0, regmap.MILLI)}')
+        self.count = (self.count + 1) & 0xFFFF
+        amps = current_tenths(battery.output_mw) & 0xFFFF
+        try:
+            await self.client.write_registers(PLC_CURRENT, [amps, self.count], device_id=self.unit)
+        except (ModbusException, OSError, asyncio.TimeoutError):
+            pass
+
+
+async def run_plc_link(device, host, port, unit, clock, out, stop):
+    from pymodbus.client import AsyncModbusTcpClient
+
+    client = AsyncModbusTcpClient(host, port=port, timeout=0.2, retries=0, reconnect_delay=0.1,
+                                  reconnect_delay_max=1)
+    link = PlcLink(device, client, unit, out)
+    try:
+        while not stop.is_set():
+            if not client.connected:
+                try:
+                    await asyncio.wait_for(client.connect(), 0.5)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+            started = clock()
+            await link.step(started)
+            wait = PLC_PERIOD_MS - (clock() - started)
+            try:
+                await asyncio.wait_for(stop.wait(), max(wait, 0) / 1000)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        client.close()
+
+
 def make_server(device, host, port, clock):
     """The pymodbus server for `device`, not yet listening."""
     from pymodbus.constants import ExcCodes
@@ -117,7 +225,7 @@ def make_server(device, host, port, clock):
     return ModbusTcpServer(sim, address=(host, port))
 
 
-async def serve(device, host, port, status_ms, clock=monotonic_ms):
+async def serve(device, host, port, status_ms, clock=monotonic_ms, plc=None):
     server = make_server(device, host, port, clock)
     await server.serve_forever(background=True)
     stop = asyncio.Event()
@@ -126,6 +234,13 @@ async def serve(device, host, port, status_ms, clock=monotonic_ms):
         loop.add_signal_handler(sig, stop.set)
     print(f'battery: simulated, profile {device.profile.name}, unit {device.profile.unit_id}, '
           f'listening on {host}:{port}', flush=True)
+    link = None
+    if plc is not None:
+        (plc_host, plc_port), plc_unit = plc
+        print(f'battery: linked to the PLC at {plc_host}:{plc_port}, unit {plc_unit}: relay 2 is the enable '
+              'wire, the feedback the contactor, and the current goes to holding register 8', flush=True)
+        link = asyncio.create_task(run_plc_link(device, plc_host, plc_port, plc_unit, clock,
+                                                lambda line: print(line, flush=True), stop))
     try:
         while not stop.is_set():
             print(device.status(clock()), flush=True)
@@ -134,6 +249,8 @@ async def serve(device, host, port, status_ms, clock=monotonic_ms):
             except asyncio.TimeoutError:
                 pass
     finally:
+        if link is not None:
+            await link
         await server.shutdown()
     print('battery: stopped', flush=True)
 
@@ -163,6 +280,9 @@ def build_parser():
                    help=f'how long the heartbeat may stay unchanged (default {d.heartbeat_timeout_ms})')
     p.add_argument('--status-ms', type=int, default=1000,
                    help='how often to print the status line (default 1000)')
+    p.add_argument('--plc', type=parse_host_port, metavar='HOST:PORT',
+                   help='play the battery\'s part on the PLC\'s registers there (see below)')
+    p.add_argument('--plc-unit', type=int, default=1, help='the PLC\'s unit id (default 1)')
     return p
 
 
@@ -183,7 +303,8 @@ def main(argv=None):
         return 2
     host, port = args.listen
     device = Device(profile, config, monotonic_ms())
-    asyncio.run(serve(device, host, port, args.status_ms))
+    plc = (args.plc, args.plc_unit) if args.plc else None
+    asyncio.run(serve(device, host, port, args.status_ms, plc=plc))
     return 0
 
 
