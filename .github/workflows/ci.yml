@@ -23,6 +23,11 @@ env:
   DRILL_SLOW_DISK_STRICT: "1"
   # The TPM check fails rather than skips without swtpm and tpm2-tools.
   TPM_CHECK_STRICT: "1"
+  # The access drill fails rather than skips without root or OpenSSH, and
+  # since the container can't make a mount namespace, it changes
+  # /etc/passwd and its kin in place, which a throwaway container allows.
+  ACCESS_DRILL_STRICT: "1"
+  ACCESS_DRILL_THROWAWAY: "1"
   # Pinned, and checked against the checksum published with the release.
   CARGO_DENY_VERSION: "0.22.2"
   CARGO_DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"

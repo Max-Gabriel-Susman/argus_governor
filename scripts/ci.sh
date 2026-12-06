@@ -100,7 +100,19 @@
 #      the updater's TLS handshake to the update server signed with it, and
 #      the TPM refusing to sign once a PCR changes. Without swtpm and
 #      tpm2-tools it says SKIP and passes, unless TPM_CHECK_STRICT is 1, as
-#      in CI.
+#      in CI;
+#  17. the remote access drill (scripts/access-drill.sh), as root, on
+#      loopback: the access service, the relay's sshd, the gateway's sshd,
+#      the tunnel and the reaper, through grants for the PLC and for a
+#      shell, refused certificates (another site, another CA, a plain key,
+#      expired), a grant running out mid-session, the relay going away and
+#      coming back, and a revocation carried to the site by the updater.
+#      It changes /etc/passwd and its kin for its users, so it runs in a
+#      mount namespace of its own; where it can't make one (a container
+#      without CAP_SYS_ADMIN) it says SKIP and passes, unless
+#      ACCESS_DRILL_THROWAWAY is 1, which lets it change those files in
+#      place and put them back, as in CI's throwaway container. Not root
+#      or no OpenSSH also SKIP, unless ACCESS_DRILL_STRICT is 1, as in CI.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace,
@@ -282,5 +294,8 @@ scripts/deploy-check.sh
 
 step "Site key in a TPM"
 scripts/tpm-check.sh
+
+step "Remote access drill"
+scripts/access-drill.sh
 
 printf '\nci: all checks passed\n'
