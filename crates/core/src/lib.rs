@@ -11,6 +11,7 @@
 pub mod controller;
 pub mod dispatch;
 pub mod lease;
+pub mod link;
 pub mod outbox;
 pub mod ring;
 pub mod thinning;

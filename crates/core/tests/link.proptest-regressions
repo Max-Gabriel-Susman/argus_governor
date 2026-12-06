@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e3dbfa62eae483d362b887f162e58970b9961be2db35a4fd9cb9d40496cefdab # shrinks to config = Config { connect_timeout: 2s, write_timeout: 2s, retry: 1s, max_jitter: 0ns, send_period: 100ms, send_burst: 50, health_period: 10s, ack_timeout: None }, seed = 0, steps = [Report(Connected), Report(Born), Wait(200)]
+cc 90cc37e91c49c964f62a11006b561f9e638bc1cb01774ededf441e5aef7af465 # shrinks to config = Config { connect_timeout: 2s, write_timeout: 2s, retry: 1s, max_jitter: 0ns, send_period: 100ms, send_burst: 50, health_period: 10s, ack_timeout: None }, seed = 0, steps = [Wait(459), Wait(0), Report(Connected), Report(Born), Wait(758), Wait(7555), Wait(801), Wait(886)]
+cc 6159eda9035fe7d0bdc81c0dd4cc647c32ae3b83d57643a47dc98d7c78f2c044 # shrinks to config = Config { connect_timeout: 2s, write_timeout: 2s, retry: 1s, max_jitter: 168ms, send_period: 100ms, send_burst: 50, health_period: 10s, ack_timeout: Some(5s) }, seed = 1394977996027202885, steps = [Wait(0), Wait(0), Wait(0), Wait(795), Wait(6070), Wait(0), Wait(795), Wait(1635), Report(Connected), Report(Born), Report(Sent), Wait(5000)]
+cc a8562af7c88afb94d2eb884916baf9b3037093be3a61edeb8f64a70fd7dd92fb # shrinks to config = Config { connect_timeout: 2s, write_timeout: 2s, retry: 1s, max_jitter: 0ns, send_period: 100ms, send_burst: 50, health_period: 10s, ack_timeout: Some(5s) }, seed = 0, steps = [Wait(0), Report(Connected), Wait(0), Wait(0), Report(Born), Report(Sent), Report(Acked(0)), Wait(5000)]
