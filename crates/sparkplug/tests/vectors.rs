@@ -7,7 +7,7 @@
 
 use governor_sparkplug::codec::{Metric, Payload, Value};
 use governor_sparkplug::metrics::{self, Birth, Command, Lease, Telemetry};
-use governor_uplink::Sample;
+use governor_uplink::{Health, LeaseState, Sample};
 
 const VECTORS: &str = include_str!("../vectors/payloads.txt");
 const NOW: u64 = 1_764_500_000_000;
@@ -55,6 +55,7 @@ fn every_vector_in_the_file_is_checked_here() {
             "birth_bdseq_4_acked_77_lease_41",
             "data_seq_17_leased",
             "data_seq_255_replay_unleased",
+            "health_seq_1_lapsed",
             "lease_command",
             "rebirth_and_ack_command",
             "unused_fields_skipped",
@@ -84,16 +85,7 @@ fn the_birth_matches() {
     };
     let payload = metrics::birth(NOW, 4, 0, &site);
     assert_eq!(metrics::read_birth(&payload), Some(site));
-    // The vector was made before the NBIRTH declared
-    // `Telemetry/ack_stream`, and hasn't been made again: everything else
-    // in the birth must match it. The metric left out is a UInt64 with a
-    // name, an alias and a value, like `Telemetry/Ack` beside it.
-    let mut without = payload.clone();
-    without
-        .metrics
-        .retain(|m| m.name.as_deref() != Some(metrics::Name::AckStream.as_str()));
-    assert_eq!(without.metrics.len(), payload.metrics.len() - 1);
-    both_ways("birth_bdseq_4_acked_77_lease_41", &without);
+    both_ways("birth_bdseq_4_acked_77_lease_41", &payload);
 }
 
 #[test]
@@ -136,6 +128,23 @@ fn a_replayed_records_data_matches() {
     let payload = metrics::data(NOW, 255, &record);
     both_ways("data_seq_255_replay_unleased", &payload);
     assert_eq!(metrics::read_data(&payload), Some(record));
+}
+
+#[test]
+fn a_health_report_matches() {
+    let health = Health {
+        time_ms: SAMPLE_MS,
+        lease: LeaseState::Lapsed,
+        since_renewal_ms: Some(12_500),
+        backlog: 40,
+        oldest_unacked_ms: None,
+        replay_per_s: 3,
+        thinning: 4,
+    };
+    let payload = metrics::health(NOW, 1, &health);
+    both_ways("health_seq_1_lapsed", &payload);
+    assert_eq!(metrics::read_health(&payload), Some(health));
+    assert_eq!(metrics::read_data(&payload), None);
 }
 
 #[test]

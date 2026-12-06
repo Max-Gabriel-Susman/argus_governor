@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use governor_core::outbox::{Outbox, Outgoing};
+use governor_core::outbox::{Outbox, Outgoing, Storage};
 use governor_core::thinning::Thinning;
 use governor_uplink::Sample;
 use tokio::sync::watch;
@@ -114,6 +114,20 @@ impl Telemetry {
     /// count goes in each birth and with each record instead.
     pub fn lost(&self) -> u64 {
         self.lost_before + self.thinning.thinned() + self.outbox.dropped() + self.behind.total()
+    }
+
+    /// One new sample is kept in this many, as full as the store is now.
+    pub fn keep_one_in(&self) -> u32 {
+        self.thinning.interval(self.outbox.pending())
+    }
+
+    /// The time of the oldest record waiting for an acknowledgment, if any
+    /// is waiting and the store can read it.
+    pub fn oldest_waiting_ms(&mut self) -> Option<u64> {
+        let oldest = self.outbox.storage().first_after(None);
+        checked(&mut self.reads_failing, "read samples", oldest)
+            .flatten()
+            .map(|record| record.payload.time_ms)
     }
 
     /// Keeps a sample until the host acknowledges it, unless the store is
@@ -285,13 +299,13 @@ mod tests {
             telemetry.record(sample(output_w));
         }
         assert_eq!((telemetry.pending(), telemetry.lost()), (8, 0));
-        assert_eq!(telemetry.thinning.interval(telemetry.pending()), 2);
+        assert_eq!(telemetry.keep_one_in(), 2);
         // One in two, then one in four with a single place left.
         for output_w in 9..=14 {
             telemetry.record(sample(output_w));
         }
         assert_eq!((telemetry.pending(), telemetry.lost()), (10, 4));
-        assert_eq!(telemetry.thinning.interval(telemetry.pending()), 4);
+        assert_eq!(telemetry.keep_one_in(), 4);
         // Full: the policy lets one in four through, and the store refuses it.
         for output_w in 15..=18 {
             telemetry.record(sample(output_w));
@@ -310,9 +324,25 @@ mod tests {
         // An ack that drains it below the high-water mark keeps every sample
         // again.
         telemetry.ack(10);
-        assert_eq!(telemetry.thinning.interval(telemetry.pending()), 1);
+        assert_eq!(telemetry.keep_one_in(), 1);
         telemetry.record(sample(19));
         assert_eq!((telemetry.pending(), telemetry.lost()), (1, 8));
+    }
+
+    #[test]
+    fn the_oldest_waiting_record_gives_its_time() {
+        let (mut telemetry, _behind, _backlog) = telemetry(10);
+        assert_eq!(telemetry.oldest_waiting_ms(), None);
+        for time_ms in [5000, 6000] {
+            telemetry.record(Sample {
+                time_ms,
+                ..sample(1)
+            });
+        }
+        assert_eq!(telemetry.oldest_waiting_ms(), Some(5000));
+        while telemetry.next_to_send().is_some() {}
+        telemetry.ack(1);
+        assert_eq!(telemetry.oldest_waiting_ms(), Some(6000));
     }
 
     #[test]

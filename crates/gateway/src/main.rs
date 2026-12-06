@@ -13,6 +13,7 @@
 
 mod battery;
 mod clock;
+mod health;
 mod link;
 mod modbus;
 mod profile;
@@ -38,6 +39,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::clock::Clock;
+use crate::health::{LeaseHealth, Meter};
 use crate::link::{Link, Received};
 use crate::site::{Report, Site};
 use crate::store::Store;
@@ -225,6 +227,9 @@ async fn main() -> ExitCode {
     };
     let (lease_tx, mut lease_rx) = mpsc::channel(16);
     let (sequence_tx, sequence_rx) = watch::channel(None);
+    // Where the lease stands, for the link's health reports.
+    let (lease_health_tx, lease_health_rx) = watch::channel(LeaseHealth::default());
+    let health = Meter::new(lease_health_rx, clock);
     // A minute of samples. If the link falls further behind than that, the
     // control loop drops the next ones and counts them.
     let (sample_tx, sample_rx) = mpsc::channel(64);
@@ -257,6 +262,7 @@ async fn main() -> ExitCode {
                 leases: lease_tx,
                 samples: sample_rx,
                 stop: stop_rx,
+                health,
             })
         }
         (UplinkOptions::Sparkplug(_), None) => {
@@ -270,6 +276,7 @@ async fn main() -> ExitCode {
             last_sequence: sequence_rx,
             leases: lease_tx,
             samples: sample_rx,
+            health,
         }),
     };
     let waits_to_stop = matches!(link, Uplink::Sparkplug(_));
@@ -303,6 +310,8 @@ async fn main() -> ExitCode {
         samples: sample_tx,
         behind,
         backlog: backlog_rx,
+        lease_health: lease_health_tx,
+        renewed: None,
         falling_behind: false,
         last_step: None,
         widest_gap: None,
@@ -321,13 +330,17 @@ async fn main() -> ExitCode {
             Some(Received { lease, at }) = lease_rx.recv() => {
                 // The lease counts from when the link received it.
                 match site.offer(&lease, at) {
-                    Ok(expires) => info!(
-                        sequence = lease.sequence,
-                        setpoint_w = lease.setpoint.0,
-                        setpoint_var = lease.reactive.0,
-                        "lease accepted, for {:.1} s",
-                        expires.saturating_duration_since(clock.now()).as_secs_f32()
-                    ),
+                    Ok(expires) => {
+                        info!(
+                            sequence = lease.sequence,
+                            setpoint_w = lease.setpoint.0,
+                            setpoint_var = lease.reactive.0,
+                            "lease accepted, for {:.1} s",
+                            expires.saturating_duration_since(clock.now()).as_secs_f32()
+                        );
+                        reporter.renewed = Some(at);
+                        reporter.lease_changed(&site, clock.now());
+                    }
                     Err(why) => warn!(sequence = lease.sequence, ?why, "lease rejected"),
                 }
                 sequence_tx.send_replace(site.last_lease_sequence());
@@ -357,6 +370,10 @@ struct Reporter {
     /// Where the control loop counts samples that didn't fit in the channel.
     behind: Behind,
     backlog: watch::Receiver<Backlog>,
+    /// Where the lease stands, for the link's health reports, and when the
+    /// controller last accepted one.
+    lease_health: watch::Sender<LeaseHealth>,
+    renewed: Option<Instant>,
     /// Whether the last sample didn't fit, so each streak is logged once.
     falling_behind: bool,
     /// When the control loop last stepped, and the widest gap between two
@@ -375,7 +392,16 @@ impl Reporter {
         self.last_step = Some(now);
     }
 
+    /// Tells the link where the lease stands now.
+    fn lease_changed(&self, site: &Site, now: Instant) {
+        self.lease_health.send_replace(LeaseHealth {
+            state: LeaseHealth::state_of(&site.lease_status(now)),
+            renewed: self.renewed,
+        });
+    }
+
     fn report(&mut self, site: &Site, now: Instant) {
+        self.lease_changed(site, now);
         let status = site.lease_status(now);
         let sample = Sample {
             time_ms: SystemTime::now()

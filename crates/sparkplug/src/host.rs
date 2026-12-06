@@ -71,6 +71,8 @@
 
 use std::collections::HashMap;
 
+use governor_uplink::Health;
+
 use crate::codec::{DecodeError, Payload};
 use crate::input;
 use crate::metrics::{self, Birth, Telemetry};
@@ -87,6 +89,9 @@ pub enum Heard {
     Birth { node: Id, bd_seq: u8, birth: Birth },
     /// A telemetry record, in order.
     Data { node: Id, record: Telemetry },
+    /// The node's health now, in order. Not a record: nothing to store or
+    /// acknowledge.
+    Health { node: Id, health: Health },
     /// The node is dead: no more leases until it's born again.
     Death { node: Id, bd_seq: u8 },
     /// The host should ask the node for a new NBIRTH.
@@ -340,8 +345,11 @@ impl Nodes {
                 Err(why) => Heard::Ignored(Ignored::StepRefused { node, step, why }),
             };
         }
-        match metrics::read_data(payload) {
-            Some(record) => Heard::Data { node, record },
+        if let Some(record) = metrics::read_data(payload) {
+            return Heard::Data { node, record };
+        }
+        match metrics::read_health(payload) {
+            Some(health) => Heard::Health { node, health },
             None => Heard::Ignored(Ignored::NotARecord(node)),
         }
     }
@@ -696,6 +704,43 @@ mod tests {
             );
             assert!(!nodes.is_born(&id("bench-1")));
         }
+    }
+
+    #[test]
+    fn health_in_order_is_heard_as_health_and_counts_its_seq() {
+        let mut nodes = nodes();
+        born(&mut nodes, "bench-1", 0, 0);
+        let health = governor_uplink::Health {
+            time_ms: NOW,
+            lease: governor_uplink::LeaseState::Lapsed,
+            since_renewal_ms: Some(7000),
+            backlog: 12,
+            oldest_unacked_ms: Some(9000),
+            replay_per_s: 0,
+            thinning: 1,
+        };
+        assert_eq!(
+            nodes.heard(
+                &topic("NDATA", "bench-1"),
+                &metrics::health(NOW, 1, &health).encode()
+            ),
+            Heard::Health {
+                node: id("bench-1"),
+                health
+            }
+        );
+        assert!(matches!(
+            nodes.heard(&topic("NDATA", "bench-1"), &data(2, 2)),
+            Heard::Data { .. }
+        ));
+        // Out of order, it's a lost message like any NDATA.
+        assert!(matches!(
+            nodes.heard(
+                &topic("NDATA", "bench-1"),
+                &metrics::health(NOW, 9, &health).encode()
+            ),
+            Heard::Rebirth { .. }
+        ));
     }
 
     #[test]

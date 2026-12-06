@@ -45,6 +45,7 @@ use tokio::time::{MissedTickBehavior, timeout};
 use tracing::{info, warn};
 
 use crate::clock::Clock;
+use crate::health::{self, Meter};
 use crate::link::{CONNECT_TIMEOUT, Received, SEND_BURST, SEND_PERIOD, jitter, settle};
 use crate::telemetry::Telemetry;
 
@@ -77,6 +78,9 @@ pub struct Uplink {
     pub samples: mpsc::Receiver<Sample>,
     /// Set when the gateway is stopping.
     pub stop: watch::Receiver<bool>,
+    /// For the health reports: the lease from the control loop, and the
+    /// replay rate.
+    pub health: Meter,
 }
 
 /// How one connection ended.
@@ -183,6 +187,9 @@ impl Uplink {
     ) -> Ended {
         let mut tick = tokio::time::interval(SEND_PERIOD);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // When the next health report is due: with the first sends after
+        // each birth, then every `health::PERIOD` while born.
+        let mut health_due: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 // Stopping first, then the broker, then sends, then new
@@ -227,7 +234,12 @@ impl Uplink {
                 },
                 _ = tick.tick() => {
                     if !self.session.is_born() {
+                        health_due = None;
                         continue;
+                    }
+                    if health_due.is_none() {
+                        self.health.connected();
+                        health_due = Some(tokio::time::Instant::now());
                     }
                     for _ in 0..SEND_BURST {
                         let Some(out) = telemetry.next_to_send() else { break };
@@ -242,6 +254,15 @@ impl Uplink {
                         // A record that can't go now goes again after the
                         // next NBIRTH, since it's still unacknowledged.
                         self.act(actions, None, &handle, telemetry).await;
+                        if out.replay {
+                            self.health.replayed();
+                        }
+                    }
+                    if health_due.is_some_and(|due| tokio::time::Instant::now() >= due) {
+                        let report = self.health.report(telemetry);
+                        let actions = self.handle(Event::Report(&report));
+                        self.act(actions, None, &handle, telemetry).await;
+                        health_due = Some(tokio::time::Instant::now() + health::PERIOD);
                     }
                 }
                 sample = self.samples.recv() => match sample {
@@ -375,6 +396,9 @@ mod tests {
     use governor_sparkplug::topic::Id;
 
     use super::*;
+    use governor_uplink::{Health, LeaseState};
+
+    use crate::health::LeaseHealth;
     use crate::store::Store;
     use crate::telemetry::{Backlog, Behind};
 
@@ -565,7 +589,11 @@ mod tests {
                 mqtt_clock(Clock::start().unwrap()),
             )
             .unwrap();
-            let mut host = Host { handle, events };
+            let mut host = Host {
+                handle,
+                events,
+                health: Vec::new(),
+            };
             assert!(matches!(host.event().await, MqttEvent::Connected));
             host.handle
                 .subscribe(&[("spBv1.0/bench/#", MqttQoS::AtLeastOnce)])
@@ -608,6 +636,7 @@ mod tests {
                 leases,
                 samples: samples_rx,
                 stop,
+                health: Meter::new(watch::channel(LeaseHealth::default()).1, clock),
             };
             let (backlog_tx, backlog) = watch::channel(Backlog::default());
             let mut telemetry = Telemetry::new(store, backlog_tx, Behind::default());
@@ -666,6 +695,8 @@ mod tests {
     struct Host {
         handle: Handle,
         events: mpsc::UnboundedReceiver<MqttEvent>,
+        /// The site's health reports, as `next_publish` skipped them.
+        health: Vec<Health>,
     }
 
     impl Host {
@@ -683,8 +714,26 @@ mod tests {
             (kind, Payload::decode(&publish.payload).unwrap())
         }
 
-        /// The same, as its kind and the PUBLISH as it arrived.
+        /// The same, as its kind and the PUBLISH as it arrived. The site's
+        /// health reports are kept in `health` and skipped too, so a test
+        /// about records sees records.
         async fn next_publish(&mut self) -> (String, Publish) {
+            loop {
+                let (kind, publish) = self.raw().await;
+                if kind == "NDATA" {
+                    let payload = Payload::decode(&publish.payload).unwrap();
+                    if let Some(health) = metrics::read_health(&payload) {
+                        self.health.push(health);
+                        continue;
+                    }
+                }
+                return (kind, publish);
+            }
+        }
+
+        /// Everything from the site, health reports included, as its kind
+        /// and the PUBLISH as it arrived.
+        async fn raw(&mut self) -> (String, Publish) {
             loop {
                 if let MqttEvent::Message(publish) = self.event().await {
                     let kind = publish.topic.split('/').nth(2).unwrap().to_owned();
@@ -977,6 +1026,34 @@ mod tests {
         // Taken once the site is born again: current again.
         site.samples.send(sample(3)).await.unwrap();
         assert_eq!(record(&host.expect("NDATA").await), (3, false));
+    }
+
+    #[tokio::test]
+    async fn health_goes_up_after_each_birth_in_the_births_seq() {
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let _site = bench.site(0);
+        for bd_seq in 0..2 {
+            let birth = host.expect("NBIRTH").await;
+            assert_eq!(metrics::read_bd_seq(&birth), Some(bd_seq));
+            // The first thing after the birth, with nothing stored: the
+            // health report, one up in the birth's seq.
+            let (kind, publish) = host.raw().await;
+            assert_eq!(kind, "NDATA");
+            let report = Payload::decode(&publish.payload).unwrap();
+            assert_eq!(report.seq, Some(birth.seq.unwrap() + 1));
+            let health = metrics::read_health(&report).expect("a report the host can read");
+            assert_eq!(health.lease, LeaseState::NeverHeld);
+            assert_eq!(health.since_renewal_ms, None);
+            assert_eq!(health.backlog, 0);
+            assert_eq!(health.oldest_unacked_ms, None);
+            assert_eq!(health.replay_per_s, 0);
+            assert_eq!(health.thinning, 1);
+            // Gone and back: born again, and reported again at once.
+            host.state(false).await;
+            host.expect("NDEATH").await;
+            host.state(true).await;
+        }
     }
 
     /// Waits until the site's store holds `waiting` records.

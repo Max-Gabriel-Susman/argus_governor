@@ -34,6 +34,17 @@
 //! | `Telemetry/lost` | 25 | UInt64 | no |
 //! | `Telemetry/stream` | 26 | UInt64 | no |
 //! | `Telemetry/sequence` | 27 | UInt64 | no |
+//! | `Site Health/lease_state` | 30 | UInt16: 0 never held, 1 valid, 2 lapsed | no |
+//! | `Site Health/since_renewal_ms` | 31 | UInt64, null before the first lease | no |
+//! | `Site Health/backlog` | 32 | UInt64 | no |
+//! | `Site Health/oldest_unacked_ms` | 33 | UInt64, null with nothing unacknowledged | no |
+//! | `Site Health/replay_per_s` | 34 | UInt32 | no |
+//! | `Site Health/thinning` | 35 | UInt32 | no |
+//!
+//! The `Site Health/` metrics go in an NDATA of their own, right after each
+//! birth and then every 10 s while the site is born. They describe the site
+//! as it is now, so they're never stored or replayed, and never marked
+//! historical.
 //!
 //! `bdSeq` goes by name alone, in the NBIRTH and the NDEATH, since a host
 //! reads the NDEATH without the NBIRTH's aliases in mind.
@@ -51,7 +62,7 @@
 //! NBIRTH declares `Telemetry/ack_stream` with the stream the site's store
 //! holds, and `Telemetry/Ack` with the last acknowledgment it took for it.
 
-use governor_uplink::Sample;
+use governor_uplink::{Health, LeaseState, Sample};
 
 use crate::codec::{Metric, Payload, Value};
 
@@ -92,11 +103,17 @@ pub enum Name {
     Lost,
     Stream,
     Sequence,
+    HealthLeaseState,
+    HealthSinceRenewal,
+    HealthBacklog,
+    HealthOldestUnacked,
+    HealthReplayRate,
+    HealthThinning,
 }
 
 impl Name {
     /// Every metric, in the order the NBIRTH declares them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 26] = [
         Self::BdSeq,
         Self::Rebirth,
         Self::Ack,
@@ -117,6 +134,22 @@ impl Name {
         Self::Lost,
         Self::Stream,
         Self::Sequence,
+        Self::HealthLeaseState,
+        Self::HealthSinceRenewal,
+        Self::HealthBacklog,
+        Self::HealthOldestUnacked,
+        Self::HealthReplayRate,
+        Self::HealthThinning,
+    ];
+
+    /// The six in each health NDATA.
+    pub const HEALTH: [Self; 6] = [
+        Self::HealthLeaseState,
+        Self::HealthSinceRenewal,
+        Self::HealthBacklog,
+        Self::HealthOldestUnacked,
+        Self::HealthReplayRate,
+        Self::HealthThinning,
     ];
 
     /// The six that make up a lease, in the JSON-lines lease's order.
@@ -166,6 +199,12 @@ impl Name {
             Self::Lost => "Telemetry/lost",
             Self::Stream => "Telemetry/stream",
             Self::Sequence => "Telemetry/sequence",
+            Self::HealthLeaseState => "Site Health/lease_state",
+            Self::HealthSinceRenewal => "Site Health/since_renewal_ms",
+            Self::HealthBacklog => "Site Health/backlog",
+            Self::HealthOldestUnacked => "Site Health/oldest_unacked_ms",
+            Self::HealthReplayRate => "Site Health/replay_per_s",
+            Self::HealthThinning => "Site Health/thinning",
         }
     }
 
@@ -192,6 +231,12 @@ impl Name {
             Self::Lost => 25,
             Self::Stream => 26,
             Self::Sequence => 27,
+            Self::HealthLeaseState => 30,
+            Self::HealthSinceRenewal => 31,
+            Self::HealthBacklog => 32,
+            Self::HealthOldestUnacked => 33,
+            Self::HealthReplayRate => 34,
+            Self::HealthThinning => 35,
         })
     }
 
@@ -199,10 +244,12 @@ impl Name {
         match self {
             Self::BdSeq => DataType::Int64,
             Self::Rebirth => DataType::Boolean,
-            Self::LeaseIssuer | Self::SocPermille => DataType::UInt16,
-            Self::LastLeaseSequence | Self::LeaseSequence | Self::LeaseDurationMs => {
-                DataType::UInt32
-            }
+            Self::LeaseIssuer | Self::SocPermille | Self::HealthLeaseState => DataType::UInt16,
+            Self::LastLeaseSequence
+            | Self::LeaseSequence
+            | Self::LeaseDurationMs
+            | Self::HealthReplayRate
+            | Self::HealthThinning => DataType::UInt32,
             Self::LeaseSetpointW
             | Self::LeaseSetpointVar
             | Self::OutputW
@@ -215,7 +262,10 @@ impl Name {
             | Self::LeaseBootNonce
             | Self::Lost
             | Self::Stream
-            | Self::Sequence => DataType::UInt64,
+            | Self::Sequence
+            | Self::HealthSinceRenewal
+            | Self::HealthBacklog
+            | Self::HealthOldestUnacked => DataType::UInt64,
         }
     }
 
@@ -378,6 +428,35 @@ pub fn data(timestamp_ms: u64, seq: u8, record: &Telemetry) -> Payload {
             alias: name.alias(),
             timestamp: Some(sample.time_ms),
             is_historical: record.historical,
+            is_null: value.is_none(),
+            value,
+            ..Metric::default()
+        })
+        .collect();
+    Payload {
+        timestamp: Some(timestamp_ms),
+        metrics,
+        seq: Some(u64::from(seq)),
+    }
+}
+
+/// A health NDATA: the six `Site Health/` metrics by alias, stamped with
+/// the time the figures were read. Never historical: health is about now.
+pub fn health(timestamp_ms: u64, seq: u8, health: &Health) -> Payload {
+    let values = [
+        Some(uint16(health.lease.code())),
+        health.since_renewal_ms.map(Value::Long),
+        Some(Value::Long(health.backlog)),
+        health.oldest_unacked_ms.map(Value::Long),
+        Some(Value::Int(health.replay_per_s)),
+        Some(Value::Int(health.thinning)),
+    ];
+    let metrics = Name::HEALTH
+        .into_iter()
+        .zip(values)
+        .map(|(name, value)| Metric {
+            alias: name.alias(),
+            timestamp: Some(health.time_ms),
             is_null: value.is_none(),
             value,
             ..Metric::default()
@@ -726,6 +805,52 @@ pub fn read_data(payload: &Payload) -> Option<Telemetry> {
             lease_w: nullable(Name::LeaseW)?,
             lease_var: nullable(Name::LeaseVar)?,
         },
+    })
+}
+
+/// Reads a health report back from its NDATA. For the stand-in host and
+/// the tests. None if any of the six is missing or malformed, if they
+/// disagree on the time, if any is marked historical, or if the lease
+/// state's code is unknown.
+pub fn read_health(payload: &Payload) -> Option<Health> {
+    let find = |name: Name| payload.metrics.iter().find(|m| name.is(m));
+    let int = |name: Name| match find(name)? {
+        m if m.is_null => None,
+        m => match m.value {
+            Some(Value::Int(v)) => Some(v),
+            _ => None,
+        },
+    };
+    let long = |name: Name| match find(name)? {
+        m if m.is_null => None,
+        m => match m.value {
+            Some(Value::Long(v)) => Some(v),
+            _ => None,
+        },
+    };
+    let nullable = |name: Name| -> Option<Option<u64>> {
+        let metric = find(name)?;
+        match (metric.is_null, &metric.value) {
+            (true, None) => Some(None),
+            (false, Some(Value::Long(v))) => Some(Some(*v)),
+            _ => None,
+        }
+    };
+    let first = find(Name::HealthLeaseState)?;
+    for name in Name::HEALTH {
+        let metric = find(name)?;
+        if metric.is_historical || metric.timestamp != first.timestamp {
+            return None;
+        }
+    }
+    Some(Health {
+        time_ms: first.timestamp?,
+        lease: LeaseState::from_code(u16::try_from(int(Name::HealthLeaseState)?).ok()?)?,
+        since_renewal_ms: nullable(Name::HealthSinceRenewal)?,
+        backlog: long(Name::HealthBacklog)?,
+        oldest_unacked_ms: nullable(Name::HealthOldestUnacked)?,
+        replay_per_s: int(Name::HealthReplayRate)?,
+        thinning: int(Name::HealthThinning)?,
     })
 }
 
@@ -1458,5 +1583,84 @@ mod tests {
             .to_string(),
             "an acknowledgment without Telemetry/ack_stream"
         );
+    }
+
+    const HEALTH: Health = Health {
+        time_ms: 1_764_500_002_000,
+        lease: LeaseState::Lapsed,
+        since_renewal_ms: Some(12_500),
+        backlog: 4321,
+        oldest_unacked_ms: Some(98_765),
+        replay_per_s: 50,
+        thinning: 4,
+    };
+
+    #[test]
+    fn health_goes_by_alias_and_reads_back() {
+        let payload = health(SENT_MS, 9, &HEALTH);
+        assert_eq!((payload.timestamp, payload.seq), (Some(SENT_MS), Some(9)));
+        assert_eq!(payload.metrics.len(), Name::HEALTH.len());
+        for (metric, name) in payload.metrics.iter().zip(Name::HEALTH) {
+            assert_eq!(metric.name, None);
+            assert_eq!(metric.alias, name.alias());
+            assert_eq!(metric.timestamp, Some(HEALTH.time_ms));
+            assert!(!metric.is_historical);
+        }
+        assert_eq!(read_health(&payload), Some(HEALTH));
+        let bytes = payload.encode();
+        assert_eq!(read_health(&Payload::decode(&bytes).unwrap()), Some(HEALTH));
+        // Not a telemetry record, and a record isn't health.
+        assert_eq!(read_data(&payload), None);
+        assert_eq!(read_health(&data(SENT_MS, 9, &record(false, true))), None);
+    }
+
+    #[test]
+    fn health_before_any_lease_or_backlog_has_those_null() {
+        let quiet = Health {
+            lease: LeaseState::NeverHeld,
+            since_renewal_ms: None,
+            oldest_unacked_ms: None,
+            backlog: 0,
+            ..HEALTH
+        };
+        let payload = health(SENT_MS, 0, &quiet);
+        assert!(payload.metrics[1].is_null && payload.metrics[1].value.is_none());
+        assert!(payload.metrics[3].is_null && payload.metrics[3].value.is_none());
+        assert_eq!(read_health(&payload), Some(quiet));
+    }
+
+    #[test]
+    fn health_that_disagrees_with_itself_cant_be_read() {
+        let spoil = |n: usize, f: &dyn Fn(&mut Metric)| {
+            let mut payload = health(SENT_MS, 0, &HEALTH);
+            f(&mut payload.metrics[n]);
+            read_health(&payload)
+        };
+        for n in 0..Name::HEALTH.len() {
+            assert_eq!(spoil(n, &|m| m.is_historical = true), None, "{n}");
+            assert_eq!(spoil(n, &|m| m.timestamp = Some(1)), None, "{n}");
+            assert_eq!(spoil(n, &|m| m.alias = Some(99)), None, "{n}");
+            assert_eq!(spoil(n, &|m| m.value = None), None, "{n}");
+        }
+        // An unknown lease state, or a count in the wrong field.
+        assert_eq!(spoil(0, &|m| m.value = Some(Value::Int(3))), None);
+        assert_eq!(spoil(2, &|m| m.value = Some(Value::Int(3))), None);
+        assert_eq!(spoil(4, &|m| m.value = Some(Value::Long(3))), None);
+        // A required figure null.
+        assert_eq!(spoil(2, &|m| m.is_null = true), None);
+    }
+
+    #[test]
+    fn health_metrics_are_declared_null_in_the_birth_and_not_writable() {
+        let birth = birth(1000, 4, 0, &SITE);
+        for name in Name::HEALTH {
+            let metric = birth
+                .metrics
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name.as_str()))
+                .unwrap();
+            assert!(metric.is_null && metric.value.is_none());
+            assert!(!name.writable());
+        }
     }
 }

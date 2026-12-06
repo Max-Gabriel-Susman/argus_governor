@@ -11,7 +11,8 @@
 //!    a born node that leaves on its own publishes its NDEATH first; every
 //!    NBIRTH carries the boot nonce and the last lease the controller took;
 //!    a lease is applied only from an NCMD that holds all of it; and NBIRTH
-//!    and NDATA go at QoS 0, an NDEATH and the will at QoS 1, none retained.
+//!    and NDATA go at QoS 0, an NDEATH and the will at QoS 1, none retained;
+//!    and a health report goes up as an NDATA exactly when the node is born.
 //! 3. The decoder adapter's node, as the primary host sees it: the host
 //!    takes exactly the steps a plain model takes from everything heard so
 //!    far, only from a born node and the latest birth's run, each run's in
@@ -45,7 +46,7 @@ use governor_sparkplug::metrics::{self, Lease, Telemetry};
 use governor_sparkplug::session::{Action, Config, Event, QoS, Session};
 use governor_sparkplug::state::State;
 use governor_sparkplug::topic::{Id, Kind, Topic};
-use governor_uplink::Sample;
+use governor_uplink::{Health, LeaseState, Sample};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
@@ -244,6 +245,9 @@ enum Step {
     },
     /// This many records in a row.
     Send(u16),
+    /// A health report, born or not: the session drops one that comes while
+    /// it isn't.
+    Report,
     Shutdown,
     /// A message that isn't one: a bad payload on the NCMD or STATE topic.
     Junk {
@@ -291,6 +295,7 @@ fn step() -> impl Strategy<Value = Step> {
         ])
             .prop_map(|(through, stream)| Step::Ack { through, stream }),
         6 => prop_oneof![1u16..4, 1u16..600].prop_map(Step::Send),
+        2 => Just(Step::Report),
         1 => Just(Step::Shutdown),
         1 => (any::<bool>(), proptest::collection::vec(any::<u8>(), 0..12))
             .prop_map(|(on_state, bytes)| Step::Junk { on_state, bytes }),
@@ -420,9 +425,22 @@ fn run(session: &mut Session, step: &Step, sent: &mut u64) -> Vec<Action> {
             }
             actions
         }
+        Step::Report => session.handle(NOW, Event::Report(&health())),
         Step::Junk { on_state, bytes } => {
             receive(session, if *on_state { STATE_TOPIC } else { NCMD }, bytes)
         }
+    }
+}
+
+fn health() -> Health {
+    Health {
+        time_ms: NOW,
+        lease: LeaseState::Valid,
+        since_renewal_ms: Some(900),
+        backlog: 2,
+        oldest_unacked_ms: None,
+        replay_per_s: 0,
+        thinning: 1,
     }
 }
 
@@ -547,6 +565,13 @@ proptest! {
                                 let last = connection.seq.expect("NDATA before NBIRTH");
                                 prop_assert_eq!(payload.seq, Some((last + 1) % 256));
                                 connection.seq = payload.seq;
+                                // A report goes up as health, a record as a
+                                // record.
+                                if *step == Step::Report {
+                                    prop_assert_eq!(metrics::read_health(&payload), Some(health()));
+                                } else {
+                                    prop_assert!(metrics::read_data(&payload).is_some());
+                                }
                             }
                             Kind::NDeath => {
                                 // The NDEATH's bdSeq is the NBIRTH's.
@@ -579,6 +604,10 @@ proptest! {
             }
             let leases = actions.iter().filter(|a| matches!(a, Action::Lease(_))).count();
             prop_assert_eq!(leases, usize::from(lease_expected), "leases from {:?}", step);
+            // A report goes up exactly when the node is born.
+            if *step == Step::Report {
+                prop_assert_eq!(actions.len(), usize::from(born_before), "a report");
+            }
             // A born node takes every ack of its store's stream, and refuses
             // one of another stream or with no stream.
             let acks = actions.iter().filter(|a| matches!(a, Action::Ack { .. })).count();
@@ -903,6 +932,7 @@ proptest! {
                 Host::InputBirth { .. } | Host::Step { .. } => {
                     prop_assert!(false, "an adapter's message from a host without one: {:?}", heard)
                 }
+                Host::Health { .. } => prop_assert!(false, "health from a node that sent none"),
                 Host::Ignored(_) => {}
             }
         }

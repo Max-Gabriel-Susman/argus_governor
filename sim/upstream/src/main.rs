@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_sparkplug::topic::Id;
-use governor_uplink::{FromHost, FromSite, Receiver, Sample};
+use governor_uplink::{FromHost, FromSite, Health, LeaseState, Receiver, Sample};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpListener;
@@ -644,6 +644,10 @@ where
                             Stored::Gap => warn!(site, sequence, "dropped a record past a gap"),
                         }
                     }
+                    Ok(Some(FromSite::Health(health))) => {
+                        // Not a record: nothing to store or acknowledge.
+                        counts.health(health, bytes);
+                    }
                     Ok(Some(FromSite::Birth { .. })) => {
                         counts.other_bytes += bytes;
                         warn!(site, "skipped a second birth");
@@ -698,9 +702,42 @@ struct Counts {
     lease_bytes: u64,
     acks: u32,
     ack_bytes: u64,
+    /// Health reports, and their bytes.
+    health_reports: u32,
+    health_bytes: u64,
+    /// The site's health, as of the latest health report, if one arrived.
+    health: Option<Health>,
+}
+
+/// The site's health in a few words, for the summary line.
+fn describe_health(health: &Health) -> String {
+    let lease = match health.lease {
+        LeaseState::NeverHeld => "no lease yet",
+        LeaseState::Valid => "lease valid",
+        LeaseState::Lapsed => "lease lapsed",
+    };
+    let renewed = health
+        .since_renewal_ms
+        .map_or(String::from("never renewed"), |ms| {
+            format!("renewed {ms} ms ago")
+        });
+    let oldest = health
+        .oldest_unacked_ms
+        .map_or(String::from("none"), |ms| format!("{ms} ms old"));
+    format!(
+        "{lease}, {renewed}, {} unacknowledged (oldest {oldest}), {} replays a second, keeping 1 sample in {}",
+        health.backlog, health.replay_per_s, health.thinning
+    )
 }
 
 impl Counts {
+    /// A health report: the latest says how the site stands.
+    fn health(&mut self, health: Health, bytes: u64) {
+        self.health_reports += 1;
+        self.health_bytes += bytes;
+        self.health = Some(health);
+    }
+
     /// One line on what arrived, if anything did, and a fresh count. The
     /// bytes are those since the last line, which `connected` (the time
     /// since the birth) lets a reader turn into a rate. With nothing new to
@@ -733,10 +770,14 @@ impl Counts {
             lease_bytes = self.lease_bytes,
             acks = self.acks,
             ack_bytes = self.ack_bytes,
+            health_reports = self.health_reports,
+            health_bytes = self.health_bytes,
+            health = self.health.as_ref().map(describe_health),
             "telemetry: {last}"
         );
         *self = Self {
             lost: self.lost,
+            health: self.health,
             ..Self::default()
         };
     }
@@ -915,6 +956,60 @@ fn parse_send(mut args: impl Iterator<Item = String>) -> Result<Invocation, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_says_how_the_site_stands_from_its_latest_report() {
+        let mut health = Health {
+            time_ms: 1_764_370_000_000,
+            lease: LeaseState::Valid,
+            since_renewal_ms: Some(950),
+            backlog: 3,
+            oldest_unacked_ms: Some(2100),
+            replay_per_s: 0,
+            thinning: 1,
+        };
+        assert_eq!(
+            describe_health(&health),
+            "lease valid, renewed 950 ms ago, 3 unacknowledged (oldest 2100 ms old), \
+             0 replays a second, keeping 1 sample in 1"
+        );
+        health.lease = LeaseState::NeverHeld;
+        health.since_renewal_ms = None;
+        health.backlog = 0;
+        health.oldest_unacked_ms = None;
+        assert_eq!(
+            describe_health(&health),
+            "no lease yet, never renewed, 0 unacknowledged (oldest none), \
+             0 replays a second, keeping 1 sample in 1"
+        );
+    }
+
+    #[test]
+    fn health_reports_are_counted_and_the_latest_outlives_each_line() {
+        let report = |backlog| Health {
+            time_ms: 1_764_370_000_000,
+            lease: LeaseState::Lapsed,
+            since_renewal_ms: Some(7000),
+            backlog,
+            oldest_unacked_ms: None,
+            replay_per_s: 12,
+            thinning: 4,
+        };
+        let mut counts = Counts::default();
+        counts.health(report(5), 90);
+        counts.health(report(6), 91);
+        assert_eq!((counts.health_reports, counts.health_bytes), (2, 181));
+        assert_eq!(counts.health, Some(report(6)));
+        // A line with nothing new carries everything over.
+        counts.log("bench-1", None, Duration::ZERO);
+        assert_eq!(counts.health_bytes, 181);
+        // A line with a record starts the counts again, but keeps the
+        // latest report: it's still how the site stands.
+        counts.new = 1;
+        counts.log("bench-1", None, Duration::ZERO);
+        assert_eq!((counts.health_reports, counts.health_bytes), (0, 0));
+        assert_eq!(counts.health, Some(report(6)));
+    }
 
     fn record(site: &str, stream: u64, sequence: u64) -> Record {
         Record {

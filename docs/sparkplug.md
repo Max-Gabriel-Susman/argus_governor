@@ -13,7 +13,7 @@ Each site is one edge node, with no devices under it. Its messages go under `spB
 | Type | From | What it carries | QoS | Retained |
 | --- | --- | --- | --- | --- |
 | NBIRTH | the site | every metric, declared with its name, alias and datatype | 0 (tck-id-payloads-nbirth-qos, tck-id-message-flow-edge-node-birth-publish-nbirth-qos) | no (tck-id-payloads-nbirth-retain) |
-| NDATA | the site | one telemetry record, by alias | 0 (tck-id-payloads-ndata-qos) | no (tck-id-payloads-ndata-retain) |
+| NDATA | the site | one telemetry record, or one health report, by alias | 0 (tck-id-payloads-ndata-qos) | no (tck-id-payloads-ndata-retain) |
 | NDEATH | the site, or the broker as its will | `bdSeq` alone | 1 (tck-id-message-flow-edge-node-birth-publish-will-message-qos) | no |
 | NCMD | the host | a lease, an acknowledgment, or a rebirth request, with the time it was sent as the payload's timestamp (tck-id-payloads-ncmd-timestamp) | 0 (tck-id-payloads-ncmd-qos) | no |
 
@@ -73,6 +73,12 @@ The NBIRTH declares each metric with an alias, and NDATA and the host's NCMDs ma
 | `Telemetry/lost` | 25 | UInt64 | no |
 | `Telemetry/stream` | 26 | UInt64 | no |
 | `Telemetry/sequence` | 27 | UInt64 | no |
+| `Site Health/lease_state` | 30 | UInt16: 0 never held, 1 valid, 2 lapsed | no |
+| `Site Health/since_renewal_ms` | 31 | UInt64, null before the first lease | no |
+| `Site Health/backlog` | 32 | UInt64 | no |
+| `Site Health/oldest_unacked_ms` | 33 | UInt64, null with nothing unacknowledged | no |
+| `Site Health/replay_per_s` | 34 | UInt32 | no |
+| `Site Health/thinning` | 35 | UInt32 | no |
 
 The same table heads `crates/sparkplug/src/metrics.rs`, where the aliases and datatypes are defined; its tests check that no two metrics share a name or an alias (`every_metric_has_its_own_name_and_alias`) and that the NBIRTH declares each with its own (`the_birth_declares_every_metric_with_its_alias_and_datatype`). `bdSeq` goes by name alone, in the NBIRTH and the NDEATH, since a host reads the NDEATH without the NBIRTH's aliases in mind.
 
@@ -81,6 +87,18 @@ The same table heads `crates/sparkplug/src/metrics.rs`, where the aliases and da
 A lease is the JSON-lines lease's six fields as six metrics, and the site applies one only when all six arrive in one NCMD, each once, each with a value its datatype holds. Part of a lease, a lease metric given twice, or one with a bad value is refused whole and logged, never applied in part (`a_whole_lease_in_an_ncmd_reaches_the_controller`, `part_of_a_lease_reaches_nothing`). A whole lease then goes to the control loop stamped with when it came off the wire, and the core's lease rules decide whether it counts, as over JSON lines: it must quote this run's boot nonce, its sequence must be above the last one accepted, and its duration is capped ([leases and limits](../README.md#leases-and-limits)). The stand-in host numbers its leases from just above the NBIRTH's `Site/last_lease_sequence`, so a host that restarted carries on without state of its own, and quotes the NBIRTH's `Site/boot_nonce`, which the gateway keeps below 2^53 so that a host holding it as a signed 64-bit integer or a double, as Ignition may, quotes it back unchanged.
 
 Only the primary host issues leases, and the site never renews one itself. A host that stops sending them takes the site to 0 W and 0 var within the last lease's duration, whatever the session is doing: that's the lease's fail-safe behavior, and it holds over Sparkplug as over JSON lines (the outage drill's check 1, over both).
+
+### Site health
+
+The six `Site Health/` metrics are a report on how the site stands, so a host can tell a site that's fine from one that's falling behind without working it out from the records. Each report is an NDATA of its own, sent right after each NBIRTH and then every 10 s while the site is born, in the same seq as the records (`health_goes_up_as_ndata_in_the_same_seq_as_records`). Its metric timestamps are when it was taken. It describes the site as it is now, so it's never stored, never replayed and never marked historical: a report that can't go out because the site isn't born is dropped (`health_is_dropped_while_the_node_isnt_born`), and the next birth brings a fresh one. The host reads a report only when all six metrics are in it, with values their datatypes hold, one timestamp and none marked historical (`read_health`), and tells it from a record by its metrics.
+
+- `lease_state` is the controller's word on its lease: never held since this start, valid, or lapsed. A lapse shows sooner in the records, whose `lease_w` goes null within a second; the report says it in one place.
+- `since_renewal_ms` is how long ago the controller last accepted a lease, by the control loop's own clock, so a host can see renewals arriving late before the lease lapses.
+- `backlog` is how many records are stored and not yet acknowledged, and `oldest_unacked_ms` how old the oldest of them is, from the time its sample was taken.
+- `replay_per_s` is how many records went out again as replays per second since the last report on this connection: high after a reconnect, then 0.
+- `thinning` is the store's policy when full: 1 while it keeps every sample, and n while it keeps one sample in n ([the README](../README.md#store-and-forward)).
+
+The JSON-lines link carries the same report as a `health` message (`governor_uplink::Health`). The gateway takes the lease's state from the control loop each second (`crates/gateway/src/health.rs`), and the store's figures at the moment it reports.
 
 ### The acknowledgment
 

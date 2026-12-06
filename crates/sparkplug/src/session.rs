@@ -9,6 +9,7 @@
 //! | Connecting | `Connected`, a primary host | subscribe to NCMD and the host's STATE | Waiting for the host |
 //! | Waiting for the host | the host's STATE, online | publish the NBIRTH, resend what's unacknowledged | Born |
 //! | Born | a record to send | publish it as NDATA, seq one up | Born |
+//! | Born | a health report | publish it as NDATA, seq one up | Born |
 //! | Born | an NCMD | apply a whole lease, take an ack, or rebirth (a new NBIRTH, seq 0) | Born |
 //! | Born | the host's STATE, offline | publish the NDEATH, disconnect | Down |
 //! | Born | `Shutdown` | publish the NDEATH, disconnect | Down |
@@ -42,6 +43,8 @@
 //!   broker publishes the will only when a connection ends uncleanly.
 
 use crate::codec::{DecodeError, Payload};
+use governor_uplink::Health;
+
 use crate::metrics::{self, Birth, Command, Lease, Refusal, Telemetry};
 use crate::state::State;
 use crate::topic::{Id, Kind, Topic};
@@ -89,6 +92,9 @@ pub enum Event<'a> {
     Received { topic: &'a str, payload: &'a [u8] },
     /// A telemetry record to send. Only while born: see [`Session::is_born`].
     Send(&'a Telemetry),
+    /// The site's health now. Only while born, like a record, but never
+    /// stored: one that comes while the node isn't born is dropped.
+    Report(&'a Health),
     /// The gateway is stopping.
     Shutdown,
 }
@@ -273,14 +279,14 @@ impl Session {
             (Event::Send(record), Phase::Born { bd_seq, seq }) => {
                 let seq = seq.wrapping_add(1);
                 self.phase = Phase::Born { bd_seq, seq };
-                actions.push(Action::Publish(Message {
-                    topic: self.topic(Kind::NData),
-                    payload: metrics::data(now_ms, seq, record).encode(),
-                    qos: QoS::AtMostOnce,
-                    retain: false,
-                }));
+                actions.push(self.ndata(metrics::data(now_ms, seq, record)));
             }
-            (Event::Send(_), _) => {}
+            (Event::Report(health), Phase::Born { bd_seq, seq }) => {
+                let seq = seq.wrapping_add(1);
+                self.phase = Phase::Born { bd_seq, seq };
+                actions.push(self.ndata(metrics::health(now_ms, seq, health)));
+            }
+            (Event::Send(_) | Event::Report(_), _) => {}
             (Event::Shutdown, Phase::Born { bd_seq, .. }) => {
                 actions.push(Action::Publish(self.death(bd_seq)));
                 actions.push(Action::Disconnect);
@@ -293,6 +299,15 @@ impl Session {
             (Event::Shutdown, Phase::Down) => {}
         }
         actions
+    }
+
+    fn ndata(&self, payload: Payload) -> Action {
+        Action::Publish(Message {
+            topic: self.topic(Kind::NData),
+            payload: payload.encode(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+        })
     }
 
     fn received(&mut self, now_ms: u64, topic: &str, payload: &[u8], actions: &mut Vec<Action>) {
@@ -646,6 +661,56 @@ mod tests {
                 .iter()
                 .all(|m| m.timestamp == Some(NOW - 1000))
         );
+    }
+
+    fn health() -> Health {
+        Health {
+            time_ms: NOW - 10,
+            lease: governor_uplink::LeaseState::Valid,
+            since_renewal_ms: Some(1500),
+            backlog: 3,
+            oldest_unacked_ms: Some(2000),
+            replay_per_s: 0,
+            thinning: 1,
+        }
+    }
+
+    #[test]
+    fn health_goes_up_as_ndata_in_the_same_seq_as_records() {
+        let mut session = born();
+        let mut seqs = Vec::new();
+        for n in 1..=300u64 {
+            let actions = if n % 3 == 0 {
+                session.handle(NOW, Event::Report(&health()))
+            } else {
+                session.handle(NOW, Event::Send(&record(n)))
+            };
+            let sent = published(&actions);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "spBv1.0/bench/NDATA/site-1");
+            if n % 3 == 0 {
+                assert_eq!(metrics::read_health(&sent[0].1), Some(health()));
+            }
+            seqs.push(sent[0].1.seq.unwrap());
+        }
+        let expected: Vec<u64> = (1..=300).map(|n| n % 256).collect();
+        assert_eq!(seqs, expected);
+    }
+
+    #[test]
+    fn health_is_dropped_while_the_node_isnt_born() {
+        let mut session = Session::new(config(true), 0);
+        assert_eq!(session.handle(NOW, Event::Report(&health())), []);
+        session.handle(NOW, Event::Connect);
+        assert_eq!(session.handle(NOW, Event::Report(&health())), []);
+        session.handle(NOW, Event::Connected);
+        // Waiting for the host's STATE.
+        assert_eq!(session.handle(NOW, Event::Report(&health())), []);
+        receive(&mut session, STATE, &state(true, 1));
+        let sent = published(&session.handle(NOW, Event::Report(&health())));
+        assert_eq!(sent[0].1.seq, Some(1));
+        receive(&mut session, STATE, &state(false, 2));
+        assert_eq!(session.handle(NOW, Event::Report(&health())), []);
     }
 
     #[test]

@@ -333,6 +333,31 @@ check5_counts() {
     '
 }
 
+# Check 7 on the host's log on stdin: the health each summary line carries,
+# with the lease's duration ($1) and the grace past it ($2), in ms. Prints
+# "valid lapsed never wrong": the lines whose health says the lease is
+# valid, lapsed or never held, and how many say something the lease's
+# timing rules out. A lease is valid for its duration from when it was
+# received, and lapses at the first control step after, so a valid lease
+# was renewed less than the duration and the grace ago, and a lapsed one at
+# least the duration ago. A health field in neither form is wrong too.
+check7_health() {
+    awk -v duration="$1" -v grace="$2" '
+        index($0, " telemetry: ") == 0 || index($0, " health=\"") == 0 { next }
+        match($0, / health="no lease yet, never renewed/) { never++; next }
+        match($0, / health="lease (valid|lapsed), renewed [0-9]+ ms ago/) {
+            h = substr($0, RSTART, RLENGTH)
+            split(h, w, " ")
+            ms = w[4] + 0
+            if (index(h, "valid")) { valid++; if (ms >= duration + grace) wrong++ }
+            else { lapsed++; if (ms < duration) wrong++ }
+            next
+        }
+        { wrong++ }
+        END { printf "%d %d %d %d\n", valid + 0, lapsed + 0, never + 0, wrong + 0 }
+    '
+}
+
 # Check 5's spacing on two files: the gateway runs' start times ($2), and
 # the records the host kept, "time_ms replay" in sequence order ($3), with
 # the least gap allowed between two of the same run ($1, milliseconds).
@@ -388,7 +413,8 @@ drill_fields='
 # The steady stretch's summary lines on stdin: from the second line on, the
 # messages and bytes of each kind, and the time they cover since the first.
 # Prints "ms live live_bytes up leases lease_bytes acks ack_bytes replayed
-# missing".
+# health health_bytes missing". Up is every byte from the site: records,
+# replays, health reports and the rest.
 bandwidth_steady() {
     awk "$drill_fields"'
         {
@@ -397,7 +423,10 @@ bandwidth_steady() {
                 live += f("live")
                 lb = f("live_bytes")
                 live_bytes += lb
-                up += lb + f("replay_bytes") + f("other_bytes")
+                hb = f("health_bytes")
+                health += f("health_reports")
+                health_bytes += hb
+                up += lb + f("replay_bytes") + f("other_bytes") + hb
                 leases += f("leases")
                 lease_bytes += f("lease_bytes")
                 acks += f("acks")
@@ -406,7 +435,7 @@ bandwidth_steady() {
                 span = ms - first
             } else first = ms
         }
-        END { printf "%d %d %d %d %d %d %d %d %d %d\n", span, live, live_bytes, up, leases, lease_bytes, acks, ack_bytes, replayed, missing }
+        END { printf "%d %d %d %d %d %d %d %d %d %d %d %d\n", span, live, live_bytes, up, leases, lease_bytes, acks, ack_bytes, replayed, health, health_bytes, missing }
     '
 }
 

@@ -73,6 +73,68 @@ impl From<SampleLine> for Sample {
     }
 }
 
+/// Where the site's lease stands, as `governor_core::lease::LeaseStatus`
+/// says, without the setpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseState {
+    /// No lease accepted since this start.
+    #[default]
+    NeverHeld,
+    /// A lease in force.
+    Valid,
+    /// The last lease ran out.
+    Lapsed,
+}
+
+impl LeaseState {
+    /// The number Sparkplug carries it as: 0, 1 and 2, in the order above.
+    pub fn code(self) -> u16 {
+        match self {
+            Self::NeverHeld => 0,
+            Self::Valid => 1,
+            Self::Lapsed => 2,
+        }
+    }
+
+    pub fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0 => Some(Self::NeverHeld),
+            1 => Some(Self::Valid),
+            2 => Some(Self::Lapsed),
+            _ => None,
+        }
+    }
+}
+
+/// The site's health at one moment: what the host needs to tell a site
+/// that's keeping up from one that's falling behind, beside the telemetry
+/// itself. Unlike a telemetry record it isn't stored, numbered or
+/// acknowledged: it says how things stand now, sent as each connection
+/// opens and every 10 s while it stays up, and a health message lost with
+/// the link is replaced by the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    /// When it was taken, in milliseconds since the Unix epoch by the site's
+    /// clock.
+    pub time_ms: u64,
+    pub lease: LeaseState,
+    /// How long ago the controller last accepted a lease, by its own clock;
+    /// none since this start if absent.
+    pub since_renewal_ms: Option<u64>,
+    /// Records stored and not yet acknowledged.
+    pub backlog: u64,
+    /// How old the oldest of them is, from the time it was taken; absent
+    /// when there are none.
+    pub oldest_unacked_ms: Option<u64>,
+    /// Records sent again as replays, per second, since the last health
+    /// message on this connection.
+    pub replay_per_s: u32,
+    /// One sample kept in this many while the store is nearly full (1 when
+    /// every sample is kept): see the store's policy when full.
+    pub thinning: u32,
+}
+
 /// What the site sends the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -105,6 +167,10 @@ pub enum FromSite {
         lost: u64,
         sample: Sample,
     },
+    /// The site's health now, once a second while the link is up. Not a
+    /// record: nothing acknowledges it, and a host from before it skips the
+    /// line as one it doesn't know.
+    Health(Health),
 }
 
 /// What the host sends the site.
@@ -278,6 +344,33 @@ mod tests {
         let sample: Sample = serde_json::from_str(unleased).unwrap();
         assert_eq!(sample.output_var, 0);
         assert_eq!(sample.lease_var, None, "no lease, so no setpoint");
+    }
+
+    #[test]
+    fn health_on_the_wire() {
+        let health = FromSite::Health(Health {
+            time_ms: 1_764_370_000_000,
+            lease: LeaseState::Lapsed,
+            since_renewal_ms: Some(12_500),
+            backlog: 40,
+            oldest_unacked_ms: None,
+            replay_per_s: 0,
+            thinning: 1,
+        });
+        let line = serde_json::to_string(&health).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"health","time_ms":1764370000000,"lease":"lapsed","since_renewal_ms":12500,"backlog":40,"oldest_unacked_ms":null,"replay_per_s":0,"thinning":1}"#
+        );
+        assert_eq!(serde_json::from_str::<FromSite>(&line).unwrap(), health);
+    }
+
+    #[test]
+    fn a_lease_state_reads_back_from_its_code() {
+        for state in [LeaseState::NeverHeld, LeaseState::Valid, LeaseState::Lapsed] {
+            assert_eq!(LeaseState::from_code(state.code()), Some(state));
+        }
+        assert_eq!(LeaseState::from_code(3), None);
     }
 
     #[test]

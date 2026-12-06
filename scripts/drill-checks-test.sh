@@ -152,15 +152,24 @@ caught "check 5, two records with no gap between them" "$(check5s "${kept[@]:0:3
 caught "check 5, replays stamped 10 ms apart" "$(check5s "1000 true" "1010 true" "1020 true")" 3 2
 
 # The bandwidth, on the host's summary lines.
-line() { echo "INFO telemetry: connected_ms=$1 live=1 live_bytes=154 replays=$2 replay_bytes=$3 other_bytes=0 leases=$4 lease_bytes=$((172 * $4)) acks=1 ack_bytes=87"; }
-steady=("$(line 1000 0 0 1)" "$(line 2000 0 0 0)" "$(line 3000 1 166 1)")
-# The first line only starts the clock: two seconds, two records and one
-# replay up, one lease and two acks down.
-same "bandwidth, the steady stretch" "2000 2 308 474 1 172 2 174 166 0" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]}")")"
-caught "bandwidth, a line missing its acks" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]:0:2}" "$(line 3000 0 0 1 | sed 's/ acks=1//')")")" 10 1
-caught "bandwidth, a count that isn't a whole number" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]:0:2}" "$(line 3000 0 0 1 | sed 's/live_bytes=154/live_bytes=15.4/')")")" 10 1
+line() { echo "INFO telemetry: connected_ms=$1 live=1 live_bytes=154 replays=$2 replay_bytes=$3 other_bytes=0 leases=$4 lease_bytes=$((172 * $4)) acks=1 ack_bytes=87 health_reports=${5:-0} health_bytes=$((95 * ${5:-0})) health=\"lease valid, renewed 900 ms ago\""; }
+steady=("$(line 1000 0 0 1)" "$(line 2000 0 0 0 1)" "$(line 3000 1 166 1)")
+# The first line only starts the clock: two seconds, two records, one
+# replay and one health report up, one lease and two acks down.
+same "bandwidth, the steady stretch" "2000 2 308 569 1 172 2 174 166 1 95 0" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]}")")"
+caught "bandwidth, a line missing its acks" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]:0:2}" "$(line 3000 0 0 1 | sed 's/ acks=1//')")")" 12 1
+caught "bandwidth, a count that isn't a whole number" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]:0:2}" "$(line 3000 0 0 1 | sed 's/live_bytes=154/live_bytes=15.4/')")")" 12 1
+caught "bandwidth, a line missing its health bytes" "$(bandwidth_steady <<<"$(printf '%s\n' "${steady[@]:0:2}" "$(line 3000 0 0 1 | sed 's/ health_bytes=0//')")")" 12 1
 same "bandwidth, the replays" "3 466 0" "$(bandwidth_replays <<<"$(printf '%s\n' "$(line 1000 2 300 0)" "$(line 2000 1 166 0)")")"
 caught "bandwidth, a line without its replays" "$(bandwidth_replays <<<"$(line 1000 2 300 0 | sed 's/ replays=2//')")" 3 1
+
+# Check 7, with a 6 s lease and a 250 ms grace.
+hl() { echo "INFO telemetry: connected_ms=1 health=\"$1, 0 unacknowledged (oldest none), 0 replays a second, keeping 1 sample in 1\""; }
+health_lines=("$(hl "lease valid, renewed 900 ms ago")" "$(hl "lease lapsed, renewed 7000 ms ago")" "$(hl "no lease yet, never renewed")" "INFO telemetry: connected_ms=1 new=1")
+same "check 7, one of each" "1 1 1 0" "$(check7_health 6000 250 <<<"$(printf '%s\n' "${health_lines[@]}")")"
+caught "check 7, a valid lease renewed past its duration" "$(check7_health 6000 250 <<<"$(hl "lease valid, renewed 6250 ms ago")")" 4 1
+caught "check 7, a lapse before the lease ran out" "$(check7_health 6000 250 <<<"$(hl "lease lapsed, renewed 5999 ms ago")")" 4 1
+caught "check 7, health it can't read" "$(check7_health 6000 250 <<<"$(hl "lease odd")")" 4 1
 
 if ((failed > 0)); then
     echo "drill-checks-test: $failed of $ran cases failed"

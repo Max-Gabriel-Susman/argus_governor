@@ -422,6 +422,12 @@ impl Host {
                     self.record(&node, site, record, bytes);
                 }
             }
+            Heard::Health { node, health } => {
+                // Not a record: nothing to store or acknowledge.
+                if let Some(site) = sites.get_mut(&node) {
+                    site.counts.health(health, bytes);
+                }
+            }
             Heard::InputBirth {
                 node,
                 bd_seq,

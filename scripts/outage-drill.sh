@@ -52,6 +52,14 @@
 # and 2.75 s for the vars on the bench), with every line agreeing. It needs
 # the venv .venv/ with pymodbus, which scripts/ci.sh makes.
 #
+# And a check on the site's health reports, which the gateway sends as each
+# connection opens and every 10 s after, and the host notes in each summary
+# line:
+#   7. The host hears the site's health. Across the drill its summary lines
+#      say the lease was valid and, after an outage, lapsed; never valid when
+#      it was renewed a lease's duration and the grace ago or more, and never
+#      lapsed when it was renewed less than a lease's duration ago.
+#
 # It also measures the link's bandwidth, from the bytes the host counts as
 # they go through its socket and logs once a second: in steady state, over 20 s at full
 # output before phase 1, and per replayed record, over every replay in the
@@ -68,7 +76,7 @@
 #
 #     scripts/outage-drill.sh --sparkplug
 #
-# runs phases 1 to 4 and checks 1 and 2 again with both programs in their
+# runs phases 1 to 4 and checks 1, 2 and 7 again with both programs in their
 # Sparkplug modes (--uplink sparkplug), through the bench's broker
 # (scripts/broker.sh on a loopback port, with certificates from
 # scripts/make-certs.sh in a temporary directory). Two phases go differently
@@ -1121,8 +1129,9 @@ fi
 # being added in as some number.
 bandwidth() {
     local steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes
-    local steady_acks steady_ack_bytes steady_replayed steady_missing replays replay_bytes replay_missing figures
-    read -r steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes steady_acks steady_ack_bytes steady_replayed steady_missing < <(
+    local steady_acks steady_ack_bytes steady_replayed steady_health steady_health_bytes steady_missing
+    local replays replay_bytes replay_missing figures
+    read -r steady_ms steady_live steady_live_bytes steady_up steady_leases steady_lease_bytes steady_acks steady_ack_bytes steady_replayed steady_health steady_health_bytes steady_missing < <(
         bandwidth_steady <<<"$steady_lines"
     )
     read -r replays replay_bytes replay_missing < <(
@@ -1130,23 +1139,37 @@ bandwidth() {
             bandwidth_replays
     )
     if ((steady_missing == 0 && replay_missing == 0 && steady_reconnects == 0 && steady_replayed == 0 &&
-        steady_live >= steady_s * 3 / 4 && steady_ms > 0 && steady_leases > 0 && steady_acks > 0 && replays > 0)); then
+        steady_live >= steady_s * 3 / 4 && steady_ms > 0 && steady_leases > 0 && steady_acks > 0 && steady_health > 0 && replays > 0)); then
         figures=$(awk -v ms="$steady_ms" -v live="$steady_live" -v live_bytes="$steady_live_bytes" -v up="$steady_up" \
+            -v health="$steady_health" -v health_bytes="$steady_health_bytes" \
             -v leases="$steady_leases" -v lease_bytes="$steady_lease_bytes" -v acks="$steady_acks" -v ack_bytes="$steady_ack_bytes" \
             -v replays="$replays" -v replay_bytes="$replay_bytes" -v flagged="$flagged" 'BEGIN {
                 day = 86400000 / ms
                 down = lease_bytes + ack_bytes
                 each = replay_bytes / replays
-                printf "steady over %.1f s, %d records of %.0f bytes each up, and %d leases of %.0f bytes each and %d acknowledgments of %.0f bytes each down: ", ms / 1000, live, live_bytes / live, leases, lease_bytes / leases, acks, ack_bytes / acks
+                printf "steady over %.1f s, %d records of %.0f bytes each and %d health reports of %.0f bytes each up, and %d leases of %.0f bytes each and %d acknowledgments of %.0f bytes each down: ", ms / 1000, live, live_bytes / live, health, health_bytes / health, leases, lease_bytes / leases, acks, ack_bytes / acks
                 printf "%.0f bytes a second up and %.0f down, so %.1f MB a day up and %.1f MB down; ", up * 1000 / ms, down * 1000 / ms, up * day / 1e6, down * day / 1e6
                 printf "%d %s records, %.0f bytes each, so a day of samples replays as %.1f MB", replays, flagged, each, each * 86400 / 1e6
             }')
         say "bandwidth, $counted: $figures"
     else
-        say "bandwidth: couldn't be measured ($((steady_missing + replay_missing)) fields missing or not numbers in the host's summary lines; $steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records, $steady_leases leases and $steady_acks acknowledgments over $steady_ms ms; $replays replays in the drill): FAIL"
+        say "bandwidth: couldn't be measured ($((steady_missing + replay_missing)) fields missing or not numbers in the host's summary lines; $steady_reconnects reconnects and $steady_replayed replayed bytes in the steady stretch, $steady_live records, $steady_health health reports, $steady_leases leases and $steady_acks acknowledgments over $steady_ms ms; $replays replays in the drill): FAIL"
         passed=false
     fi
 }
+
+# Check 7. The site's health, as the host heard it: the health in each of
+# its summary lines, the latest report when the line was written. The
+# outages run past a lease, so the host should hear the lease both valid and
+# lapsed, and never a state the lease's timing rules out.
+read -r health_valid health_lapsed health_never health_wrong < <(check7_health "$duration_ms" "$grace_ms" <"$host_log")
+summary="of the host's summary lines, $health_valid said the lease was valid, $health_lapsed lapsed and $health_never not yet held, and $health_wrong said something the lease's timing rules out"
+if ((health_valid > 0 && health_lapsed > 0 && health_wrong == 0)); then
+    say "check 7, the host hears the site's health: $summary: PASS"
+else
+    say "check 7, the host hears the site's health: $summary: FAIL"
+    passed=false
+fi
 
 if [[ "$sparkplug" == true ]]; then
     bandwidth

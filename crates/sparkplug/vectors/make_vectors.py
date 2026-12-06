@@ -67,16 +67,12 @@ def bits32(value):
 
 
 # The site's metrics, as in crates/sparkplug/src/metrics.rs: name, alias
-# (None for bdSeq) and datatype, in the NBIRTH's order. The NBIRTH now
-# declares Telemetry/ack_stream (alias 5, UInt64) after Telemetry/Ack, and
-# a host's ack carries it. payloads.txt was made before that and hasn't
-# been made again, so this list and the vectors leave it out, and
-# tests/vectors.rs compares the birth vector with the birth less that
-# metric.
+# (None for bdSeq) and datatype, in the NBIRTH's order.
 METRICS = [
     ("bdSeq", None, INT64),
     ("Node Control/Rebirth", 1, BOOLEAN),
     ("Telemetry/Ack", 2, UINT64),
+    ("Telemetry/ack_stream", 5, UINT64),
     ("Site/boot_nonce", 3, UINT64),
     ("Site/last_lease_sequence", 4, UINT32),
     ("Lease/issuer", 10, UINT16),
@@ -93,6 +89,12 @@ METRICS = [
     ("Telemetry/lost", 25, UINT64),
     ("Telemetry/stream", 26, UINT64),
     ("Telemetry/sequence", 27, UINT64),
+    ("Site Health/lease_state", 30, UINT16),
+    ("Site Health/since_renewal_ms", 31, UINT64),
+    ("Site Health/backlog", 32, UINT64),
+    ("Site Health/oldest_unacked_ms", 33, UINT64),
+    ("Site Health/replay_per_s", 34, UINT32),
+    ("Site Health/thinning", 35, UINT32),
 ]
 
 
@@ -107,7 +109,7 @@ def vectors(Payload):
     out.append(("death_bdseq_200", p))
 
     # metrics::birth(NOW, 4, 0, &Birth { boot_nonce: 0xFEED_FACE_CAFE_0042,
-    #     last_lease_sequence: Some(41), acked: Some(77) })
+    #     last_lease_sequence: Some(41), acked: Some(77), stream: 9 })
     p = Payload(timestamp=NOW, seq=0)
     for name, alias, datatype in METRICS:
         m = p.metrics.add(name=name, timestamp=NOW, datatype=datatype)
@@ -119,6 +121,8 @@ def vectors(Payload):
             m.boolean_value = False
         elif name == "Telemetry/Ack":
             m.long_value = 77
+        elif name == "Telemetry/ack_stream":
+            m.long_value = 9
         elif name == "Site/boot_nonce":
             m.long_value = 0xFEEDFACECAFE0042
         elif name == "Site/last_lease_sequence":
@@ -148,6 +152,20 @@ def vectors(Payload):
         else:
             setattr(m, value[0] + "_value", value[1])
     out.append(("data_seq_255_replay_unleased", p))
+
+    # metrics::health(NOW, 1, health): the lease lapsed, renewed 12.5 s
+    # before, 40 records waiting with nothing old enough to say (null), 3
+    # replays a second, one sample kept in 4.
+    p = Payload(timestamp=NOW, seq=1)
+    values = [("int", 2), ("long", 12500), ("long", 40), None,
+              ("int", 3), ("int", 4)]
+    for alias, value in zip(range(30, 36), values):
+        m = p.metrics.add(alias=alias, timestamp=SAMPLE_MS)
+        if value is None:
+            m.is_null = True
+        else:
+            setattr(m, value[0] + "_value", value[1])
+    out.append(("health_seq_1_lapsed", p))
 
     # A lease the way a host may send it, by name with each metric's datatype
     # and no timestamp (metrics::lease_command adds a timestamp and leaves the

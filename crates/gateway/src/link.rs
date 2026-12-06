@@ -16,6 +16,7 @@ use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tracing::{info, warn};
 
 use crate::clock::Clock;
+use crate::health::{self, Meter};
 use crate::telemetry::Telemetry;
 
 /// How long to wait before connecting again, before the jitter.
@@ -53,6 +54,9 @@ pub struct Link {
     pub last_sequence: watch::Receiver<Option<u32>>,
     pub leases: mpsc::Sender<Received>,
     pub samples: mpsc::Receiver<Sample>,
+    /// For the health reports: the lease from the control loop, and the
+    /// replay rate.
+    pub health: Meter,
 }
 
 impl Link {
@@ -127,6 +131,10 @@ impl Link {
             "connected, birth sent"
         );
 
+        // The first health report goes with the first sends, then one every
+        // `health::PERIOD`.
+        self.health.connected();
+        let mut health_due = Instant::now();
         let mut receiver = Receiver::new(BufReader::new(read));
         let mut tick = tokio::time::interval(SEND_PERIOD);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -185,8 +193,16 @@ impl Link {
                             sample: out.record.payload,
                         };
                         send_within(&mut write, &record).await?;
+                        if out.replay {
+                            self.health.replayed();
+                        }
                         let since = waiting.map_or_else(Instant::now, |(_, since)| since);
                         waiting = Some((out.record.sequence, since));
+                    }
+                    if Instant::now() >= health_due {
+                        let report = FromSite::Health(self.health.report(telemetry));
+                        send_within(&mut write, &report).await?;
+                        health_due = Instant::now() + health::PERIOD;
                     }
                     if waiting.is_some_and(|(_, since)| since.elapsed() >= ACK_TIMEOUT) {
                         return Err(io::Error::new(
@@ -241,6 +257,7 @@ pub fn jitter() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::LeaseHealth;
     use crate::store::Store;
     use crate::telemetry::{Backlog, Behind};
     use governor_uplink::send;
@@ -280,6 +297,7 @@ mod tests {
             last_sequence,
             leases,
             samples,
+            health: Meter::new(watch::channel(LeaseHealth::default()).1, Clock::tokio()),
         };
         (link, telemetry(16), samples_tx, leases_rx)
     }
@@ -312,9 +330,80 @@ mod tests {
                 FromSite::Telemetry {
                     sequence, replay, ..
                 } => return (sequence, replay),
-                FromSite::Birth { .. } => {}
+                FromSite::Birth { .. } | FromSite::Health(_) => {}
             }
         }
+    }
+
+    /// Reads from the host's end until a health report arrives.
+    async fn next_health(
+        host: &mut Receiver<BufReader<ReadHalf<DuplexStream>>>,
+    ) -> governor_uplink::Health {
+        loop {
+            if let FromSite::Health(health) = host.next::<FromSite>().await.unwrap().unwrap() {
+                return health;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_goes_up_with_the_first_sends_then_every_10_s() {
+        let (mut link, mut telemetry, _samples, _leases) = link();
+        telemetry.record(sample(1));
+        telemetry.record(sample(2));
+        let (read, write, host) = connection();
+        let host = async move {
+            let (host_read, mut host_write) = split(host);
+            let mut receiver = Receiver::new(BufReader::new(host_read));
+            let start = Instant::now();
+            assert_eq!(next_record(&mut receiver).await, (1, false));
+            assert_eq!(next_record(&mut receiver).await, (2, false));
+            let first = next_health(&mut receiver).await;
+            assert!(start.elapsed() < SEND_PERIOD * 2);
+            assert_eq!((first.backlog, first.replay_per_s), (2, 0));
+            assert_eq!(first.lease, governor_uplink::LeaseState::NeverHeld);
+            assert!(first.oldest_unacked_ms.is_some());
+            let ack = FromHost::Ack {
+                stream: STREAM,
+                through: 2,
+            };
+            send(&mut host_write, &ack).await.unwrap();
+            let second = next_health(&mut receiver).await;
+            let gap = start.elapsed();
+            assert!(
+                gap >= health::PERIOD && gap < health::PERIOD + SEND_PERIOD * 2,
+                "{gap:?}"
+            );
+            assert_eq!((second.backlog, second.oldest_unacked_ms), (0, None));
+        };
+        let (session, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        session.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_counts_the_replays_after_a_reconnect() {
+        let (mut link, mut telemetry, _samples, _leases) = link();
+        for n in 1..=3 {
+            telemetry.record(sample(n));
+        }
+        // The first connection sends the three, then drops unacknowledged.
+        let (read, write, host) = connection();
+        let host = async move {
+            let (host_read, _host_write) = split(host);
+            let mut receiver = Receiver::new(BufReader::new(host_read));
+            assert_eq!(next_health(&mut receiver).await.replay_per_s, 0);
+        };
+        let (_, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
+        telemetry.reconnected();
+        // The second sends them again as replays, and says so.
+        let (read, write, host) = connection();
+        let host = async move {
+            let (host_read, _host_write) = split(host);
+            let mut receiver = Receiver::new(BufReader::new(host_read));
+            assert_eq!(next_record(&mut receiver).await, (1, true));
+            assert_eq!(next_health(&mut receiver).await.replay_per_s, 3);
+        };
+        let (_, ()) = tokio::join!(link.session(read, write, &mut telemetry), host);
     }
 
     #[tokio::test(start_paused = true)]
@@ -492,6 +581,10 @@ mod tests {
             last_sequence,
             leases,
             samples,
+            health: Meter::new(
+                watch::channel(LeaseHealth::default()).1,
+                Clock::start().unwrap(),
+            ),
         };
         let mut store = Store::in_memory(1000, STREAM);
         store.slow_writes(Duration::from_millis(200));
