@@ -63,8 +63,8 @@
 # runs the gateway under strace instead, with every fsync and fdatasync held
 # up 2 s, for 30 s at full output, and checks that the control loop kept its
 # 10 Hz (no gap over 150 ms between two steps) and that leases kept getting
-# through (the output held at 3000 W and 1500 var). It needs strace, and CI
-# doesn't run it yet.
+# through (the output held at 3000 W and 1500 var). It needs strace, and in a
+# container ptrace (--cap-add=SYS_PTRACE, as CI's container has).
 #
 #     scripts/outage-drill.sh --sparkplug
 #

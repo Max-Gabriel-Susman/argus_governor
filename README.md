@@ -370,13 +370,14 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 9. the dependency policy in `deny.toml` (`cargo deny`);
 10. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
-12. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can.
+12. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
+13. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can.
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
 The policy allows five licenses (Apache-2.0, ISC, MIT, MPL-2.0 and Unicode-3.0), and BSD-3-Clause for the `subtle` crate alone, bans the non-commercial `dnp3` and `rodbus` crates by name, fails on RustSec advisories, and accepts crates from crates.io only. A license joins the list deliberately, when a dependency needs it: ISC came with ring, the MQTT client's TLS crypto, and `subtle` with rustls.
 
-CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container, started with `--cap-add=NET_ADMIN` for the drill over a bad link, on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
+CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container, started with `--cap-add=NET_ADMIN` for the drill over a bad link and `--cap-add=SYS_PTRACE` for the slow-disk run, on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
 
 ## State machines
 
@@ -629,7 +630,7 @@ outage-drill: bandwidth, JSON lines, payload bytes counted by the host at its so
 outage-drill: PASS, in 96 s; the logs are in target/drill
 ```
 
-Phase 5 needs the venv `.venv/` with pymodbus, which `scripts/ci.sh` makes, and `scripts/outage-drill.sh --battery` runs it, and its check, alone, in about 20 s. Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, every status line carries the widest gap between two control steps, no gap is over 150 ms, and the output is held at 3000 W and 1500 var, never below either and never above. CI doesn't run that yet, since strace in CI's container is untested.
+Phase 5 needs the venv `.venv/` with pymodbus, which `scripts/ci.sh` makes, and `scripts/outage-drill.sh --battery` runs it, and its check, alone, in about 20 s. Its logs, the host's record file and the gateway's store stay in `target/drill`. `scripts/outage-drill.sh --slow-disk` runs the gateway under strace instead, with every fsync and fdatasync held up 2 s, and checks that the control loop keeps its 10 Hz and leases keep getting through: for 30 s at full output, every status line carries the widest gap between two control steps, no gap is over 150 ms, and the output is held at 3000 W and 1500 var, never below either and never above. `scripts/ci.sh` runs it after the drill over Sparkplug; strace needs ptrace, which CI's container gets with `--cap-add=SYS_PTRACE`, and without strace or ptrace the step says SKIP and passes, unless `DRILL_SLOW_DISK_STRICT` is 1, as in CI.
 
 The checks' arithmetic is in `scripts/drill-checks.sh`, which the drill sources: each checker reads what the drill collected and prints its figures, and the drill words the verdicts. `scripts/drill-checks-test.sh` runs each checker on canned lines: ones it must pass, with every figure it prints checked, and ones with a single fault it must catch (a sample at 3001 W past the bound, a magnitude rising, a zero age that moves, data from a node that isn't born, two records with no gap between them, a summary line missing a field). `scripts/ci.sh` runs it before the drills, and it takes well under a second.
 

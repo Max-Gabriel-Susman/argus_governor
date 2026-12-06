@@ -65,7 +65,12 @@
 #      any data, a killed gateway's will, and history (replays and an
 #      outage's backlog) flagged is_historical with its original times; and
 #      the link's bandwidth measured over Sparkplug too;
-#  12. the outage drill over a bad link (scripts/outage-drill.sh --netem),
+#  12. the outage drill on a slow disk (scripts/outage-drill.sh
+#      --slow-disk): the gateway under strace with every fsync held up 2 s,
+#      its control loop still at 10 Hz and its output still at its
+#      setpoints. It needs strace and ptrace; without them it says SKIP
+#      and passes, unless DRILL_SLOW_DISK_STRICT is 1, as in CI;
+#  13. the outage drill over a bad link (scripts/outage-drill.sh --netem),
 #      with each profile: flapping, slow and lossy, each with two cuts of
 #      13 s, checks 1 and 2 judged from the cuts, and check 6, the gateway
 #      noticing each cut before it ends. Each needs nft and
@@ -79,7 +84,7 @@
 #      could have checked it and the drill doesn't say it did.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
-# objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, mosquitto
+# objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace, mosquitto
 # (with its system service disabled: the test runs its own), openssl,
 # python3 with its venv module (python3-venv), git, and curl, xz and g++
 # for the PLC's check; pip fetches pymodbus, and the PLC's check fetches
@@ -214,6 +219,19 @@ scripts/outage-drill.sh
 
 step "Outage drill over Sparkplug"
 scripts/outage-drill.sh --sparkplug
+
+step "Outage drill on a slow disk"
+# strace needs ptrace, which a container gets with --cap-add=SYS_PTRACE, as
+# CI's is. Without strace, or where it can't trace, this says SKIP and
+# passes, unless DRILL_SLOW_DISK_STRICT is 1, as in CI, which fails.
+if command -v strace >/dev/null && strace -f -qq -o /dev/null true 2>/dev/null; then
+    scripts/outage-drill.sh --slow-disk
+elif [[ "${DRILL_SLOW_DISK_STRICT:-0}" == 1 ]]; then
+    echo "ci: the slow-disk drill needs strace, and ptrace (in a container, --cap-add=SYS_PTRACE)" >&2
+    exit 1
+else
+    echo "ci: SKIP: no strace here, or it can't trace (in a container, --cap-add=SYS_PTRACE)"
+fi
 
 # Whether nft can check a ruleset here: as a user that may change
 # nftables, or in a new user and network namespace.

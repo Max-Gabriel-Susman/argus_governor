@@ -19,6 +19,8 @@ env:
   # CAP_NET_ADMIN; a kernel without netem still skips its two netem
   # profiles.
   DRILL_NETEM_STRICT: "1"
+  # The slow-disk drill fails rather than skips without strace or ptrace.
+  DRILL_SLOW_DISK_STRICT: "1"
   # Pinned, and checked against the checksum published with the release.
   CARGO_DENY_VERSION: "0.22.2"
   CARGO_DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
@@ -29,10 +31,12 @@ jobs:
     # container on GitHub's 24.04 runner: GitHub is retiring its 22.04 image.
     runs-on: ubuntu-24.04
     # NET_ADMIN lets the outage drill shape and cut the gateway's link on
-    # lo with nftables and netem (scripts/outage-drill.sh --netem).
+    # lo with nftables and netem (scripts/outage-drill.sh --netem), and
+    # SYS_PTRACE lets strace hold up the gateway's fsyncs in the slow-disk
+    # run (scripts/outage-drill.sh --slow-disk).
     container:
       image: ubuntu:22.04
-      options: --cap-add=NET_ADMIN
+      options: --cap-add=NET_ADMIN --cap-add=SYS_PTRACE
     timeout-minutes: 30
     defaults:
       run:
@@ -43,7 +47,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf sqlite3 \
-            python3 python3-venv mosquitto openssl iproute2 nftables \
+            python3 python3-venv mosquitto openssl iproute2 nftables strace \
             g++ xz-utils
 
       # Actions are pinned to commits; each comment names the release.
