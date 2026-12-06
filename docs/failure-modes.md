@@ -179,6 +179,21 @@ The updater, `governor_updater`, and the update server, `governor_fleet` ([docs/
 | The gateway tries to reach an address no drop-in allows | the unit's IP address filter | The connection fails; nothing leaves the host | `scripts/deploy-check.sh` verifies the unit; not run under systemd yet |
 | The site's PCRs change (a firmware update, Secure Boot's keys) with its key in the TPM | the TPM, against the key's policy | The TPM refuses to sign, so the site can't connect to the update server until the key is made again | `scripts/tpm-check.sh`, step 4, against swtpm |
 
+## Remote access
+
+The access service, the gateway's sshd, the tunnel and the reaper ([docs/remote-access.md](remote-access.md)). The access drill (`scripts/access-drill.sh`, in CI) runs them as plain processes on loopback; none has run under systemd on the box, or with a relay on a real host.
+
+| Failure | Noticed by | What happens | Shown by |
+| --- | --- | --- | --- |
+| A certificate past its end, for another site, from another CA, or a plain key | the gateway's sshd: the certificate's validity, its principals against the principals file, `TrustedUserCAKeys`, `AuthorizedKeysFile none` | Refused at login, and logged | access drill, checks 6 and 7 |
+| A session outlives its grant | the reaper, from the end in the certificate's key ID | Ends the session's sshd processes (SIGTERM, then SIGKILL after 2 s) and logs it | access drill, check 8; `a_session_ends_when_its_grant_does`, `no_session_outlives_its_grant_and_each_ends_once` (access) |
+| A grant must end now: a lost laptop, an operator who left | `governor_access revoke`, then `governor_fleet revocations` and the rollout | The updater installs the list, sshd refuses the certificate at its next login, and the reaper ends its open sessions | access drill, check 10; `a_revoked_certificate_ends_its_session_before_its_grant_does`, `a_revoked_grant_is_in_a_list_both_readers_agree_on` (access) |
+| A revocation list that was cut short or changed on the way | its length and SHA-256, from the signed rollout | The updater keeps the list it has; the reaper keeps the last list it could read | `a_revocation_list_rides_in_the_rollout_and_a_bad_entry_is_refused` (updater), `cut_short_or_with_junk_is_refused` (access) |
+| A `plc` grant asks for a forward to anything but the PLC, or for a command | the principals file's `permitopen` and `command="/bin/false"` | Refused (the forward) or `/bin/false` (the command), logged | access drill, checks 3 and 4 |
+| The uplink drops, or the relay restarts | ssh's `ServerAliveInterval` and `ExitOnForwardFailure` | autossh builds the tunnel again, within about 30 s of the relay coming back | access drill, check 9 (the relay's sshd stopped and started) |
+| The record is written by two commands at once, or edited by hand out of order | the lock on `grants.jsonl`, and replaying it | One waits for the other; a record that doesn't follow on is refused and nothing is signed | `a_record_that_doesnt_follow_on_is_refused` (access) |
+| The reaper stops | systemd: it's bound to the gateway's sshd (`BindsTo=`) and restarted | Restarted, and on start it reads the last 8 hours of sshd's log, the longest a grant can run, so no open session is missed | not run under systemd yet |
+
 ## Not handled yet
 
 - A real host's side: its database. The stand-in host has TLS and Sparkplug B's STATE topic in its Sparkplug mode, but it isn't a real host.

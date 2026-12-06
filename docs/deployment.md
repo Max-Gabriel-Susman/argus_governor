@@ -1,6 +1,6 @@
 # Deploying the gateway
 
-**Built and checked in CI's container, not installed on a real host yet.** The files in `deploy/` are how a site runs the gateway and its updater under systemd on Ubuntu 22.04: the units, their user, the host OS's archive snapshot, and the site's key in the TPM. `scripts/deploy-check.sh` checks every unit with `systemd-analyze verify`, and listens on a socket standing in for systemd's to check that the gateway says it's ready, pings the watchdog every second and says when it's stopping; and `scripts/tpm-check.sh` checks the TPM key against swtpm, a software TPM. Neither the workstation nor the box has run them under systemd yet.
+**Built and checked in CI's container, not installed on a real host yet.** The files in `deploy/` are how a site runs the gateway and its updater under systemd on Ubuntu 22.04: the units, their users, the host OS's archive snapshot, the site's key in the TPM, and remote access (the gateway's own sshd, the tunnel and the reaper). `scripts/deploy-check.sh` checks every unit with `systemd-analyze verify`, and listens on a socket standing in for systemd's to check that the gateway says it's ready, pings the watchdog every second and says when it's stopping; and `scripts/tpm-check.sh` checks the TPM key against swtpm, a software TPM. Neither the workstation nor the box has run them under systemd yet.
 
 ## The files
 
@@ -14,7 +14,13 @@
 | `deploy/apt-snapshot.sh` | What that unit runs: sources for one snapshot date, then an upgrade to it |
 | `deploy/apt/ubuntu-snapshot.sources.in` | The sources file it fills in, in apt's deb822 format |
 | `deploy/host-os-update.sh` | What the updater runs for a host OS bundle: it starts the snapshot unit for the bundle's date |
-| `deploy/governor.sysusers.conf` | The `governor` user, for systemd-sysusers |
+| `deploy/governor.sysusers.conf` | The users, for systemd-sysusers: `governor` for the gateway, `governor-operator`, the account every operator's certificate logs in to, and `governor-tunnel`, which holds the tunnel's key |
+| `deploy/ssh/sshd_config` | The gateway's second sshd, for remote access only ([docs/remote-access.md](remote-access.md)): `127.0.0.1:2222`, certificates from the access service's CA and nothing else, the revocation list the updater installs, and `LogLevel VERBOSE` for the record |
+| `deploy/governor-sshd.service` | That sshd, checked with `sshd -t` before it starts and before a reload, reaching nothing but loopback |
+| `deploy/governor-sshd.service.d/plc.conf.example` | A drop-in naming the PLC's address, for a site with a `plc` role: the forward to it is a connection sshd opens |
+| `deploy/governor-tunnel.service` | The outbound tunnel to the relay, autossh as `governor-tunnel`, settings in `/etc/governor/tunnel.env` |
+| `deploy/governor-tunnel.service.d/relay.conf.example` | A drop-in naming the relay's address, the one place the tunnel may reach |
+| `deploy/governor-reaper.service` | The reaper, bound to the gateway's sshd: it ends sessions past their grant or revoked, with only the capabilities to see and end sshd's processes |
 | `deploy/tpm-site-key.sh` | The site's TLS key in the TPM: makes it, prints its public half, signs with it |
 
 ## Installing (not run yet)
@@ -34,11 +40,45 @@ install -m 644 deploy/apt/ubuntu-snapshot.sources.in /opt/governor/deploy/apt/
 install -m 644 deploy/*.service /etc/systemd/system/
 ```
 
+The updater's unit passes `--revocations /var/lib/governor-updater/revoked.krl`, where it installs the revocation list from the rollout; `governor-updater-previous.service` doesn't, since an older binary may not know the option.
+
 Then the site's settings, which aren't in the repository: `/etc/governor/gateway.env` with `GOVERNOR_GATEWAY_ARGS`, `/etc/governor/updater.env` with `GOVERNOR_UPDATER_ARGS`, and a drop-in for each unit with the addresses it may reach. Then `systemctl daemon-reload` and `systemctl enable --now governor-gateway governor-updater`. The checkoff list outside the repository has the same steps, with what to look for at each.
+
+## Remote access (not run yet)
+
+On the access service's machine, once: `governor_access init /srv/access`, which makes its two CAs. Then for each site, with the gateway installed as above and `openssh-server` and `autossh` from Ubuntu's archive (the host's own sshd can stay off; this one is separate):
+
+```bash
+install -d -m 755 /etc/governor/ssh /etc/governor/tunnel
+install -m 644 deploy/ssh/sshd_config /etc/governor/ssh/
+ssh-keygen -t ed25519 -N '' -f /etc/governor/ssh/ssh_host_ed25519_key
+# on the access service: sign it, and copy the certificate and user_ca.pub back
+governor_access host-cert /srv/access --site bench-1 --key ssh_host_ed25519_key.pub \
+    --out ssh_host_ed25519_key-cert.pub
+install -m 644 user_ca.pub ssh_host_ed25519_key-cert.pub /etc/governor/ssh/
+governor_access principals --site bench-1 --plc 10.98.0.10:502 >/etc/governor/ssh/principals
+# an empty revocation list, until the first rollout brings one: sshd refuses
+# every key if the file it names can't be read
+install -d -m 700 /var/lib/governor-updater
+ssh-keygen -k -f /var/lib/governor-updater/revoked.krl
+# the tunnel's key, and the relay's host CA pinned
+ssh-keygen -t ed25519 -N '' -f /etc/governor/tunnel/id_ed25519
+chown governor-tunnel: /etc/governor/tunnel/id_ed25519
+printf '@cert-authority * %s\n' "$(cat host_ca.pub)" >/etc/governor/tunnel/known_hosts
+printf 'RELAY_HOST=relay.example.net\nRELAY_PORT=22\nSITE_PORT=10001\n' >/etc/governor/tunnel.env
+install -D -m 644 deploy/governor-tunnel.service.d/relay.conf.example \
+    /etc/systemd/system/governor-tunnel.service.d/relay.conf   # then set the relay's address
+install -D -m 644 deploy/governor-sshd.service.d/plc.conf.example \
+    /etc/systemd/system/governor-sshd.service.d/plc.conf       # then set the PLC's address
+systemctl daemon-reload
+systemctl enable --now governor-sshd governor-reaper governor-tunnel
+```
+
+On the relay, the tunnel's key goes in with its port (`governor_access tunnel-key --site bench-1 --port 10001 --key id_ed25519.pub`), and the site joins the relay's principals file (`governor_access relay-principals --sites FILE`). `fleet/relay/sshd_config.example` is the relay's sshd_config, and `fleet/ssh_config.example` the operator's client config.
 
 ## The network
 
-Both units start with `IPAddressDeny=any` and `IPAddressAllow=localhost`, so a unit reaches nothing but loopback until a drop-in names more. Neither listens on a socket, so the addresses allowed are the peers of the connections each opens: for the gateway, the broker and the battery and PLC on the site's LAN; for the updater, the update server. systemd enforces this with a BPF program on the unit's cgroup, so it holds whatever the binary does.
+Every unit starts with `IPAddressDeny=any` and `IPAddressAllow=localhost`, so a unit reaches nothing but loopback until a drop-in names more. The addresses allowed are the peers of the connections each unit opens or takes: for the gateway, the broker and the battery and PLC on the site's LAN; for the updater, the update server; for the tunnel, the relay. The gateway's sshd takes connections only from the tunnel, on loopback, and opens one kind: a `plc` grant's forward, so a site with that role allows the PLC's address in its drop-in and nothing else. systemd enforces this with a BPF program on the unit's cgroup, so it holds whatever the binary does.
 
 The host OS update runs in its own unit, `governor-apt-snapshot@.service`, which reaches the archive mirror. That keeps the updater's own list to the update server.
 

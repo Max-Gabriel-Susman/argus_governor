@@ -1,6 +1,6 @@
 # Remote access, and the threat model
 
-**Planned. Nothing in this document is built.** It's the specification remote access (milestone 4d) will be built to, and the threat model the site's design answers to, written first so they can be reviewed first. The choices in it are decided (Nov 30), with the alternatives that were considered under "Considered, and why not". Two of them depart from a first reading of the tools: the certificate's key ID carries the grant's end time, so the reaper needs nothing but sshd's log, and the shell role is `restrict,pty`, since `restrict` alone gives no terminal. Durations marked "to start" are starting points.
+**Built, checked in CI's container by the access drill, not run on the box or a real relay.** This is the specification remote access (milestone 4d) was built to, and the threat model the site's design answers to, written first so they could be reviewed first. The choices in it were decided on Nov 30, with the alternatives that were considered under "Considered, and why not". Where the build differs from the first draft, the text says so, and [As built](#as-built) lists the files and the differences. Two of them depart from a first reading of the tools: the certificate's key ID carries the grant's end time, so the reaper needs nothing but sshd's log, and the shell role is `restrict,pty`, since `restrict` alone gives no terminal. Durations marked "to start" are starting points.
 
 ## What it promises
 
@@ -17,7 +17,7 @@
 3. **The certificate.** The access service signs the operator's public key with `ssh-keygen -s`: the principal `<site>.<role>`, validity from now to the grant's end (`-V`), a serial number (`-z`), and a key ID (`-I`) that names the grant and its end time. The key ID is signed with the rest of the certificate, so the gateway can trust what it says.
 4. **The connection.** The operator connects through the relay as a jump host to the site's port. The gateway's sshd presents a host certificate signed by the fleet's host CA, which the operator's client trusts with an `@cert-authority` line, so there's no host key to accept by hand.
 5. **The checks.** The gateway's sshd trusts user certificates from the access service's CA only (`TrustedUserCAKeys`), refuses passwords and plain keys (`AuthenticationMethods publickey`, and `AuthorizedKeysFile none`, since sshd's default reads `.ssh/authorized_keys` and `.ssh/authorized_keys2`, so leaving the option out would still let a plain key in), refuses certificates in its revocation list (`RevokedKeys`), and maps the certificate's principal to what the session may do through `AuthorizedPrincipalsFile`.
-6. **The record.** At `LogLevel VERBOSE`, sshd logs each certificate it accepts, with its key ID and serial, and each forward it opens. The relay logs each connection to a site's port.
+6. **The record.** At `LogLevel VERBOSE`, sshd logs each certificate it accepts, with its key ID and serial, and each forward it refuses. OpenSSH 8.9 doesn't log a forward it allows, at any level, so for a `plc` grant the accepted line is the record that the forward was possible: the role allows one destination and nothing else. The relay logs each login, with the same key ID and serial, since the operator's certificate is what it checks too.
 7. **The end.** The operator logs out, or the reaper ends the session when its grant runs out.
 
 ## Roles
@@ -26,20 +26,24 @@ Each line of the `AuthorizedPrincipalsFile` names a principal, with the options 
 
 | Principal | Options | What it allows |
 | --- | --- | --- |
-| `<site>.shell` | `restrict,pty` | a shell on the gateway, and nothing else: no forwarding of any kind (`restrict` turns off the terminal too, so `pty` gives it back) |
+| `<site>.shell` | `restrict,pty` | a shell on the gateway, and nothing else: no forwarding of any kind at the gateway (`restrict` turns off the terminal too, so `pty` gives it back) |
 | `<site>.plc` | `restrict,port-forwarding,permitopen="<plc address>:502",command="/bin/false"` | a forward to the PLC's Modbus TCP port, and nowhere else; no shell, and no command |
 
 `restrict` turns off forwarding, the terminal, the agent and X11, but not running a command: without a forced command, a `plc` certificate could still run `ssh <site> <any command>` on the gateway. So the `plc` role forces `/bin/false`. The operator opens the forward with `ssh -N -L`, which asks for no session, so the forced command never runs; any session the client does ask for runs `/bin/false` and ends. `ForceCommand` in a `Match` block in `sshd_config` would do the same; the option in the principals file keeps everything a role allows on its one line.
 
 A forward to anything not named is refused by sshd. A grant for one site carries that site's principal, so it opens no other site.
 
+The certificate itself carries `permit-port-forwarding` for both roles, and `permit-pty` for `shell`, with every other permission cleared. That's for the relay: a jump through it is a forward there (to the site's port), and sshd checks the certificate's permissions before the principals line's. At the gateway the principals line is narrower and wins, so a `shell` grant still opens no forward there. The relay's principals file lets each site's principals open that site's port on its loopback and nothing else, so at the relay too, one site's grant opens no other.
+
 ## The reaper
 
-Ubuntu 22.04's OpenSSH 8.9p1 checks a certificate's validity when a session starts, and never again: a session started a minute before its certificate expires runs on for as long as the operator stays. `ChannelTimeout` arrived in OpenSSH 9.2, and it ends idle channels, not expired ones. So the gateway runs a reaper, a small service that follows sshd's log in the journal. For each accepted certificate it notes the session's sshd process and the end time from the key ID. When that time comes, or when the certificate's serial shows up in the revocation list, it ends the process, and logs that it did.
+Ubuntu 22.04's OpenSSH 8.9p1 checks a certificate's validity when a session starts, and never again: a session started a minute before its certificate expires runs on for as long as the operator stays. `ChannelTimeout` arrived in OpenSSH 9.2, and it ends idle channels, not expired ones. So the gateway runs a reaper, a small service that follows sshd's log in the journal. For each accepted certificate it notes the session's connection and the end time from the key ID. When that time comes, or when the certificate's serial or key shows up in the revocation list, it finds the sshd processes holding that connection's socket (through `/proc/net/tcp` and each process's open files), sends them SIGTERM, then SIGKILL if the socket is still there after 2 s, and logs that it did. A login with a plain key, or a key ID it can't read, can't happen with the gateway's sshd_config; if one did, the reaper ends it at once rather than let it run with no end.
 
 ## Revocation
 
-Certificates are short, so most of the time expiry is revocation. For an emergency (a lost laptop, an operator who left), the access service adds the key or the serial to a key revocation list (`ssh-keygen -k`). The list reaches sites as a signed target through the update channel ([docs/ota.md](ota.md)), so it's authenticated and its freshness is checked, and the reaper ends any session it names.
+Certificates are short, so most of the time expiry is revocation. For an emergency (a lost laptop, an operator who left), the access service adds the key or the serial to a key revocation list (`ssh-keygen -k`). The list reaches sites through the update channel ([docs/ota.md](ota.md)), so it's authenticated and its freshness is checked, and the reaper ends any session it names.
+
+The first draft had the list as a signed target. As built, it rides in the rollout instead: `governor_fleet revocations` puts its length and SHA-256 in the next rollout, signed by the rollout key, and the list itself beside the metadata. A target would need the targets key, which lives on the build machine, offline; an emergency can't wait for someone to fetch it. The rollout key is online on the update server, and the rollout's expiry and version make the list fresh: a site that sees an old rollout refuses it as it would for an update. The updater checks the list's length and hash, then installs it where the gateway's sshd reads it (`RevokedKeys`), and sshd reads that file at every login. The length and hash matter: a list cut at a section boundary still parses, as a shorter list.
 
 ## Considered, and why not
 
@@ -94,6 +98,55 @@ The Level 1 field network is trusted only because it's physically isolated: a di
 - Keeping the site running through an attack on its uplink: the design chooses to give up the output instead.
 - Whether a lease should carry a MAC from the primary host, so a compromised gateway can't forge one. That's an open question; until it's settled, the node's clamps bound what a forged lease can do.
 
+## As built
+
+| Piece | Where | What it is |
+| --- | --- | --- |
+| The access service | `crates/access`, the `governor_access` binary | the record of grants, signing with `ssh-keygen`, the revocation list, and the files the gateway and the relay read |
+| The record | `grants.jsonl` in the service's directory | one JSON line per event (request, approve, revoke, revoke-key), appended under a lock and synced; read back by replaying it, which refuses anything out of order |
+| The reaper | `crates/access`, the `governor_reaper` binary, shipped in the gateway's bundle | follows the gateway's sshd log, ends sessions past their grant or revoked |
+| The gateway's sshd | `deploy/ssh/sshd_config`, `deploy/governor-sshd.service` | a second sshd on `127.0.0.1:2222`, for grants only; the host's own sshd, if any, is left alone |
+| The tunnel | `deploy/governor-tunnel.service`, settings in `/etc/governor/tunnel.env` | autossh to the relay, as the `governor-tunnel` user |
+| The reaper's unit | `deploy/governor-reaper.service` | bound to the gateway's sshd, with only the capabilities it needs to see and end sshd's processes |
+| The relay | `fleet/relay/sshd_config.example` | an example: `tunnel` for the gateways' keys, `operator` for grants, no shell for either |
+| The operator's client | `fleet/ssh_config.example` | the relay as a jump host, the site by its host certificate |
+
+A grant, from request to certificate:
+
+```bash
+governor_access request /srv/access --site bench-1 --role plc --length 1h \
+    --key ~/.ssh/governor.pub --requester gabe --reason "check the heartbeat"
+governor_access approve /srv/access 1 --approver ops --out ~/.ssh/governor-cert.pub
+ssh -N -L 1502:10.98.0.10:502 bench-1
+```
+
+Decisions the build made:
+
+- **The key ID** is `grant=SERIAL;site=SITE;role=ROLE;end=YYYYMMDDTHHMMSSZ`, and the reaper refuses one whose serial doesn't match the certificate's. The end is exact; the start is a minute early, for clocks that are a little behind.
+- **Lengths** are 1 s to 8 h, 1 h by default. A second is short, but the drill needs grants that end in seconds.
+- **Operators' keys** are Ed25519 or ECDSA, on disk or on a security key. RSA is refused, so an RSA key made by a chip with the ROCA flaw (as the box's TPM has) can't be used, and there's one less key type to reason about.
+- **Approval** is recorded with the approver's name. An approver who is also the requester is noted on the terminal, not refused: the bench has one person.
+- **The list's version** is the number of revocations recorded, so a site can tell an older list from a newer one.
+- **Host certificates** name the site as their principal (and `relay` for the relay), last 365 days by default, and operators trust them with one `@cert-authority *` line; the client config's `HostKeyAlias` makes each site's name the one checked, whatever address the jump reaches it at.
+- **`ssh-keygen` runs with `TZ=UTC`**, since `-V` reads times in the local zone.
+
+Where the build differs from the first draft: both roles' certificates carry port forwarding (see [Roles](#roles)); allowed forwards aren't logged (see the record above); and the revocation list rides in the rollout, not as a target (see [Revocation](#revocation)).
+
 ## The drill
 
-Planned with milestone 4d, PASS or FAIL: an expired certificate is refused; a grant that runs out mid-session ends the session; a forward to anything but the named PLC is refused; the tunnel comes back after an uplink outage; and nothing reaches the gateway's sshd except through the tunnel.
+`scripts/access-drill.sh`, run by `scripts/ci.sh`, PASS or FAIL, as root, all on loopback. The access service, the relay's sshd from the example, the gateway's sshd from `deploy/ssh/sshd_config`, the tunnel with the unit's own command line, the reaper, and stand-ins for the PLC and for something else on the field network (simulated: each answers with its name). Operators connect as `fleet/ssh_config.example` says, through the relay. In order:
+
+1. Only loopback listens: the gateway's sshd, and the relay's port for the site.
+2. A `plc` grant reaches the PLC, and the gateway's log has its key ID and serial.
+3. The same grant's forward to anything else is refused, and logged.
+4. A `plc` grant runs no command.
+5. A `shell` grant gets a shell, and no forward to the PLC.
+6. Another site's grant, a certificate from another CA and a plain key are refused.
+7. An expired certificate is refused.
+8. A grant that runs out mid-session: the reaper ends the session.
+9. An uplink outage (simulated: the relay's sshd is stopped, then started again): the tunnel comes back, and the PLC is reached through it.
+10. A revocation, with `governor_access revoke` and `governor_fleet revocations`: the updater installs the list from the rollout, the gateway's sshd refuses the certificate, the reaper ends its open session, and a new grant still works.
+
+Two settings differ from the repository's configs: `UsePAM no`, since PAM's session modules want a login system a container doesn't have, and `StrictModes no`, since the drill's files live under a temporary directory. The drill adds its users to `/etc/passwd` and its kin inside a mount namespace of its own; CI's container can't make one, so there `ACCESS_DRILL_THROWAWAY=1` lets it change the files in place and put them back.
+
+Not run yet: the gateway's sshd, tunnel and reaper under systemd on the box, and a relay on a real host across the internet.

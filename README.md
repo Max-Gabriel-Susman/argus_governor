@@ -37,7 +37,8 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
 | PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for the Arduino Opta under OpenPLC v4, checked compiled, and an earlier version built in the editor and uploaded to the Opta with no errors, but not yet checked on the board: [`plc/governor_plc`](#the-plcs-trip), an editor project compiled with STruC++ the way OpenPLC Editor 4.4.0 does and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`. The Opta's acceptance test (milestone 5b) comes next |
 | 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's updates wait for milestone 6 |
-| Specs | Remote access with its threat model, written as a specification to review before it's built | Drafted: [docs/remote-access.md](docs/remote-access.md). Nothing in it is built. How the node's loader is authenticated ([docs/ota.md](docs/ota.md#how-the-loader-is-authenticated)) is still open |
+| 4d Remote access | Short SSH certificates for one site and one role, an outbound tunnel to a relay, the PLC only through a grant that names it, a reaper for sessions that outlive their grant, and revocation through the update channel, with the threat model | Built, checked in CI's container, not run on the box or a real relay: `governor_access` and `governor_reaper` ([docs/remote-access.md](docs/remote-access.md#as-built)), the gateway's sshd, the tunnel and the reaper's units in `deploy/`, and the access drill (`scripts/access-drill.sh`) through grants for the PLC and a shell, refused certificates, a grant running out mid-session, the relay going away and back, and a revocation carried by the updater |
+| Specs | How the node's loader is authenticated | Open: [docs/ota.md](docs/ota.md#how-the-loader-is-authenticated) |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -89,6 +90,18 @@ argus_governor/
 ├── rust-toolchain.toml         pinned stable toolchain plus both targets
 ├── deny.toml                   the dependency policy, checked by cargo deny
 ├── crates/
+│   ├── access/                 governor_access and governor_reaper: remote access (docs/remote-access.md)
+│   │   ├── src/
+│   │   │   ├── cli.rs              the commands' options
+│   │   │   ├── grant.rs            a grant: its site, role and length, and the key ID that carries them
+│   │   │   ├── ledger.rs           the record of grants, replayed from its JSON lines, refusing anything out of order
+│   │   │   ├── krl.rs              OpenSSH's key revocation list, read, for the reaper
+│   │   │   ├── principals.rs       the gateway's and the relay's principals files, and the tunnel's key line
+│   │   │   ├── reaper.rs           the reaper's rules, without I/O: each session ended once, at its grant's end or its revocation
+│   │   │   ├── sshd_log.rs         sshd's accepted-certificate lines, parsed
+│   │   │   ├── proc_net.rs         /proc/net/tcp, for the socket a session holds
+│   │   │   └── bin/                the access service's commands, and the reaper's I/O
+│   │   └── tests/keygen.rs     certificates and lists made by ssh-keygen, read back by it and by krl.rs
 │   ├── core/                   governor_core: the site controller's logic, without I/O
 │   │   ├── src/
 │   │   │   ├── lib.rs
@@ -220,13 +233,19 @@ argus_governor/
 │   ├── test_sweep.py           its tests, on synthetic data
 │   ├── front_end.py            the live front end: Argus frames in, governor_input's lines out
 │   └── test_front_end.py       its tests, with small models made in the test and no ROS
-├── deploy/                     the gateway and its updater under systemd, for a site (docs/deployment.md)
+├── deploy/                     the gateway, its updater and remote access under systemd, for a site (docs/deployment.md)
 │   ├── governor-gateway.service        the gateway: notify, watchdog, loopback only unless a drop-in allows more
 │   ├── governor-gateway.service.d/     an example drop-in with the site's addresses
 │   ├── governor-updater.service        the updater, with the previous binary behind it
 │   ├── governor-updater-previous.service
 │   ├── governor-apt-snapshot@.service  one move of the host to an archive snapshot
-│   ├── governor.sysusers.conf          the governor user
+│   ├── governor.sysusers.conf          the gateway's user, the operators' account and the tunnel's
+│   ├── ssh/sshd_config                 the gateway's sshd for grants: loopback, certificates only, VERBOSE
+│   ├── governor-sshd.service           that sshd, checked before it starts
+│   ├── governor-sshd.service.d/        an example drop-in with the PLC's address
+│   ├── governor-tunnel.service         autossh to the relay
+│   ├── governor-tunnel.service.d/      an example drop-in with the relay's address
+│   ├── governor-reaper.service         ends sessions past their grant or revoked
 │   ├── apt-snapshot.sh                 sources for one snapshot date, then the upgrade to it
 │   ├── apt/ubuntu-snapshot.sources.in  that sources file, in deb822
 │   ├── host-os-update.sh               what the updater runs for a host OS bundle
@@ -245,7 +264,7 @@ argus_governor/
 │   ├── ota.md                  over-the-air updates: the design, and the gateway's and host's as built
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip
-│   ├── remote-access.md        remote access and the threat model: the specification, planned
+│   ├── remote-access.md        remote access and the threat model: the specification, and as built
 │   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist, planned
 │   └── sparkplug.md            Sparkplug B: the topics, birth and death, the session rules, the metrics and site health
 ├── plc/                        the PLC's trip, for the Arduino Opta under OpenPLC v4
@@ -259,8 +278,10 @@ argus_governor/
 │   └── test_bench.py           bench.py against a simulated Opta
 ├── fleet/                      governor_fleet: the update server and the repository's commands
 │   ├── rollout.json            the bench's rollout rings
+│   ├── relay/sshd_config.example   the relay's sshd: the gateways' tunnels and the operators' jumps, no shells
+│   ├── ssh_config.example      an operator's client config: the relay as a jump host, sites by host certificate
 │   └── src/
-│       ├── main.rs             the commands: keys, init, bundle, release, publish, stage, promote, serve
+│       ├── main.rs             the commands: keys, init, bundle, release, publish, stage, promote, revocations, serve
 │       ├── repository.rs       the repository on disk, and signing its metadata
 │       ├── rollout.rs          the rings, and when a release may move to the next
 │       └── server.rs           HTTPS: the metadata, bundles with ranges, and the sites' reports
@@ -289,6 +310,7 @@ argus_governor/
 │   ├── deploy-check.sh         the units in deploy/ through systemd-analyze verify, and the snapshot script's refusals
 │   ├── tpm-check.sh            the site key in a TPM, against swtpm: its policy, a TLS handshake, a changed PCR
 │   ├── update-drill.sh         an update server and two sites through every case docs/ota.md lists
+│   ├── access-drill.sh         remote access on loopback: grants, refusals, the reaper, an outage, a revocation
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
@@ -329,7 +351,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what the PLC's check needs, `curl xz-utils g++` (`sudo apt install sqlite3 python3-venv mosquitto openssl curl xz-utils g++`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip. The deployment check needs `systemd`, for `systemd-analyze verify` (it runs without systemd running), and the TPM check `swtpm swtpm-tools tpm2-tools`: without them it says SKIP and passes.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what the PLC's check needs, `curl xz-utils g++` (`sudo apt install sqlite3 python3-venv mosquitto openssl curl xz-utils g++`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip. The deployment check needs `systemd`, for `systemd-analyze verify` (it runs without systemd running), and `openssh-client openssh-server autossh`, for `sshd -t` on the gateway's sshd_config; the TPM check needs `swtpm swtpm-tools tpm2-tools`, and the access drill OpenSSH and root (`sudo scripts/access-drill.sh`): without them each says SKIP and passes.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -423,7 +445,8 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 13. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
 14. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
 15. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, and the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's;
-16. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI.
+16. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
+17. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
@@ -441,6 +464,8 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The host's side of the session](#the-hosts-side-of-the-session): each node unknown, born, or not born with a rebirth asked for, in `crates/sparkplug/src/host.rs`.
 - [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. The gateway, the stand-in host and the decoder adapter use it for their Sparkplug links.
 - [An update](docs/ota.md#the-updates-states): from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state, in `crates/updater/src/machine.rs`, for the gateway and the host OS. The node's kernel follows with milestone 6.
+- [A grant](docs/remote-access.md#as-built): requested, active, ended or revoked, replayed from the record in `crates/access/src/ledger.rs`, which refuses an approval twice, after a revocation, or out of order.
+- [The reaper's sessions](docs/remote-access.md#the-reaper): watched from the accepted line until the grant's end or its revocation, each ended once, in `crates/access/src/reaper.rs`, with no I/O; `governor_reaper` follows sshd's log and ends the processes.
 - [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/governor_plc/pous/programs/trip.st`, checked row by row by `plc/check_trip.py`.
 
 ## Leases and limits
