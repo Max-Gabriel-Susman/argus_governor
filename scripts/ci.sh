@@ -94,12 +94,18 @@
 #      deploy/ through systemd-analyze verify, with nothing for it to warn
 #      about, every unit they name present, the archive snapshot script's
 #      sources and its refusals, and the gateway's notify messages (ready,
-#      the watchdog, stopping) as systemd would hear them.
+#      the watchdog, stopping) as systemd would hear them;
+#  16. the site key in a TPM (scripts/tpm-check.sh), against swtpm: an ECC
+#      P-256 key made under a PCR policy, its signature checked by openssl,
+#      the updater's TLS handshake to the update server signed with it, and
+#      the TPM refusing to sign once a PCR changes. Without swtpm and
+#      tpm2-tools it says SKIP and passes, unless TPM_CHECK_STRICT is 1, as
+#      in CI.
 #
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace,
 # systemd (for systemd-analyze, which runs without systemd running),
-# mosquitto
+# swtpm, swtpm-tools and tpm2-tools, mosquitto
 # (with its system service disabled: the test runs its own), openssl,
 # python3 with its venv module (python3-venv), git, and curl, xz and g++
 # for the PLC's check; pip fetches pymodbus, and the PLC's check fetches
@@ -272,5 +278,8 @@ scripts/update-drill.sh
 
 step "Deployment files"
 scripts/deploy-check.sh
+
+step "Site key in a TPM"
+scripts/tpm-check.sh
 
 printf '\nci: all checks passed\n'

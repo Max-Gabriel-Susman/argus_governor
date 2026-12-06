@@ -21,6 +21,8 @@ env:
   DRILL_NETEM_STRICT: "1"
   # The slow-disk drill fails rather than skips without strace or ptrace.
   DRILL_SLOW_DISK_STRICT: "1"
+  # The TPM check fails rather than skips without swtpm and tpm2-tools.
+  TPM_CHECK_STRICT: "1"
   # Pinned, and checked against the checksum published with the release.
   CARGO_DENY_VERSION: "0.22.2"
   CARGO_DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
@@ -48,7 +50,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf sqlite3 \
             python3 python3-venv mosquitto openssl iproute2 nftables strace \
-            g++ xz-utils systemd
+            g++ xz-utils systemd swtpm swtpm-tools tpm2-tools
 
       # Actions are pinned to commits; each comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

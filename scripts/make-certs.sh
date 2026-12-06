@@ -10,6 +10,10 @@
 #   CLIENT.crt, CLIENT.key  one per client, its name as the common name, which
 #                           the broker takes as the client's user name
 #
+# A client given as NAME=FILE gets a certificate for the public key in FILE
+# (PEM) and no key file: for a key held somewhere it can't be copied from,
+# such as the TPM (deploy/tpm-site-key.sh public DIR prints one).
+#
 # The clients default to bench-1 (the gateway's default site) and host (the
 # stand-in host). Keys are EC P-256, readable only by you, and everything is
 # valid for 30 days. DIR must not be inside the repository, so no key is ever
@@ -55,8 +59,13 @@ if [[ -e "$dir/ca.crt" ]]; then
     exit 2
 fi
 for client in "${clients[@]}"; do
-    if [[ ! "$client" =~ ^[A-Za-z0-9._-]+$ || "$client" == broker || "$client" == ca ]]; then
-        echo "make-certs: $client can't be a client's name (letters, digits, '.', '_' and '-' only, and not broker or ca)" >&2
+    name=${client%%=*}
+    if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" == broker || "$name" == ca ]]; then
+        echo "make-certs: $name can't be a client's name (letters, digits, '.', '_' and '-' only, and not broker or ca)" >&2
+        exit 2
+    fi
+    if [[ "$client" == *=* && ! -f "${client#*=}" ]]; then
+        echo "make-certs: no public key at ${client#*=} for $name" >&2
         exit 2
     fi
 done
@@ -68,15 +77,23 @@ authority=$(mktemp -d)
 trap 'rm -rf "$authority"' EXIT
 
 # A key, and a certificate for it signed by the authority. $1 is the file
-# name, $2 the subject, $3 the extensions.
+# name, $2 the subject, $3 the extensions. With $4, a public key's PEM file,
+# the certificate is for that key instead, and no key is kept: the request
+# is signed with a key made for it and thrown away, and the certificate
+# takes $4's key in its place (openssl x509 -force_pubkey).
 issue() {
-    local name=$1 subject=$2 extensions=$3
+    local name=$1 subject=$2 extensions=$3 pubkey=${4:-}
+    local key="$dir/$name.key" force=()
+    if [[ -n "$pubkey" ]]; then
+        key="$authority/$name.key"
+        force=(-force_pubkey "$pubkey")
+    fi
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-        -keyout "$dir/$name.key" -subj "$subject" -out "$dir/$name.csr" 2>/dev/null
+        -keyout "$key" -subj "$subject" -out "$dir/$name.csr" 2>/dev/null
     printf '%s\n' "$extensions" >"$dir/$name.ext"
     openssl x509 -req -in "$dir/$name.csr" -CA "$dir/ca.crt" -CAkey "$authority/ca.key" \
         -CAcreateserial -days "$days" -sha256 -extfile "$dir/$name.ext" \
-        -out "$dir/$name.crt" 2>/dev/null
+        "${force[@]}" -out "$dir/$name.crt" 2>/dev/null
     rm -f "$dir/$name.csr" "$dir/$name.ext"
 }
 
@@ -91,13 +108,20 @@ keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
 subjectAltName=IP:127.0.0.1,DNS:localhost"
 
+names=()
 for client in "${clients[@]}"; do
-    issue "$client" "/CN=$client" "basicConstraints=critical,CA:FALSE
+    name=${client%%=*}
+    pubkey=
+    if [[ "$client" == *=* ]]; then
+        pubkey=$(realpath "${client#*=}")
+    fi
+    issue "$name" "/CN=$name" "basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
-extendedKeyUsage=clientAuth"
+extendedKeyUsage=clientAuth" "$pubkey"
+    names+=("$name")
 done
 rm -f "$dir/ca.srl"
 # The certificates are public; only the keys stay private.
 chmod 644 "$dir"/*.crt
 
-echo "make-certs: an authority (its key deleted once it had signed), the broker and ${clients[*]} in $dir"
+echo "make-certs: an authority (its key deleted once it had signed), the broker and ${names[*]} in $dir"
