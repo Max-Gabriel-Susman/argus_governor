@@ -15,7 +15,8 @@ Opta, and the button and the feedback into %IX0.0 and %IX0.1, where the
 board's inputs put them, and checks the state and the relays through the
 trip's output block: the state number and the readbacks in %MW16 to
 %MW19, and the relays themselves, %QX0.0 and %QX0.1. Every read also
-checks that the relays are the state's one pattern. The registers are
+checks that the relays are the state's one pattern and that the board's
+unused outputs, %QX0.2 to %QX0.7, are off. The registers are
 docs/register-map.md's ("The PLC's trip").
 
 Timings are checked in a window, from the nominal value to two scans
@@ -44,6 +45,9 @@ INPUTS = {
 }
 OUTPUT_WORDS = ("%MW16", "%MW17", "%MW18", "%MW19")
 OUTPUT_RELAYS = ("%QX0.0", "%QX0.1")
+# The board's outputs the trip doesn't use, which it holds off every scan.
+OUTPUTS_HELD = {"%QX0.2": "relay 3", "%QX0.3": "relay 4", "%QX0.4": "LED 1",
+                "%QX0.5": "LED 2", "%QX0.6": "LED 3", "%QX0.7": "LED 4"}
 
 # The project's one task, as docs/register-map.md gives it.
 SCAN_MS = 10
@@ -60,7 +64,8 @@ class Failure(Exception):
 
 
 class Outputs:
-    def __init__(self, state, relay1, relay2, feedback, coil1, coil2):
+    def __init__(self, state, relay1, relay2, feedback, coil1, coil2, held=()):
+        self.held = held
         self.state = state
         self.relay1 = relay1
         self.relay2 = relay2
@@ -94,7 +99,7 @@ class Compiled:
         if self.interval != SCAN_MS:
             raise SystemExit(f"check_trip: the program's task runs every {self.interval} ms, not {SCAN_MS}")
         self.index = self.located()
-        wanted = list(INPUTS.values()) + list(OUTPUT_WORDS) + list(OUTPUT_RELAYS)
+        wanted = list(INPUTS.values()) + list(OUTPUT_WORDS) + list(OUTPUT_RELAYS) + list(OUTPUTS_HELD)
         missing = [a for a in wanted if a not in self.index]
         if missing:
             raise SystemExit(f"check_trip: the program has no located variable at {', '.join(missing)}")
@@ -137,7 +142,13 @@ class Compiled:
     def read(self):
         w = [self.get(a) for a in OUTPUT_WORDS]
         r = [self.get(a) for a in OUTPUT_RELAYS]
-        return Outputs(w[0], w[1], w[2], w[3], r[0], r[1])
+        on = tuple(name for a, name in OUTPUTS_HELD.items() if self.get(a))
+        return Outputs(w[0], w[1], w[2], w[3], r[0], r[1], on)
+
+    def force(self, address):
+        """Turns an output on between scans, as a Modbus write to its coil
+        would."""
+        self.lib.trip_located_write(self.index[address], 1)
 
     def poll(self):
         self.lib.trip_scan()
@@ -231,6 +242,8 @@ class Run:
             raise Failure(f"no such state: {out}")
         if (out.relay1, out.relay2) != PATTERN[out.state] or (out.coil1, out.coil2) != PATTERN[out.state]:
             raise Failure(f"the relays aren't {NAMES[out.state]}'s pattern: {out}")
+        if out.held:
+            raise Failure(f"{', '.join(out.held)} on after a scan, in {NAMES[out.state]}")
         return out
 
     def wait(self, ms):
@@ -528,6 +541,20 @@ def a_heartbeat_wrapping_from_65535_to_0_still_beats(run):
     for i in range(16):
         run.write_heartbeat(0xFFFF if i % 2 == 0 else 0)
         run.holds(RUNNING, BEAT_MS, "the heartbeat alternating 65535 and 0")
+
+
+@scenario()
+def a_write_to_any_output_lasts_no_more_than_a_scan(run):
+    # Every read already checks that the unused outputs are off; here each
+    # output is turned on between scans, as a Modbus write to its coil
+    # would, and the next scan has to put it back, tripped and running.
+    for address in list(OUTPUTS_HELD) + list(OUTPUT_RELAYS):
+        run.plc.force(address)
+        run.expect(TRIPPED, f"{address} turned on between scans while tripped")
+    run.running()
+    for address in OUTPUTS_HELD:
+        run.plc.force(address)
+        run.expect(RUNNING, f"{address} turned on between scans while running")
 
 
 def main():

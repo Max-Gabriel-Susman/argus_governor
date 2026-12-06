@@ -16,7 +16,10 @@
    heartbeat, the current and its counter come in over Modbus; the reset
    button and the contactor's feedback are the Opta's USER button and
    input I1; relays 1 and 2 are the Opta's; the state and the three
-   readbacks go out in holding registers 16 to 19.
+   readbacks go out in holding registers 16 to 19. The board's other
+   outputs, relays 3 and 4 and the four LEDs, are held off every scan:
+   the board firmware may serve every output as a coil, and this way a
+   Modbus write to one lasts a scan at most.
 
    The state is an INT, 0 to 3, so the number can go out in a register as
    it is:
@@ -35,6 +38,12 @@ PROGRAM trip
     feedback_contact : BOOL AT %IX0.1; (* input I1, the contactor's feedback contact, TRUE while closed *)
     relay1 : BOOL AT %QX0.0; (* relay 1, the contactor *)
     relay2 : BOOL AT %QX0.1; (* relay 2, the enable *)
+    relay3 : BOOL AT %QX0.2; (* relay 3, unused: held off *)
+    relay4 : BOOL AT %QX0.3; (* relay 4, unused: held off *)
+    led1 : BOOL AT %QX0.4; (* LED 1, unused: held off *)
+    led2 : BOOL AT %QX0.5; (* LED 2, unused: held off *)
+    led3 : BOOL AT %QX0.6; (* LED 3, unused: held off *)
+    led4 : BOOL AT %QX0.7; (* LED 4, unused: held off *)
     state_out : INT AT %MW16; (* holding register 16: the state number, 0 to 3 *)
     relay1_out : INT AT %MW17; (* holding register 17: 1 while relay 1 is closed *)
     relay2_out : INT AT %MW18; (* holding register 18: 1 while relay 2 is closed *)
@@ -127,5 +136,13 @@ state_out := state;
 IF relay1 THEN relay1_out := 1; ELSE relay1_out := 0; END_IF;
 IF relay2 THEN relay2_out := 1; ELSE relay2_out := 0; END_IF;
 IF feedback THEN feedback_out := 1; ELSE feedback_out := 0; END_IF;
+
+(* The outputs nothing here uses, held off every scan. *)
+relay3 := FALSE;
+relay4 := FALSE;
+led1 := FALSE;
+led2 := FALSE;
+led3 := FALSE;
+led4 := FALSE;
 
 END_PROGRAM
