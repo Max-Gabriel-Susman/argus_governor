@@ -45,11 +45,16 @@
 #      below the floor without downloading it.
 # Through phases 5 and 6, bench-2 stays on 0.2.0.
 #
+# Before the phases, one check on who may report: a report for bench-1,
+# posted with bench-2's certificate, is refused (403) and not recorded,
+# and one posted with no certificate never gets past TLS. Every report the
+# phases wait for is then also proof that a site's own certificate works.
+#
 # The run's files go in target/update-drill. The keys and certificates go in
 # a temporary directory outside the repository and are deleted at the end.
 # DRILL_UPDATE_PORT is the server's port (default 18890) and
 # DRILL_UPDATE_HOST_PORT the stand-in host's (default 18891). It needs
-# openssl, for the certificates.
+# openssl, for the certificates, and curl, for the report check.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -317,6 +322,29 @@ for site in "${sites[@]}"; do
     await_streaming "$site" 20
 done
 say "both sites run 0.1.0 and stream to the host"
+
+# --- Who may report ---
+
+say "a report for bench-1 with bench-2's certificate"
+reports_before=$(mark "$repo/reports.jsonl")
+server_before=$(mark "$server_log")
+# --noproxy: the server is on loopback, never behind a proxy from the
+# environment.
+forged='{"site":"bench-1","part":"gateway","version":"0.9.0","outcome":"confirmed"}'
+status=$(curl --noproxy "*" --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --cacert "$secrets/certs/ca.crt" --cert "$secrets/certs/bench-2.crt" \
+    --key "$secrets/certs/bench-2.key" --data "$forged" \
+    "https://127.0.0.1:$port/v1/sites/bench-1/report") ||
+    fail "curl couldn't post the report: status $status"
+[[ "$status" == 403 ]] || fail "a report for bench-1 with bench-2's certificate got $status, not 403"
+await "$server_log" "report refused: the certificate is bench-2's, not bench-1's" 5 "$server_before"
+never "$repo/reports.jsonl" '"version":"0.9.0"' "$reports_before" "the server recorded bench-2's report for bench-1"
+if curl --noproxy "*" --silent --output /dev/null --cacert "$secrets/certs/ca.crt" --data "$forged" \
+    "https://127.0.0.1:$port/v1/sites/bench-1/report"; then
+    fail "a report with no certificate got past TLS"
+fi
+never "$repo/reports.jsonl" '"version":"0.9.0"' "$reports_before" "the server recorded a report with no certificate"
+say "refused, and nothing recorded; with no certificate, TLS refused it"
 
 # --- 1. A forged targets list ---
 

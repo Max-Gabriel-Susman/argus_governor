@@ -3,6 +3,7 @@
 //! rollout's rules. docs/ota.md is the design; the sites' side is
 //! governor_updater, whose metadata types and signing this crate uses.
 
+pub mod cert;
 pub mod repository;
 pub mod rollout;
 pub mod server;

@@ -6,6 +6,11 @@
 //! `Range: bytes=N-` or `bytes=N-M`, and POST with a `Content-Length` body.
 //! Paths are checked against the repository's names before anything is
 //! opened, so no request reaches outside it.
+//!
+//! A report is taken only from the site it's for: the common name in the
+//! client's TLS certificate must be the site the path names. Without a
+//! client authority (`--client-ca`) nothing names the client, so the server
+//! takes no reports at all.
 
 use std::io;
 use std::path::PathBuf;
@@ -22,6 +27,8 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
+
+use crate::cert;
 
 const HEAD_LIMIT: usize = 16 * 1024;
 const REPORT_LIMIT: u64 = 64 * 1024;
@@ -87,10 +94,34 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener, tls: TlsAcceptor)
                 }
                 Err(_) => return,
             };
-            if let Err(e) = server.handle(stream).await {
+            let peer_name = match stream.get_ref().1.peer_certificates() {
+                Some([first, ..]) => Peer::Named(cert::site(first)),
+                _ => Peer::Anonymous,
+            };
+            if let Err(e) = server.handle(stream, &peer_name).await {
                 warn!(%peer, "{e}");
             }
         });
+    }
+}
+
+/// Who is on the other end of a connection, as its TLS certificate says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Peer {
+    /// No client certificate: the server runs without `--client-ca`.
+    Anonymous,
+    /// The site the certificate names, or why it names none.
+    Named(Result<String, cert::Unnamed>),
+}
+
+/// Whether `peer` may report for `site`: only the site its certificate
+/// names. The reason for a refusal goes in the server's log.
+pub fn may_report(peer: &Peer, site: &str) -> Result<(), String> {
+    match peer {
+        Peer::Anonymous => Err("reports need a client certificate (serve with --client-ca)".into()),
+        Peer::Named(Err(why)) => Err(why.to_string()),
+        Peer::Named(Ok(name)) if name == site => Ok(()),
+        Peer::Named(Ok(name)) => Err(format!("the certificate is {name}'s, not {site}'s")),
     }
 }
 
@@ -103,7 +134,11 @@ struct Request {
 }
 
 impl Server {
-    async fn handle<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) -> Result<(), String> {
+    async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+        peer: &Peer,
+    ) -> Result<(), String> {
         let request = timeout(TIMEOUT, read_request(&mut stream))
             .await
             .map_err(|_| "the request timed out".to_string())??;
@@ -118,7 +153,15 @@ impl Server {
                 self.file(&mut stream, "targets", &name, range.as_deref())
                     .await
             }
-            ("POST", Route::Report(site)) => self.report(&mut stream, &site, request).await,
+            ("POST", Route::Report(site)) => match may_report(peer, &site) {
+                Ok(()) => self.report(&mut stream, &site, request).await,
+                Err(why) => {
+                    warn!(%site, "report refused: {why}");
+                    respond(&mut stream, 403, "Forbidden", &[], b"")
+                        .await
+                        .map(|_| 403)
+                }
+            },
             ("GET" | "POST", _) => respond(&mut stream, 404, "Not Found", &[], b"")
                 .await
                 .map(|_| 404),
@@ -243,11 +286,8 @@ impl Server {
 
 /// A report as the line kept for it: the site's JSON object, which must name
 /// the site it was posted for, with the time the server took it. `None` for
-/// anything else.
-///
-/// The site's TLS certificate isn't matched to the site it reports for:
-/// with `--client-ca` only fleet sites can report, but one could report for
-/// another. That's a known gap, listed in docs/ota.md.
+/// anything else. Whether the client may post for that site at all is
+/// `may_report`'s question, asked first.
 pub fn report_line(body: &[u8], site: &str, now: u64) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object_mut()?;
@@ -434,6 +474,18 @@ mod tests {
         assert_eq!(parse_range("bytes=-5", 10), None);
         assert_eq!(parse_range("items=0-", 10), None);
         assert_eq!(parse_range("bytes=0-18446744073709551615", 10), None);
+    }
+
+    #[test]
+    fn only_the_site_a_certificate_names_may_report_for_it() {
+        let named = |n: &str| Peer::Named(Ok(n.into()));
+        assert!(may_report(&named("bench-1"), "bench-1").is_ok());
+        assert!(may_report(&named("bench-2"), "bench-1").is_err());
+        assert!(may_report(&named("bench-1"), "bench-10").is_err());
+        assert!(may_report(&named("Bench-1"), "bench-1").is_err());
+        assert!(may_report(&Peer::Anonymous, "bench-1").is_err());
+        assert!(may_report(&Peer::Named(Err(cert::Unnamed::NoName)), "bench-1").is_err());
+        assert!(may_report(&Peer::Named(Err(cert::Unnamed::Several)), "bench-1").is_err());
     }
 
     #[test]

@@ -76,6 +76,8 @@ systemctl enable --now governor-sshd governor-reaper governor-tunnel
 
 On the relay, the tunnel's key goes in with its port (`governor_access tunnel-key --site bench-1 --port 10001 --key id_ed25519.pub`), and the site joins the relay's principals file (`governor_access relay-principals --sites FILE`). `fleet/relay/sshd_config.example` is the relay's sshd_config, and `fleet/ssh_config.example` the operator's client config.
 
+The site's TLS certificate for the update server must name the site (`/CN=bench-1`, as `scripts/make-certs.sh` writes it): the server takes a report only from the site its certificate names.
+
 ## The network
 
 Every unit starts with `IPAddressDeny=any` and `IPAddressAllow=localhost`, so a unit reaches nothing but loopback until a drop-in names more. The addresses allowed are the peers of the connections each unit opens or takes: for the gateway, the broker and the battery and PLC on the site's LAN; for the updater, the update server; for the tunnel, the relay. The gateway's sshd takes connections only from the tunnel, on loopback, and opens one kind: a `plc` grant's forward, so a site with that role allows the PLC's address in its drop-in and nothing else. systemd enforces this with a BPF program on the unit's cgroup, so it holds whatever the binary does.

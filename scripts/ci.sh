@@ -89,7 +89,8 @@
 #      changed after signing refused, a killed download resumed, the canary
 #      ring confirming before the fleet ring starts, a release that fails
 #      its health check rolled back, and a release below the security floor
-#      refused;
+#      refused; and first, a report for one site posted with another's
+#      certificate refused;
 #  15. the deployment files (scripts/deploy-check.sh): every systemd unit in
 #      deploy/ through systemd-analyze verify, with nothing for it to warn
 #      about, every unit they name present, the archive snapshot script's

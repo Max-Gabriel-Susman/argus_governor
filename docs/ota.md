@@ -140,14 +140,13 @@ The formats:
 - **The repository** is TUF's, with consistent snapshots: `metadata/N.root.json`, `metadata/timestamp.json`, `metadata/N.snapshot.json`, `metadata/N.targets.json`, `metadata/N.rollout.json`, and the bundles under `targets/`. Every signature is Ed25519 over the canonical JSON of the signed part (sorted keys, no spaces), the subset of OLPC canonical JSON that TUF uses. Default lives: a year for the root, 90 days for a targets list, a week for the snapshot and rollout, a day for the timestamp. `serve --keys` re-signs the online roles before they expire.
 - **A bundle** is a gzip-compressed tar with `bundle.json` first: the part (`gateway` or `host-os`), the version, the security version, the store layouts it reads and the one it writes, and each file's path, length, SHA-256 and mode. The updater checks the archive's length and hash against targets before it opens it, then each file against `bundle.json` as it unpacks, and refuses a path that leaves the slot.
 - **The rollout** names, per part, the version each ring should run. `stage` gives a release to the first ring; `promote` gives it to the next only once every site of the ring before has reported it confirmed. `fleet/rollout.json` is the bench's: `canary` (bench-1) and `fleet` (bench-2). The rollout can also name an SSH key revocation list for remote access, by name, length and SHA-256, which `governor_fleet revocations` publishes and the updater installs with `--revocations FILE` ([docs/remote-access.md](remote-access.md#revocation)); every later rollout keeps it until a new list replaces it.
-- **Reports**: each site POSTs a JSON line to `/v1/sites/SITE/report` when an update ends (confirmed, rolled back, bad, refused), and the server appends it to `reports.jsonl` in the repository.
+- **Reports**: each site POSTs a JSON line to `/v1/sites/SITE/report` when an update ends (confirmed, rolled back, bad, refused), and the server appends it to `reports.jsonl` in the repository. A report is taken only from the site it's for: the one common name in the client's certificate (`/CN=bench-1`, as `scripts/make-certs.sh` writes it) must be the site the path names, or the server answers 403 and logs why. Without `--client-ca` nothing names the client, so the server takes no reports. `fleet/src/cert.rs` reads the name from the certificate's DER; rustls has already checked the certificate against the client authority by then.
 - **The updater's state**: `state.json` in its state directory, the update's state and the metadata it trusts, written to a temporary file, synced, renamed and the directory synced; and `partial`, the download in progress.
 - **The gateway's slots**: `/opt/governor/a`, `/opt/governor/b` and the symlink `/opt/governor/current`, switched by making a new symlink beside it and renaming it over.
 - **The health file** the gateway writes with `--health`, from its control loop: its pid, the time, whether it's ready, whether its link is streaming, and when a record was last acknowledged. A trial counts the gateway healthy when the file is under 3 s old, from the process systemd runs, ready, streaming, with a record acknowledged since the switch.
 
 Where the build differs from the design above, or leaves something out:
 
-- **Reports aren't tied to the site's certificate.** The server takes a report for the site its path names, from any client its TLS accepts. A site with a certificate could report for another, and `promote` trusts reports. Matching the certificate's name to the path is to do.
 - **The node's half isn't built**: the kernel's detached signature, the TFTP slots and the loader's floor wait for milestone 6.
 - **The maintenance window is in UTC** (`--window HH:MM-HH:MM`), a time of day with no weekdays.
 - **TLS session resumption is off for a key in the TPM**, so every connection costs a TPM signature. With resumption on, a site whose PCRs had changed kept its sessions.
@@ -163,5 +162,7 @@ Where the build differs from the design above, or leaves something out:
 4. A download killed part way, the updater and its gateway with it: the restarted updater resumes from the bytes it had, with a range request in the server's log. A promote before the canary confirms is refused; the fleet ring starts only after.
 5. A release that never becomes healthy: rolled back to the slot before, marked bad and not fetched again, with the fleet ring left alone.
 6. A release below the security floor: refused, never downloaded.
+
+Before the first case, a report for bench-1 posted with bench-2's certificate gets 403 and isn't recorded, and one with no certificate doesn't get past TLS.
 
 Each case is judged from the sites' reports in `reports.jsonl`, the server's log and the slots. The node's half follows with milestone 6.

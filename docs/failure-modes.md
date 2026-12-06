@@ -177,6 +177,7 @@ The updater, `governor_updater`, and the update server, `governor_fleet` ([docs/
 | --- | --- | --- | --- |
 | The control loop stops, but the process lives | systemd's watchdog: no `WATCHDOG=1` for 10 s | systemd kills and restarts the gateway; on trial, a third restart rolls the release back | `scripts/deploy-check.sh`, which listens on the gateway's notify socket as systemd would and fails on a gap over 2 s between pings; `the_notify_protocol_reaches_a_socket_by_path` (gateway). Not run under systemd yet |
 | The gateway tries to reach an address no drop-in allows | the unit's IP address filter | The connection fails; nothing leaves the host | `scripts/deploy-check.sh` verifies the unit; not run under systemd yet |
+| A site posts a report for another site | the update server, against the common name in the client's certificate | 403, logged with whose certificate it was; nothing is recorded, so `promote` never counts it | `scripts/update-drill.sh`, before phase 1; `only_the_site_a_certificate_names_may_report_for_it` and the tests in `fleet/src/cert.rs` |
 | The site's PCRs change (a firmware update, Secure Boot's keys) with its key in the TPM | the TPM, against the key's policy | The TPM refuses to sign, so the site can't connect to the update server until the key is made again | `scripts/tpm-check.sh`, step 4, against swtpm |
 
 ## Remote access
@@ -198,5 +199,4 @@ The access service, the gateway's sshd, the tunnel and the reaper ([docs/remote-
 
 - A real host's side: its database. The stand-in host has TLS and Sparkplug B's STATE topic in its Sparkplug mode, but it isn't a real host.
 - Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC's trip running on the Opta (milestone 5b; it's built and checked compiled, not yet on the board) and the node (milestone 5).
-- A report for another site: the update server takes a site's report from any client its TLS accepts, without matching the certificate's name to the site.
 - A host OS update that breaks the host: apt has no rollback, and a snapshot bundle has no trial ([docs/ota.md](ota.md), decision 3).
