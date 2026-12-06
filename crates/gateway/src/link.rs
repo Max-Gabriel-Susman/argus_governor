@@ -464,13 +464,16 @@ mod tests {
             let (host_read, _host_write) = split(host);
             let mut receiver = Receiver::new(BufReader::new(host_read));
             assert_eq!(next_health(&mut receiver).await.replay_per_s, 0);
+            // A while later, the connection drops.
+            tokio::time::sleep(Duration::from_secs(3)).await;
         };
         let (_, ()) = tokio::join!(
             connecting(&mut link).session(read, write, &mut telemetry),
             host
         );
         telemetry.reconnected();
-        // The second sends them again as replays, and says so.
+        // The second sends them again as replays, and says so, counted over
+        // its own time rather than since the first connection's report.
         let (read, write, host) = connection();
         let host = async move {
             let (host_read, _host_write) = split(host);
@@ -523,12 +526,52 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() >= ACK_TIMEOUT);
+        assert!(
+            error.to_string().contains("acknowledged nothing"),
+            "given up for the silence, not for a stuck write: {error}"
+        );
+        // Given up on at the ack timeout, not long after for another reason.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= ACK_TIMEOUT && elapsed <= ACK_TIMEOUT + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
         assert_eq!(
             telemetry.pending(),
             1,
             "the record waits for the next connection"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_for_another_stream_deletes_nothing_and_ends_no_wait() {
+        let (mut link, mut telemetry, _samples, _leases) = link();
+        telemetry.record(sample(1));
+        let (read, write, host) = connection();
+        let (host_read, mut host_write) = split(host);
+        let host = async move {
+            let mut receiver = Receiver::new(BufReader::new(host_read));
+            assert_eq!(next_record(&mut receiver).await, (1, false));
+            let ack = FromHost::Ack {
+                stream: STREAM + 1,
+                through: 1,
+            };
+            send(&mut host_write, &ack).await.unwrap();
+            // Keep both halves open so only the silence can end the session.
+            (receiver, host_write)
+        };
+        let started = Instant::now();
+        let (session, _host) = tokio::join!(
+            connecting(&mut link).session(read, write, &mut telemetry),
+            host
+        );
+        let error = session.unwrap_err();
+        assert!(
+            error.to_string().contains("acknowledged nothing"),
+            "{error}"
+        );
+        assert!(started.elapsed() <= ACK_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(telemetry.pending(), 1);
     }
 
     #[tokio::test(start_paused = true)]

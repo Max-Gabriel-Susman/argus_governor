@@ -213,17 +213,14 @@ impl Uplink {
         telemetry: &mut Telemetry,
     ) -> Ended {
         loop {
-            // The link's rules stream while the session is born, and the
-            // first health report goes with the first sends after each
-            // birth.
-            let now = self.clock.now();
-            match (rules.state(), self.session.is_born()) {
-                (LinkState::Birth, true) => {
-                    rules.handle(now, LinkEvent::Born);
-                    self.health.connected();
-                }
-                (LinkState::Streaming, false) => rules.handle(now, LinkEvent::Unborn),
-                _ => {}
+            // The link's rules stream once the session is born, and the
+            // first health report goes with the first sends. A session that
+            // dies disconnects (Sparkplug has a node leave when its primary
+            // host goes offline), so a birth is once a connection and the
+            // rules never need telling of a death.
+            if rules.state() == LinkState::Birth && self.session.is_born() {
+                rules.handle(self.clock.now(), LinkEvent::Born);
+                self.health.connected();
             }
             while let Some(action) = rules.poll(self.clock.now()) {
                 match action {
@@ -243,11 +240,11 @@ impl Uplink {
                             // A record that can't go now goes again after the
                             // next NBIRTH, since it's still unacknowledged.
                             self.act(actions, None, &handle, telemetry).await;
+                            // Nothing waits on an acknowledgment here, so the
+                            // rules aren't told of the send.
                             if out.replay {
                                 self.health.replayed();
                             }
-                            let sequence = out.record.sequence;
-                            rules.handle(self.clock.now(), LinkEvent::Sent { sequence });
                         }
                     }
                     LinkAction::Report => {
@@ -1094,6 +1091,38 @@ mod tests {
             host.expect("NDEATH").await;
             host.state(true).await;
         }
+    }
+
+    #[tokio::test]
+    async fn health_counts_each_connections_replays_over_its_own_time() {
+        let bench = Bench::start();
+        let mut host = bench.host().await;
+        let _site = bench.site(3);
+        host.expect("NBIRTH").await;
+        for sequence in 1..=3 {
+            assert_eq!(record(&host.expect("NDATA").await).0, sequence);
+        }
+        // Nobody acknowledges them, and a while later the host goes away.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        host.state(false).await;
+        host.expect("NDEATH").await;
+        host.state(true).await;
+        host.expect("NBIRTH").await;
+        for sequence in 1..=3 {
+            assert_eq!(record(&host.expect("NDATA").await), (sequence, true));
+        }
+        // The report after them counts the three over this connection's
+        // time, not over the time since the last connection's report.
+        let health = loop {
+            let (kind, publish) = host.raw().await;
+            if kind == "NDATA"
+                && let Some(health) =
+                    metrics::read_health(&Payload::decode(&publish.payload).unwrap())
+            {
+                break health;
+            }
+        };
+        assert_eq!(health.replay_per_s, 3);
     }
 
     /// Waits until the site's store holds `waiting` records.
