@@ -13,5 +13,6 @@ pub mod dispatch;
 pub mod lease;
 pub mod outbox;
 pub mod ring;
+pub mod thinning;
 pub mod time;
 pub mod units;

@@ -16,6 +16,13 @@
 //!    an acknowledgment that covers it, sequence numbers never repeat, even
 //!    across a restart, and after a reconnect everything unacknowledged goes
 //!    out again.
+//! 3. As the store fills, it thins new samples before it drops any: every
+//!    sample is kept below the high-water mark; from there one in `n` is
+//!    kept, with `n` a power of two that never falls as the store fills and
+//!    keeps the room left lasting between one and two headrooms' worth of
+//!    samples (`h < n * free <= 2h`); no more than `n - 1` samples are
+//!    thinned between two kept; and every sample is kept, thinned or refused
+//!    by a full store, never more than one of these.
 //!
 //! When a property fails, proptest shrinks the sequence to a short one that
 //! still fails, prints it, and saves its seed next to this file, in
@@ -30,6 +37,7 @@ use governor_core::dispatch::Limits;
 use governor_core::lease::{BootNonce, IssuerId, Lease, LeaseConfig, LeaseStatus};
 use governor_core::outbox::Outbox;
 use governor_core::ring::{Full, RingStorage};
+use governor_core::thinning::{MAX_INTERVAL, Thinning};
 use governor_core::time::Instant;
 use governor_core::units::{Soc, Vars, Watts};
 use proptest::prelude::*;
@@ -499,4 +507,129 @@ proptest! {
     ) {
         run_outbox(events)?;
     }
+
+    #[test]
+    fn the_store_thins_before_it_drops(
+        capacity in 2usize..3000,
+        steps in prop::collection::vec(fill_step(), 1..=MAX_EVENTS),
+    ) {
+        run_thinning(capacity, steps)?;
+    }
+
+    #[test]
+    fn the_interval_keeps_the_room_left_lasting(
+        capacity in 2usize..1_000_000_000,
+        fifths in 0usize..=5,
+        stored in fill_level(),
+    ) {
+        let high_water = capacity * fifths / 5;
+        let thinning = Thinning::new(capacity, high_water);
+        let h = (capacity - high_water).max(1);
+        // The edges are where an off-by-one hides: the high-water mark, the
+        // free space at each halving of the headroom, and a full store.
+        let stored = match stored {
+            Level::Fraction(f) => ((capacity as f64) * f) as usize,
+            Level::HighWater(d) => high_water.saturating_add_signed(d),
+            Level::Halving(k, d) => (capacity - (h >> k.min(63))).saturating_add_signed(d),
+        }
+        .min(capacity);
+        let n = thinning.interval(stored);
+        prop_assert!(n.is_power_of_two() && n <= MAX_INTERVAL);
+        if stored < high_water {
+            prop_assert_eq!(n, 1);
+        } else {
+            let h = h as u64;
+            let free = (capacity - stored).max(1) as u64;
+            prop_assert!(u64::from(n) * free <= 2 * h, "n {} free {} h {}", n, free, h);
+            prop_assert!(n == MAX_INTERVAL || u64::from(n) * free > h, "n {} free {} h {}", n, free, h);
+        }
+        // Never falls as the store fills.
+        if stored < capacity {
+            prop_assert!(thinning.interval(stored + 1) >= n);
+        }
+    }
+}
+
+/// Where in the store to look: anywhere, or near an edge.
+#[derive(Clone, Debug)]
+enum Level {
+    Fraction(f64),
+    HighWater(isize),
+    Halving(u32, isize),
+}
+
+fn fill_level() -> impl Strategy<Value = Level> {
+    prop_oneof![
+        (0.0f64..=1.0).prop_map(Level::Fraction),
+        (-1isize..=1).prop_map(Level::HighWater),
+        (0u32..40, -1isize..=1).prop_map(|(k, d)| Level::Halving(k, d)),
+    ]
+}
+
+/// One step of a store filling and draining: a run of samples offered, or
+/// an acknowledgment deleting the oldest few.
+#[derive(Clone, Debug)]
+enum FillStep {
+    Offer(u16),
+    Ack(u16),
+}
+
+fn fill_step() -> impl Strategy<Value = FillStep> {
+    prop_oneof![
+        4 => prop_oneof![1u16..8, 1u16..4000].prop_map(FillStep::Offer),
+        1 => (1u16..4000).prop_map(FillStep::Ack),
+    ]
+}
+
+fn run_thinning(capacity: usize, steps: Vec<FillStep>) -> Result<(), TestCaseError> {
+    let high_water = capacity * 4 / 5;
+    let mut thinning = Thinning::new(capacity, high_water);
+    let mut stored = 0usize;
+    let (mut offered, mut kept, mut refused) = (0u64, 0u64, 0u64);
+    // Thinned since the last kept sample, and the largest interval in force
+    // over that run.
+    let (mut run, mut run_interval) = (0u32, 1u32);
+    let mut last_interval = 1u32;
+    for step in steps {
+        match step {
+            FillStep::Offer(n) => {
+                for _ in 0..n {
+                    offered += 1;
+                    let interval = thinning.interval(stored);
+                    // Never falls while nothing drains.
+                    prop_assert!(interval >= last_interval);
+                    last_interval = interval;
+                    run_interval = run_interval.max(interval);
+                    let admitted = thinning.admit(stored);
+                    if stored < high_water {
+                        prop_assert!(admitted, "thinned below the high-water mark");
+                    }
+                    if admitted {
+                        run = 0;
+                        run_interval = interval;
+                        if stored < capacity {
+                            stored += 1;
+                            kept += 1;
+                        } else {
+                            refused += 1;
+                        }
+                    } else {
+                        run += 1;
+                        prop_assert!(
+                            run < run_interval,
+                            "{} thinned in a row at 1 in {}",
+                            run,
+                            run_interval
+                        );
+                    }
+                }
+            }
+            FillStep::Ack(n) => {
+                stored = stored.saturating_sub(usize::from(n));
+                last_interval = thinning.interval(stored);
+            }
+        }
+        prop_assert_eq!(offered, kept + thinning.thinned() + refused);
+    }
+    Ok(())
 }

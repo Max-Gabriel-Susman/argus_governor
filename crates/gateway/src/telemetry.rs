@@ -1,10 +1,14 @@
 //! The site's telemetry: samples kept in the core's outbox, over the SQLite
 //! store, until the host acknowledges them, and a count of the ones lost.
+//! As the store fills, the core's thinning policy keeps one new sample in
+//! two, four and so on, so a long outage still leaves samples throughout it
+//! instead of a store that stopped taking them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use governor_core::outbox::{Outbox, Outgoing};
+use governor_core::thinning::Thinning;
 use governor_uplink::Sample;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -43,6 +47,10 @@ pub struct Backlog {
 
 pub struct Telemetry {
     outbox: Outbox<Sample, Store>,
+    /// Which new samples to keep as the store fills.
+    thinning: Thinning,
+    /// The interval last logged, so each change is logged once.
+    interval_logged: u32,
     /// The store's stream ID, which never changes while it's open.
     stream: u64,
     /// Samples the stream lost before this start, from the store.
@@ -72,8 +80,11 @@ impl Telemetry {
         let high_water = store.capacity() * 4 / 5;
         let stream = store.stream();
         let lost_before = store.lost_at_open();
+        let thinning = Thinning::new(store.capacity(), high_water);
         let telemetry = Self {
             outbox: Outbox::new(store, high_water),
+            thinning,
+            interval_logged: 1,
             stream,
             lost_before,
             behind,
@@ -96,18 +107,40 @@ impl Telemetry {
         self.stream
     }
 
-    /// How many samples the stream has lost: refused by a full or failing
-    /// store, or never handed to the link because it had fallen behind. A
-    /// lost sample never gets a sequence number, so the host can't see a gap
-    /// where it would have been; this count goes in each birth and with each
-    /// record instead.
+    /// How many samples the stream has lost: thinned as the store filled,
+    /// refused by a full or failing store, or never handed to the link
+    /// because it had fallen behind. A lost sample never gets a sequence
+    /// number, so the host can't see a gap where it would have been; this
+    /// count goes in each birth and with each record instead.
     pub fn lost(&self) -> u64 {
-        self.lost_before + self.outbox.dropped() + self.behind.total()
+        self.lost_before + self.thinning.thinned() + self.outbox.dropped() + self.behind.total()
     }
 
-    /// Keeps a sample until the host acknowledges it. A full store refuses
-    /// it, and so does a failing one; either way it counts as lost.
+    /// Keeps a sample until the host acknowledges it, unless the store is
+    /// filling and the thinning policy turns it away. A full store refuses
+    /// it, and so does a failing one. Any of these counts it as lost.
     pub fn record(&mut self, sample: Sample) {
+        let stored = self.outbox.pending();
+        let interval = self.thinning.interval(stored);
+        if interval != self.interval_logged {
+            if interval > self.interval_logged {
+                warn!(
+                    waiting = stored,
+                    "the telemetry store is filling: keeping 1 new sample in {interval}"
+                );
+            } else {
+                info!(
+                    waiting = stored,
+                    "the telemetry store has more room: keeping 1 new sample in {interval}"
+                );
+            }
+            self.interval_logged = interval;
+        }
+        if !self.thinning.admit(stored) {
+            self.save_lost();
+            self.publish();
+            return;
+        }
         match self.outbox.record(sample) {
             Err(store::Error::Full) => {
                 if !self.warned_full {
@@ -232,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn samples_a_full_store_refuses_are_lost_counted_and_saved() {
+    fn samples_a_tiny_store_turns_away_are_lost_counted_and_saved() {
         let (mut telemetry, _behind, backlog) = telemetry(2);
         for output_w in [1, 2, 3, 4] {
             telemetry.record(sample(output_w));
@@ -242,6 +275,44 @@ mod tests {
         assert_eq!(telemetry.outbox.storage().saved_lost(), 2);
         let Backlog { waiting, lost } = *backlog.borrow();
         assert_eq!((waiting, lost), (2, 2), "for the status line");
+    }
+
+    #[test]
+    fn a_filling_store_thins_new_samples_before_it_refuses_any() {
+        // Ten places, thinning from eight: the headroom is two.
+        let (mut telemetry, _behind, backlog) = telemetry(10);
+        for output_w in 1..=8 {
+            telemetry.record(sample(output_w));
+        }
+        assert_eq!((telemetry.pending(), telemetry.lost()), (8, 0));
+        assert_eq!(telemetry.thinning.interval(telemetry.pending()), 2);
+        // One in two, then one in four with a single place left.
+        for output_w in 9..=14 {
+            telemetry.record(sample(output_w));
+        }
+        assert_eq!((telemetry.pending(), telemetry.lost()), (10, 4));
+        assert_eq!(telemetry.thinning.interval(telemetry.pending()), 4);
+        // Full: the policy lets one in four through, and the store refuses it.
+        for output_w in 15..=18 {
+            telemetry.record(sample(output_w));
+        }
+        assert_eq!(telemetry.pending(), 10);
+        assert_eq!(telemetry.lost(), 8);
+        assert_eq!(telemetry.outbox.storage().saved_lost(), 8);
+        // The ones kept are every sample to the high-water mark, then 10 and 14.
+        let mut kept = Vec::new();
+        while let Some(out) = telemetry.next_to_send() {
+            kept.push(out.record.payload.output_w);
+        }
+        assert_eq!(kept, [1, 2, 3, 4, 5, 6, 7, 8, 10, 14]);
+        let Backlog { waiting, lost } = *backlog.borrow();
+        assert_eq!((waiting, lost), (10, 8), "for the status line");
+        // An ack that drains it below the high-water mark keeps every sample
+        // again.
+        telemetry.ack(10);
+        assert_eq!(telemetry.thinning.interval(telemetry.pending()), 1);
+        telemetry.record(sample(19));
+        assert_eq!((telemetry.pending(), telemetry.lost()), (1, 8));
     }
 
     #[test]
