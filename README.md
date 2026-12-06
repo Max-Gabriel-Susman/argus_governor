@@ -36,7 +36,8 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, and the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to. The gateway's Sparkplug uplink is in, but untried against Ignition |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
 | PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for the Arduino Opta under OpenPLC v4, checked compiled, and an earlier version built in the editor and uploaded to the Opta with no errors, but not yet checked on the board: [`plc/governor_plc`](#the-plcs-trip), an editor project compiled with STruC++ the way OpenPLC Editor 4.4.0 does and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`. The Opta's acceptance test (milestone 5b) comes next |
-| Specs | Over-the-air updates and remote access with its threat model, written as specifications to review before they're built | Drafted: [docs/ota.md](docs/ota.md) and [docs/remote-access.md](docs/remote-access.md). Nothing in them is built. The decisions they make (the bundle format and signature scheme, the node's image path, host OS updates) are decided, with the alternatives considered; how the node's loader is authenticated is still open |
+| 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's updates wait for milestone 6 |
+| Specs | Remote access with its threat model, written as a specification to review before it's built | Drafted: [docs/remote-access.md](docs/remote-access.md). Nothing in it is built. How the node's loader is authenticated ([docs/ota.md](docs/ota.md#how-the-loader-is-authenticated)) is still open |
 | H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
@@ -112,6 +113,7 @@ argus_governor/
 │   │       ├── link.rs             the JSON-lines link to the primary host: the I/O the core's link rules ask for
 │   │       ├── modbus.rs           a battery over Modbus TCP: the link to it, and the heartbeat
 │   │       ├── profile.rs          a device profile as register writes and readings, without I/O
+│   │       ├── service.rs          systemd's notify protocol and the health file the updater reads
 │   │       ├── site.rs             the site's limits, and the core driving the battery
 │   │       ├── sparkplug.rs        the Sparkplug B uplink: the session's I/O over MQTT and TLS
 │   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
@@ -189,6 +191,26 @@ argus_governor/
 │   │       ├── make_vectors.py     makes those payloads, in Python, from Tahu's published schema
 │   │       ├── payloads.txt        the payloads, in hex
 │   │       └── requirements.txt    what make_vectors.py needs, pinned
+│   ├── updater/                governor_updater: the site's updater (docs/ota.md)
+│   │   ├── src/
+│   │   │   ├── main.rs             the command line, and the I/O the update's states ask for
+│   │   │   ├── machine.rs          the update's states, without I/O: the state, the time and an input in, actions out
+│   │   │   ├── check.rs            the TUF client: root, timestamp, snapshot, targets and rollout, checked in order
+│   │   │   ├── metadata.rs         TUF's metadata, and what the site trusts
+│   │   │   ├── canonical.rs        canonical JSON, what signatures are made over
+│   │   │   ├── keys.rs             Ed25519 keys and signatures, SHA-256
+│   │   │   ├── bundle.rs           bundle.json, and the rules for installing a bundle
+│   │   │   ├── pack.rs             packing and unpacking bundles
+│   │   │   ├── repo.rs             building metadata, for the update server's commands
+│   │   │   ├── http.rs             HTTPS with range requests, and a site key held by a program (the TPM)
+│   │   │   ├── service.rs          the gateway as a systemd unit or a child, and its health
+│   │   │   ├── slots.rs            the two slots and the symlink between them
+│   │   │   ├── store.rs            the updater's state on disk
+│   │   │   ├── time.rs             metadata's timestamps
+│   │   │   └── version.rs          release versions, compared
+│   │   └── tests/
+│   │       ├── machine.rs          the update's states, each row of the table
+│   │       └── metadata.rs         the TUF checks against forged, stale and replayed metadata
 │   └── uplink/                 governor_uplink: the messages between the site and the host
 │       └── src/lib.rs
 ├── decoder/                    Python for the decoder input, run by hand and not by CI
@@ -198,8 +220,20 @@ argus_governor/
 │   ├── test_sweep.py           its tests, on synthetic data
 │   ├── front_end.py            the live front end: Argus frames in, governor_input's lines out
 │   └── test_front_end.py       its tests, with small models made in the test and no ROS
+├── deploy/                     the gateway and its updater under systemd, for a site (docs/deployment.md)
+│   ├── governor-gateway.service        the gateway: notify, watchdog, loopback only unless a drop-in allows more
+│   ├── governor-gateway.service.d/     an example drop-in with the site's addresses
+│   ├── governor-updater.service        the updater, with the previous binary behind it
+│   ├── governor-updater-previous.service
+│   ├── governor-apt-snapshot@.service  one move of the host to an archive snapshot
+│   ├── governor.sysusers.conf          the governor user
+│   ├── apt-snapshot.sh                 sources for one snapshot date, then the upgrade to it
+│   ├── apt/ubuntu-snapshot.sources.in  that sources file, in deb822
+│   ├── host-os-update.sh               what the updater runs for a host OS bundle
+│   └── tpm-site-key.sh                 the site's TLS key in the TPM: ECC P-256, sealed to PCRs 0 and 7
 ├── docs/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
+│   ├── deployment.md           the units, the network, the state disk, host OS updates and the TPM key
 │   ├── dnp3.md                 DNP3: how store-and-forward would map onto it, planned, no code
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
@@ -208,7 +242,7 @@ argus_governor/
 │   │   ├── box.txt             the box's inventory, from its first boot
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   ├── leases.md               the lease contract as built, with the code and tests behind each rule
-│   ├── ota.md                  over-the-air updates: the specification, planned
+│   ├── ota.md                  over-the-air updates: the design, and the gateway's and host's as built
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip
 │   ├── remote-access.md        remote access and the threat model: the specification, planned
@@ -223,6 +257,13 @@ argus_governor/
 │   ├── check_trip.py           its state table as scenarios, on the compiled program
 │   ├── bench.py                the bench check: the Opta's register map, a heartbeat and the trip watched over Modbus TCP
 │   └── test_bench.py           bench.py against a simulated Opta
+├── fleet/                      governor_fleet: the update server and the repository's commands
+│   ├── rollout.json            the bench's rollout rings
+│   └── src/
+│       ├── main.rs             the commands: keys, init, bundle, release, publish, stage, promote, serve
+│       ├── repository.rs       the repository on disk, and signing its metadata
+│       ├── rollout.rs          the rings, and when a release may move to the next
+│       └── server.rs           HTTPS: the metadata, bundles with ranges, and the sites' reports
 ├── fuzz/                       fuzz targets for the decoders, a cargo-fuzz crate outside the workspace
 │   ├── fuzz_targets/           Modbus TCP and RTU frames, the Sparkplug payload, the MQTT packet
 │   └── seeds/                  a few good inputs per target to start from
@@ -245,6 +286,9 @@ argus_governor/
 │   ├── fuzz.sh                 the fuzz targets, for a set time each, by hand or weekly in CI
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
+│   ├── deploy-check.sh         the units in deploy/ through systemd-analyze verify, and the snapshot script's refusals
+│   ├── tpm-check.sh            the site key in a TPM, against swtpm: its policy, a TLS handshake, a changed PCR
+│   ├── update-drill.sh         an update server and two sites through every case docs/ota.md lists
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
@@ -285,7 +329,7 @@ rustup toolchain install 1.100.0 --profile minimal \
 
 For the box's serial console, also install `picocom` or `tio`.
 
-For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what the PLC's check needs, `curl xz-utils g++` (`sudo apt install sqlite3 python3-venv mosquitto openssl curl xz-utils g++`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip.
+For `scripts/ci.sh` (see [Checks](#checks)), also `sqlite3`, which the outage drill reads the gateway's store with, and `python3-venv`, for the battery simulator's venv, `mosquitto`, which the MQTT client's test starts on a port of its own, `openssl`, which its TLS test makes certificates with, and what the PLC's check needs, `curl xz-utils g++` (`sudo apt install sqlite3 python3-venv mosquitto openssl curl xz-utils g++`, then `sudo systemctl disable --now mosquitto`, since nothing needs the system's broker), and cargo-deny: the version CI uses, checked against its published checksum. The drill's slow-disk run also needs `strace`, and its runs over a bad link `nftables` and `iproute2`, and root to run rather than skip. The deployment check needs `systemd`, for `systemd-analyze verify` (it runs without systemd running), and the TPM check `swtpm swtpm-tools tpm2-tools`: without them it says SKIP and passes.
 
 ```bash
 v=0.22.2 && name="cargo-deny-$v-x86_64-unknown-linux-musl" && \
@@ -376,7 +420,10 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 10. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
 12. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
-13. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can.
+13. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
+14. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
+15. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, and the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's;
+16. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI.
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
@@ -393,7 +440,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The Sparkplug session](#the-sparkplug-sessions-states): down, connecting, waiting for the host and born, in `crates/sparkplug/src/session.rs`. The gateway runs it unless `--uplink json` says otherwise.
 - [The host's side of the session](#the-hosts-side-of-the-session): each node unknown, born, or not born with a rebirth asked for, in `crates/sparkplug/src/host.rs`.
 - [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. The gateway, the stand-in host and the decoder adapter use it for their Sparkplug links.
-- [An update](docs/ota.md#the-updates-states), planned: from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state.
+- [An update](docs/ota.md#the-updates-states): from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state, in `crates/updater/src/machine.rs`, for the gateway and the host OS. The node's kernel follows with milestone 6.
 - [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/governor_plc/pous/programs/trip.st`, checked row by row by `plc/check_trip.py`.
 
 ## Leases and limits

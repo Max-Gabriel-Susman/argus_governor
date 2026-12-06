@@ -1,6 +1,6 @@
 # Over-the-air updates
 
-**Planned. Nothing in this document is built.** It's the specification the updater (milestone 4c) and the node's update path (milestone 6) will be built to, written first so it can be reviewed first. Three decisions are made (Nov 30), each written below with the alternatives that were considered and why they weren't taken: the bundle format and signature scheme, the node's image path, and how the host OS is updated. One question under the second is still open: how the loader itself is authenticated before it checks the kernel. Numbers marked "to start" are starting points, to be set by the update drill.
+**The gateway's and the host OS's updates are built, and checked by the update drill in CI; the node's (milestone 6) are planned.** This was the specification the updater (milestone 4c) was built to, written first so it could be reviewed first, and it's kept as the design. [As built](#as-built) says what runs, in what formats, and where the build differs. Three decisions are made (Nov 30), each written below with the alternatives that were considered and why they weren't taken: the bundle format and signature scheme, the node's image path, and how the host OS is updated. One question under the second is still open: how the loader itself is authenticated before it checks the kernel. The numbers marked "to start" are the updater's defaults; the drill runs with shorter ones. Nothing here has run on the workstation or the box under systemd ([docs/deployment.md](deployment.md)).
 
 ## What it promises
 
@@ -126,8 +126,42 @@ So a release that changes the layout goes out in two steps: first a release that
 - An offline root key, kept off every networked machine. The Secure Boot platform key and key exchange key, once they're enrolled, are kept the same way.
 - Under it, separately: the release keys (TUF's targets role, and the node release key) on the build machine, the online keys (snapshot, timestamp and rollout) on the update server, and the certificate authority for the sites' TLS identities (milestone 4b), so losing one never costs the others.
 - Devices pin the root metadata, and through it the release keys. The node's loader pins the node release key, and the box's firmware will pin the key the loader is signed with, through db, once Secure Boot runs on our own keys.
-- Each site's own key is a file in the updater's state directory until it moves into the TPM, sealed to expected PCR values. A measurement counts only when something checks it: a sealed key, or a remote attestation quote.
+- Each site's own key is a file in the updater's state directory, or a key the TPM holds, usable only while PCRs 0 and 7 hold their expected values ([docs/deployment.md](deployment.md#the-sites-key-in-the-tpm); ECC P-256, because this box's TPM has the ROCA flaw). A measurement counts only when something checks it: a key like that one, or a remote attestation quote.
+
+## As built
+
+Two programs, each a crate with its rules apart from its I/O:
+
+- **`governor_updater`** (`crates/updater`), the site's updater. `check.rs` is the TUF client: it follows the root forward one version at a time, then checks the timestamp, the snapshot, targets and the delegated rollout role, with signature thresholds, versions that never go back and expiry. `machine.rs` is the update's states as a function with no I/O (`step`: the state, the time and one input in, actions out), unit-tested by `tests/machine.rs`, and `tests/metadata.rs` holds the checks to the specification's cases. `main.rs` carries out the actions: HTTPS downloads with range requests, the slots, the gateway's unit, the health file.
+- **`governor_fleet`** (`fleet/`), the update server and the commands that make and sign the repository. Which machine runs which command is the point: `keys`, `init`, `bundle` and `release` on the build machine, which holds the root and targets keys; `publish`, `stage`, `promote` and `serve` on the update server, which holds only the snapshot, timestamp and rollout keys. `cargo xtask bundle` builds the gateway and packs it, with the store layouts read from the build itself, and `cargo xtask release` signs a targets list naming it.
+
+The formats:
+
+- **The repository** is TUF's, with consistent snapshots: `metadata/N.root.json`, `metadata/timestamp.json`, `metadata/N.snapshot.json`, `metadata/N.targets.json`, `metadata/N.rollout.json`, and the bundles under `targets/`. Every signature is Ed25519 over the canonical JSON of the signed part (sorted keys, no spaces), the subset of OLPC canonical JSON that TUF uses. Default lives: a year for the root, 90 days for a targets list, a week for the snapshot and rollout, a day for the timestamp. `serve --keys` re-signs the online roles before they expire.
+- **A bundle** is a gzip-compressed tar with `bundle.json` first: the part (`gateway` or `host-os`), the version, the security version, the store layouts it reads and the one it writes, and each file's path, length, SHA-256 and mode. The updater checks the archive's length and hash against targets before it opens it, then each file against `bundle.json` as it unpacks, and refuses a path that leaves the slot.
+- **The rollout** names, per part, the version each ring should run. `stage` gives a release to the first ring; `promote` gives it to the next only once every site of the ring before has reported it confirmed. `fleet/rollout.json` is the bench's: `canary` (bench-1) and `fleet` (bench-2).
+- **Reports**: each site POSTs a JSON line to `/v1/sites/SITE/report` when an update ends (confirmed, rolled back, bad, refused), and the server appends it to `reports.jsonl` in the repository.
+- **The updater's state**: `state.json` in its state directory, the update's state and the metadata it trusts, written to a temporary file, synced, renamed and the directory synced; and `partial`, the download in progress.
+- **The gateway's slots**: `/opt/governor/a`, `/opt/governor/b` and the symlink `/opt/governor/current`, switched by making a new symlink beside it and renaming it over.
+- **The health file** the gateway writes with `--health`, from its control loop: its pid, the time, whether it's ready, whether its link is streaming, and when a record was last acknowledged. A trial counts the gateway healthy when the file is under 3 s old, from the process systemd runs, ready, streaming, with a record acknowledged since the switch.
+
+Where the build differs from the design above, or leaves something out:
+
+- **Reports aren't tied to the site's certificate.** The server takes a report for the site its path names, from any client its TLS accepts. A site with a certificate could report for another, and `promote` trusts reports. Matching the certificate's name to the path is to do.
+- **The node's half isn't built**: the kernel's detached signature, the TFTP slots and the loader's floor wait for milestone 6.
+- **The maintenance window is in UTC** (`--window HH:MM-HH:MM`), a time of day with no weekdays.
+- **TLS session resumption is off for a key in the TPM**, so every connection costs a TPM signature. With resumption on, a site whose PCRs had changed kept its sessions.
+- **The host OS has no trial.** A snapshot bundle is confirmed once `apt-snapshot.sh` succeeds; apt has no rollback (decision 3).
 
 ## The drill
 
-`scripts/update-drill.sh`, planned with milestone 4c, PASS or FAIL: a bundle with a bad signature is refused; a bundle below the security floor is refused; expired metadata is refused; a download killed part way resumes; a release that fails its health check rolls back; and with two gateway instances standing in for two sites, the canary updates first. The node's half follows with milestone 6.
+`scripts/update-drill.sh`, run by `scripts/ci.sh`, PASS or FAIL. An update server, two sites (each an updater supervising a gateway) and the stand-in host, as plain processes on loopback, with keys and certificates made for the run in a temporary directory. In order:
+
+1. A targets list signed by a key the root doesn't name: both sites refuse it ("targets: 0 valid signatures, 1 needed").
+2. A timestamp that has expired: both refuse it.
+3. A bundle changed after it was signed: the canary refuses it as not matching the targets list, and marks it bad.
+4. A download killed part way, the updater and its gateway with it: the restarted updater resumes from the bytes it had, with a range request in the server's log. A promote before the canary confirms is refused; the fleet ring starts only after.
+5. A release that never becomes healthy: rolled back to the slot before, marked bad and not fetched again, with the fleet ring left alone.
+6. A release below the security floor: refused, never downloaded.
+
+Each case is judged from the sites' reports in `reports.jsonl`, the server's log and the slots. The node's half follows with milestone 6.

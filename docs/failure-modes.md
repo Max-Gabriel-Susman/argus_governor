@@ -151,7 +151,37 @@ With `--input-node`, it also takes the decoder adapter's steps over the broker, 
 | Frames stop altogether | nothing: the front end has no clock | Writes nothing, so nothing fires, and the host holds its setpoints | by design |
 | The adapter exits | a broken pipe | Reports it, prints its counts and exits 1 | `when_the_adapter_stops_reading_the_front_end_says_so_and_exits_1` |
 
+## Updates
+
+The updater, `governor_updater`, and the update server, `governor_fleet` ([docs/ota.md](ota.md)). The update drill (`scripts/update-drill.sh`, in CI) runs the server and two sites as plain processes on loopback; nothing here has run under systemd on a real host.
+
+| Failure | Noticed by | What the updater does | Shown by |
+| --- | --- | --- | --- |
+| Metadata signed by a key the root doesn't name, or by too few keys | the signature threshold for its role | Refuses it, stays on the release it runs, and reports `refused` with the reason | update drill, case 1 (a forged targets list); `a_file_signed_by_the_wrong_key_is_refused`, `one_key_counts_once_however_often_it_signs` (updater) |
+| The server is frozen or rolled back: metadata that has expired, or older than what the site already accepted | the expiry, against the wall clock; the version, against `state.json` | Refuses it, as above | update drill, case 2 (an expired timestamp); `each_expired_file_is_refused`, `nothing_older_than_what_was_accepted_is_believed` (updater) |
+| A bundle changed after it was signed | its length and SHA-256 against the targets list, before it's opened | Deletes the download, marks the version bad and reports it; never installs it | update drill, case 3; `a_bundle_that_isnt_what_targets_lists_is_deleted_and_marked_bad` (updater) |
+| A bundle that's signed but doesn't fit: its `bundle.json` says it's something else, a path leaves the slot, or it writes a store layout the running release can't open | the install rules in `bundle.rs` | Marks it bad and stays on the running release | `a_bundle_that_says_it_is_something_else_doesnt`, `paths_stay_in_the_slot`, `a_layout_the_running_release_cant_read_is_refused`, `an_unfit_bundle_is_marked_bad` (updater) |
+| A release below the security floor | its security version, from the targets list | Never downloads it | update drill, case 6; `only_newer_versions_at_or_above_the_floor_are_downloaded` (updater) |
+| The download stops: the link, the server, or the updater killed | the connection ends, or the updater starts with a partial file | Waits 30 s plus jitter, then resumes from the partial file's length with a range request | update drill, case 4 (the updater killed part way); `a_failed_download_waits_then_resumes` (updater) |
+| A new gateway that never becomes healthy | the health file: under 3 s old, from the process running, ready, streaming, with a record acknowledged since the switch, held for 2 minutes within 10 | Switches the symlink back, restarts the gateway, marks the version bad and doesn't fetch it again | update drill, case 5; `a_release_that_misses_its_deadline_rolls_back_and_is_never_tried_again` (updater), `each_part_of_the_check_counts` (updater) |
+| A new gateway that systemd restarts more than twice on trial | systemd's restart count for the unit | Rolls back at once | `a_third_restart_on_trial_rolls_back_at_once` (updater) |
+| Power is lost during an update | the state in `state.json` at the next start | Comes back where the table in docs/ota.md says; a rollback after a power cut tries the release again in the next window | `power_cuts_come_back_where_the_table_says`, `a_rollback_after_a_power_cut_tries_the_release_again` (updater) |
+| The updater dies while running the gateway as a child, as in the drill | the kernel (the child's parent-death signal) | The gateway is stopped with it, so no gateway runs unsupervised; under systemd the gateway is its own unit and keeps running | update drill, case 4 (the gateway must die with its updater) |
+| A new updater binary that fails to start | systemd: three failures in two minutes | Starts the previous binary (`governor-updater-previous.service`) | `scripts/deploy-check.sh` checks that the units name each other; not run on a real host |
+| A release promoted before the ring ahead has run it | `promote`, against the sites' reports | Refuses the promote | update drill, case 4; `a_release_moves_one_ring_at_a_time_behind_its_confirmations` (fleet) |
+| A host OS snapshot date the archive can't serve | `apt-get update` fails | Puts the previous date's sources back; the updater marks that snapshot bad and reports it | run by hand in an Ubuntu 22.04 container; `scripts/deploy-check.sh` checks that a malformed date is refused |
+
+## The gateway under systemd
+
+| Failure | Noticed by | What happens | Shown by |
+| --- | --- | --- | --- |
+| The control loop stops, but the process lives | systemd's watchdog: no `WATCHDOG=1` for 10 s | systemd kills and restarts the gateway; on trial, a third restart rolls the release back | `scripts/deploy-check.sh`, which listens on the gateway's notify socket as systemd would and fails on a gap over 2 s between pings; `the_notify_protocol_reaches_a_socket_by_path` (gateway). Not run under systemd yet |
+| The gateway tries to reach an address no drop-in allows | the unit's IP address filter | The connection fails; nothing leaves the host | `scripts/deploy-check.sh` verifies the unit; not run under systemd yet |
+| The site's PCRs change (a firmware update, Secure Boot's keys) with its key in the TPM | the TPM, against the key's policy | The TPM refuses to sign, so the site can't connect to the update server until the key is made again | `scripts/tpm-check.sh`, step 4, against swtpm |
+
 ## Not handled yet
 
 - A real host's side: its database. The stand-in host has TLS and Sparkplug B's STATE topic in its Sparkplug mode, but it isn't a real host.
 - Site control dying, with the PLC tripping on its own (drill 2): it needs the PLC's trip running on the Opta (milestone 5b; it's built and checked compiled, not yet on the board) and the node (milestone 5).
+- A report for another site: the update server takes a site's report from any client its TLS accepts, without matching the certificate's name to the site.
+- A host OS update that breaks the host: apt has no rollback, and a snapshot bundle has no trial ([docs/ota.md](ota.md), decision 3).
