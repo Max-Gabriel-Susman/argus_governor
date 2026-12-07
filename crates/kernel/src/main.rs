@@ -10,8 +10,9 @@
 //!
 //! With a configuration for the node (milestone 5), from fw_cfg under QEMU
 //! or embedded in the hardware image, the kernel also starts the node
-//! (src/node.rs): the RTU slave on COM3, the field bus's master on COM2 and
-//! the control step, and then runs for good.
+//! (src/node.rs): the RTU slave on COM3, the field bus's master on COM2,
+//! the control step and the hardware watchdog (src/watchdog.rs), and then
+//! runs for good.
 //!
 //! Without one, with the `qemu` feature the run ends through isa-debug-exit;
 //! without it, as on the real box, the kernel halts.
@@ -27,6 +28,7 @@ mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
 mod time;
+mod watchdog;
 
 use core::arch::asm;
 use core::fmt::Write;
@@ -233,6 +235,9 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
     if let Some(started) = &node {
         let _ = writeln!(SerialWriter(&mut com1), "{started}");
         time::control_every(governor_node::site::PERIOD);
+        // The watchdog, now the step that feeds it runs; the tasks have its
+        // grace to start.
+        node::watch(&devices, &mut SerialWriter(&mut com1));
     }
 
     // An Embassy task. COM1 moves into it, and the executor runs until the

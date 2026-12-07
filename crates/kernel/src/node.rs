@@ -10,8 +10,10 @@
 //!   the reply once the line has been silent long enough; the `field` task
 //!   does what the field bus's master asks, a request at a time.
 //! - The control step runs every [`governor_node::site::PERIOD`] from the local APIC
-//!   timer's interrupt (see [`control_step`]).
-//! - The `status` task prints a line on COM1 every second.
+//!   timer's interrupt (see [`control_step`]), and feeds the hardware
+//!   watchdog while the tasks run (src/watchdog.rs, [`watch`]).
+//! - The `status` task prints a line on COM1 every second, and is the
+//!   tasks' sign of life to the watchdog's feeder.
 //!
 //! Everything the tasks and the handlers share is in [`NODE`], which tasks
 //! only touch with interrupts masked, so a handler never finds it half
@@ -35,6 +37,7 @@ use governor_node::config::{self, Config, Direction};
 use governor_node::field::Action;
 use governor_node::link::{Battery, Plc};
 use governor_node::runtime::Runtime;
+use governor_node::watchdog::{self as feeding, Decision, Feeder};
 use governor_platform::comports;
 use governor_platform::devices::Devices;
 use governor_platform::idt::{self, Frame};
@@ -45,6 +48,7 @@ use governor_platform::serial::uart16550::{
 
 use crate::interrupts;
 use crate::time;
+use crate::watchdog::{self, Watchdog};
 
 /// The node's state, shared by the tasks and the interrupt handlers.
 static NODE: Masked<Option<Node>> = Masked::new(None);
@@ -53,6 +57,15 @@ struct Node {
     runtime: Runtime,
     link: Line,
     field: Option<Line>,
+    watchdog: Option<Watched>,
+}
+
+/// The armed watchdog and when to feed it.
+struct Watched {
+    chip: Watchdog,
+    feeder: Feeder,
+    /// Feeds that failed: a WDAT register that couldn't be reached.
+    failed: u32,
 }
 
 /// One serial line: the UART, its RTU receiver, and what the handler has
@@ -299,6 +312,7 @@ pub fn start(
             runtime,
             link,
             field: field.map(|(_, line)| line),
+            watchdog: None,
         })
     });
     // COM3 and COM2 may share an IRQ with each other or with COM1 (QEMU
@@ -522,12 +536,53 @@ pub async fn field() {
 /// [`governor_node::site::PERIOD`] (`time::control_every`): no task, however long it holds
 /// the CPU, can delay it, only another interrupt handler, and the
 /// telemetry's widest step gap says by how much.
+///
+/// It's also the only place the watchdog is fed, so a step that stops
+/// running stops the feeding; and it feeds only while the tasks have run
+/// within the grace (governor_node::watchdog).
 pub fn control_step(now_ns: u64) {
     NODE.with(|node| {
         if let Some(node) = node {
-            node.runtime.step(instant(now_ns));
+            let now = instant(now_ns);
+            node.runtime.step(now);
+            if let Some(w) = &mut node.watchdog
+                && w.feeder.step(now) == Decision::Feed
+                && w.chip.feed().is_err()
+            {
+                w.failed = w.failed.saturating_add(1);
+            }
         }
     });
+}
+
+/// Arms the hardware watchdog, once the node and its control step run, and
+/// writes the boot log's line about it, or why there's none.
+pub fn watch(devices: &Devices, out: &mut impl Write) {
+    let rules = feeding::RULES;
+    match watchdog::arm(devices, &rules) {
+        Ok((chip, armed)) => {
+            let _ = writeln!(
+                out,
+                "{}",
+                watchdog::Report {
+                    watchdog: &chip,
+                    armed: &armed,
+                    rules: &rules,
+                }
+            );
+            let feeder = Feeder::armed(rules, instant(time::now_ns()));
+            with_node(|n| {
+                n.watchdog = Some(Watched {
+                    chip,
+                    feeder,
+                    failed: 0,
+                })
+            });
+        }
+        Err(unwatched) => {
+            let _ = writeln!(out, "{unwatched}");
+        }
+    }
 }
 
 /// A line on COM1 every second: where the lease stands, the output, the
@@ -539,7 +594,25 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
         next = next.saturating_add(1_000_000_000);
         until(next).await;
         let now = time::now_ns();
-        let (t, beat) = with_node(|n| (n.runtime.telemetry(instant(now)), n.runtime.beat()));
+        let (t, beat, fed_ms, failed) = with_node(|n| {
+            let (fed_ms, failed) = match &mut n.watchdog {
+                Some(w) => {
+                    w.feeder.tasks_ran(instant(now));
+                    (
+                        i64::try_from(w.feeder.fed_ago(instant(now)).as_millis())
+                            .unwrap_or(i64::MAX),
+                        w.failed,
+                    )
+                }
+                None => (-1, 0),
+            };
+            (
+                n.runtime.telemetry(instant(now)),
+                n.runtime.beat(),
+                fed_ms,
+                failed,
+            )
+        });
         let (lease, setpoint, ms) = match t.lease {
             LeaseStatus::NeverHeld => ("none", 0, 0),
             LeaseStatus::Valid {
@@ -561,7 +634,7 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
         };
         let _ = writeln!(
             SerialWriter(&mut com1),
-            "node status t_ms={} lease={lease} setpoint_w={setpoint} lease_ms={ms} output_w={} output_var={} soc_permille={} battery={battery} plc={plc} beat={beat} widest_step_ms={} cycle_ms={} field_timeouts={} link_dropped={} field_dropped={}",
+            "node status t_ms={} lease={lease} setpoint_w={setpoint} lease_ms={ms} output_w={} output_var={} soc_permille={} battery={battery} plc={plc} beat={beat} widest_step_ms={} cycle_ms={} field_timeouts={} link_dropped={} field_dropped={} watchdog_fed_ms={fed_ms} watchdog_failed={failed} nmis={}",
             now / 1_000_000,
             t.output_w,
             t.output_var,
@@ -571,6 +644,7 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
             t.field_timeouts,
             t.link_dropped,
             t.field_dropped,
+            watchdog::nmis(),
         );
     }
 }
