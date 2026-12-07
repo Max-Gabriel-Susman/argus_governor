@@ -25,7 +25,9 @@
 #      the primary host, and the stand-in host's Sparkplug mode, with the
 #      test as a site;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
-#      made here if it isn't there and given the pinned pymodbus, those of
+#      made here if it isn't there and given the pinned pymodbus, with the
+#      core's controller in front of it through its Python bindings
+#      (crates/core-py, built by scripts/core-py.sh), those of
 #      the simulated field bus (sim/bus), the Modbus codec (governor_modbus)
 #      against that simulator and pymodbus's framers, and the tests of the
 #      SunSpec profile's check (profiles/check_sunspec.py) on
@@ -283,7 +285,10 @@ if [[ ! -x .venv/bin/python ]]; then
     python3 -m venv .venv
 fi
 .venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
-.venv/bin/python -I -m unittest discover -s sim/battery
+# The core's controller in front of the simulator, through its Python
+# bindings. With GOVERNOR_CORE_PY set, a module that won't load fails the
+# tests instead of skipping them.
+GOVERNOR_CORE_PY="$(scripts/core-py.sh)" .venv/bin/python -I -m unittest discover -s sim/battery
 # The simulated field bus the outage drill puts the node in QEMU on.
 .venv/bin/python -I -m unittest discover -s sim/bus
 # The codec's tests that need pymodbus. They're marked ignored, so the
