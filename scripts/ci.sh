@@ -130,7 +130,14 @@
 #      ring confirming before the fleet ring starts, a release that fails
 #      its health check rolled back, and a release below the security floor
 #      refused; and first, a report for one site posted with another's
-#      certificate refused;
+#      certificate refused; then the node update drill
+#      (scripts/node-update-drill.sh): the updater and the node in QEMU,
+#      under TCG, netbooted from a TFTP root holding both slots, through a
+#      good kernel confirmed in the other slot, one signed by another key
+#      refused, one below the floor refused, one that never starts its node
+#      rolled back at the deadline and reset by the watchdog the loader
+#      armed for its trial, and one that hangs reset by its own watchdog
+#      and rolled back;
 #  17. the deployment files (scripts/deploy-check.sh): every systemd unit in
 #      deploy/ through systemd-analyze verify, with nothing for it to warn
 #      about, every unit they name present, the archive snapshot script's
@@ -536,6 +543,9 @@ done
 
 step "Update drill"
 scripts/update-drill.sh
+
+step "Node update drill, under TCG"
+scripts/node-update-drill.sh
 
 step "Deployment files"
 scripts/deploy-check.sh
