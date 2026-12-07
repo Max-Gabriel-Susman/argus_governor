@@ -18,6 +18,7 @@
 //! - [`site`]: the settings that come with the build, the battery's limits
 //!   among them, for the node and the gateway alike.
 //! - [`sim`]: the simulated battery, for a bench with no battery.
+//! - [`watchdog`]: when the node feeds its hardware watchdog.
 //!
 //! It's `no_std` and needs no allocator, like `governor_core`, and like it
 //! takes the time as an argument. The node puts the I/O around it.
@@ -39,6 +40,7 @@ pub mod profile;
 pub mod runtime;
 pub mod sim;
 pub mod site;
+pub mod watchdog;
 
 pub use list::List;
 
