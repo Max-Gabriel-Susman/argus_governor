@@ -50,7 +50,10 @@ jobs:
     container:
       image: ubuntu:22.04
       options: --cap-add=NET_ADMIN --cap-add=SYS_PTRACE
-    timeout-minutes: 30
+    # The QEMU checks under TCG (the loader's slots, the restart request,
+    # Secure Boot, attestation and the node update drill) took ci.sh to
+    # about 30 minutes in this image on a workstation.
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
