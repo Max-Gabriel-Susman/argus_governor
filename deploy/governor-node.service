@@ -1,0 +1,73 @@
+# The KVM option: the node as a KVM guest on the box's own Ubuntu, beside
+# the gateway, with the box's COM2 (the field bus) and COM3 (the gateway's
+# link) passed through. The main configuration runs the node on the bare
+# metal instead; the README's "The KVM option" says what each costs.
+# Installed as /etc/systemd/system/governor-node.service.
+#
+# deploy/node-kvm.sh does the work: `prepare` as root first, which sets the
+# passed-through ports' receive FIFOs to interrupt at every byte, then `run`,
+# which replaces itself with QEMU. Settings go in /etc/governor/node.env
+# (NODE_ESP, NODE_COM2, NODE_COM3, NODE_CPU_FLAGS: the script's header).
+# Not run under systemd yet.
+
+[Unit]
+Description=Governor node as a KVM guest: site control on COM2 and COM3
+After=local-fs.target
+
+[Service]
+Type=exec
+EnvironmentFile=-/etc/governor/node.env
+ExecStartPre=+/opt/governor/deploy/node-kvm.sh prepare
+ExecStart=/opt/governor/deploy/node-kvm.sh run
+# The guest's reset or power-off ends QEMU, and a panic halts the guest:
+# either way its heartbeats stop, the PLC trips, and the battery ramps to
+# 0 W by itself. QEMU exiting is restarted here; a halted guest isn't
+# noticed by systemd, and a power cycle or a restart of the unit brings it
+# back.
+Restart=always
+RestartSec=2s
+# QEMU stops on SIGTERM at once.
+TimeoutStopSec=5s
+
+User=governor-node
+Group=governor-node
+SupplementaryGroups=kvm dialout
+# The firmware's variable store, copied fresh at each start.
+StateDirectory=governor-node
+StateDirectoryMode=0700
+
+# Devices: KVM and the serial ports, nothing else.
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=char-ttyS rw
+DeviceAllow=char-ttyUSB rw
+
+# The network: loopback only, for COM3 as a socket to a gateway on this
+# machine (NODE_COM3=listen:127.0.0.1:PORT, the gateway's --node tcp:).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Everything else it doesn't need. MemoryDenyWriteExecute= and a system call
+# filter wait for a run on the box: QEMU's needs under KVM haven't been
+# measured. To keep the gateway's cores free, a drop-in can pin the guest
+# with CPUAffinity=.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

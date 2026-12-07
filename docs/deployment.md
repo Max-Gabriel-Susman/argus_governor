@@ -1,20 +1,20 @@
 # Deploying the gateway
 
-**Built and checked in CI's container, not installed on a real host yet.** The files in `deploy/` are how a site runs the gateway and its updater under systemd on Ubuntu 22.04: the units, their users, the host OS's archive snapshot, the site's key in the TPM, and remote access (the gateway's own sshd, the tunnel and the reaper). `scripts/deploy-check.sh` checks every unit with `systemd-analyze verify`, and listens on a socket standing in for systemd's to check that the gateway says it's ready, pings the watchdog every second and says when it's stopping; and `scripts/tpm-check.sh` checks the TPM key against swtpm, a software TPM. Neither the workstation nor the box has run them under systemd yet.
+**Built and checked in CI's container, not installed on a real host yet.** The files in `deploy/` are how a site runs the gateway and its updater under systemd on Ubuntu 22.04: the units, their users, the host OS's archive snapshot, the site's key in the TPM, remote access (the gateway's own sshd, the tunnel and the reaper), and the KVM option's guest node. `scripts/deploy-check.sh` checks every unit with `systemd-analyze verify` and that the units that open serial ports can see them, and listens on a socket standing in for systemd's to check that the gateway says it's ready, pings the watchdog every second and says when it's stopping; and `scripts/tpm-check.sh` checks the TPM key against swtpm, a software TPM. Neither the workstation nor the box has run them under systemd yet.
 
 ## The files
 
 | File | What it is |
 | --- | --- |
 | `deploy/governor-gateway.service` | The gateway, as user `governor`, from `/opt/governor/current`. It tells systemd when it's ready and feeds a 10 s watchdog from its main task; its store is in `/var/lib/governor` and its health file in `/run/governor` |
-| `deploy/governor-gateway.service.d/site.conf.example` | A drop-in naming the addresses the gateway may reach: the broker, the battery and the PLC |
+| `deploy/governor-gateway.service.d/site.conf.example` | A drop-in naming the addresses the gateway may reach: the broker, and the node when it's reached over TCP on another machine |
 | `deploy/governor-updater.service` | The updater, as root: it switches the gateway's symlink, restarts the gateway's unit and starts the host OS update |
 | `deploy/governor-updater-previous.service` | The previous updater binary, which systemd starts if the new one fails to start three times in two minutes |
 | `deploy/governor-apt-snapshot@.service` | One move of the host to an archive snapshot, the snapshot's date as the instance name |
 | `deploy/apt-snapshot.sh` | What that unit runs: sources for one snapshot date, then an upgrade to it |
 | `deploy/apt/ubuntu-snapshot.sources.in` | The sources file it fills in, in apt's deb822 format |
 | `deploy/host-os-update.sh` | What the updater runs for a host OS bundle: it starts the snapshot unit for the bundle's date |
-| `deploy/governor.sysusers.conf` | The users, for systemd-sysusers: `governor` for the gateway, `governor-operator`, the account every operator's certificate logs in to, and `governor-tunnel`, which holds the tunnel's key |
+| `deploy/governor.sysusers.conf` | The users, for systemd-sysusers: `governor` for the gateway, `governor-operator`, the account every operator's certificate logs in to, `governor-tunnel`, which holds the tunnel's key, and `governor-node`, for the KVM option's guest |
 | `deploy/ssh/sshd_config` | The gateway's second sshd, for remote access only ([docs/remote-access.md](remote-access.md)): `127.0.0.1:2222`, certificates from the access service's CA and nothing else, the revocation list the updater installs, and `LogLevel VERBOSE` for the record |
 | `deploy/governor-sshd.service` | That sshd, checked with `sshd -t` before it starts and before a reload, reaching nothing but loopback |
 | `deploy/governor-sshd.service.d/plc.conf.example` | A drop-in naming the PLC's address, for a site with a `plc` role: the forward to it is a connection sshd opens |
@@ -22,6 +22,8 @@
 | `deploy/governor-tunnel.service.d/relay.conf.example` | A drop-in naming the relay's address, the one place the tunnel may reach |
 | `deploy/governor-reaper.service` | The reaper, bound to the gateway's sshd: it ends sessions past their grant or revoked, with only the capabilities to see and end sshd's processes |
 | `deploy/tpm-site-key.sh` | The site's TLS key in the TPM: makes it, prints its public half, signs with it |
+| `deploy/governor-node.service` | The KVM option ([the README](../README.md#the-kvm-option)): the node as a KVM guest, QEMU as `governor-node` with only `/dev/kvm` and the serial ports and loopback only, settings in `/etc/governor/node.env`. Not used in the main configuration, where the node runs on the bare metal |
+| `deploy/node-kvm.sh` | What that unit runs: `prepare` as root, which sets the passed-through ports' receive FIFOs to interrupt at every byte, then `run`, the guest; `print` shows its QEMU command line |
 
 ## Installing (not run yet)
 

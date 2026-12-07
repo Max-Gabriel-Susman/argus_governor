@@ -273,13 +273,13 @@ argus_governor/
 │   ├── test_sweep.py           its tests, on synthetic data
 │   ├── front_end.py            the live front end: Argus frames in, governor_input's lines out
 │   └── test_front_end.py       its tests, with small models made in the test and no ROS
-├── deploy/                     the gateway, its updater and remote access under systemd, for a site (docs/deployment.md)
+├── deploy/                     the gateway, its updater, remote access and the KVM option under systemd, for a site (docs/deployment.md)
 │   ├── governor-gateway.service        the gateway: notify, watchdog, loopback only unless a drop-in allows more
 │   ├── governor-gateway.service.d/     an example drop-in with the site's addresses
 │   ├── governor-updater.service        the updater, with the previous binary behind it
 │   ├── governor-updater-previous.service
 │   ├── governor-apt-snapshot@.service  one move of the host to an archive snapshot
-│   ├── governor.sysusers.conf          the gateway's user, the operators' account and the tunnel's
+│   ├── governor.sysusers.conf          the gateway's user, the operators' account, the tunnel's and the guest node's
 │   ├── ssh/sshd_config                 the gateway's sshd for grants: loopback, certificates only, VERBOSE
 │   ├── governor-sshd.service           that sshd, checked before it starts
 │   ├── governor-sshd.service.d/        an example drop-in with the PLC's address
@@ -290,6 +290,8 @@ argus_governor/
 │   ├── apt/ubuntu-snapshot.sources.in  that sources file, in deb822
 │   ├── host-os-update.sh               what the updater runs for a host OS bundle
 │   ├── tpm-site-key.sh                 the site's TLS key in the TPM: ECC P-256, sealed to PCRs 0 and 7
+│   ├── governor-node.service           the KVM option: the node as a guest, COM2 and COM3 passed through
+│   ├── node-kvm.sh                     starts that guest, and prints its QEMU command line
 │   └── netboot/                        the bench's netboot server, on the workstation (docs/netboot.md)
 │       ├── dnsmasq.conf                    DHCP and TFTP on one dedicated adapter, no DNS
 │       ├── governor-netboot@.service       dnsmasq for that adapter, while it's plugged in
@@ -372,6 +374,7 @@ argus_governor/
 │   ├── access-drill.sh         remote access on loopback: grants, refusals, the reaper, an outage, a revocation
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
+│   ├── node-kvm-check.sh       the KVM option's launch script without KVM: its refusals, its command line, and a boot under TCG
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
 │   ├── plc-defines.sh          compares the editor's comms block for the Opta with the one the project states
 │   ├── outage-drill.sh         the host and the gateway through five failures, the last with the node in QEMU on a simulated field bus, then both promises, the node's timing and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link; with --plc, drill 2, the PLC tripping on its own
@@ -525,16 +528,17 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 8. both images booted under TCG: the QEMU image must report success, with its Embassy task's four 25 ms timers run out on the HPET clock and each woken by the APIC timer (the CPU halted at least four times, so every interrupt was ended), once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
-9. the dependency policy in `deny.toml` (`cargo deny`);
-10. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
-11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
-12. drill 2, [the PLC tripping on its own](#drill-2-the-plc-trips-on-its-own) (`scripts/outage-drill.sh --plc`);
-13. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
-14. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
-15. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
-16. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's, and the [netboot server](docs/netboot.md#whats-checked-where): its refusals, and dnsmasq's DHCP offers and TFTP answers on a veth pair, which skips without CAP_NET_ADMIN except in CI;
-17. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
-18. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
+9. the [KVM option](#the-kvm-option)'s launch script (`scripts/node-kvm-check.sh`): its refusals, the command line it prints, its `prepare` against a stand-in for sysfs, and the hardware image with a node configuration booted through it under TCG, with a gateway hearing the node on COM3;
+10. the dependency policy in `deny.toml` (`cargo deny`);
+11. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
+12. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
+13. drill 2, [the PLC tripping on its own](#drill-2-the-plc-trips-on-its-own) (`scripts/outage-drill.sh --plc`);
+14. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
+15. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
+16. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
+17. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, the serial ports visible to the units that open them, the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's, and the [netboot server](docs/netboot.md#whats-checked-where): its refusals, and dnsmasq's DHCP offers and TFTP answers on a veth pair, which skips without CAP_NET_ADMIN except in CI;
+18. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
+19. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
@@ -1183,6 +1187,46 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh console-<date>-<time>.log | diff docs/inventory/qemu-tcg.txt -`, or with the first boot's: `scripts/inventory.sh console-<date>-<time>.log | diff docs/inventory/box.txt -`, where the memory line and the RSDP's address may differ, with what's plugged in, and the ACPI and PCI lines are new since the first boot.
 6. For Linux's view of the same machine, boot an Ubuntu 22.04 live session from another stick, with the hardware image's stick plugged in too, and run the script step 3 put on it: `sudo bash /media/ubuntu/<stick>/linux-report.sh | tee /media/ubuntu/<stick>/linux-report.txt`.
 7. Plug a cable into each I210 port and check for link. Linux calls the left jack eno1 and the right one eno2.
+
+### The node's image
+
+The hardware image runs the node when it's built with the node's configuration: `node-config` writes the file, and `GOVERNOR_NODE_CONFIG` names it to the build, which embeds it (the QEMU image takes its configuration from fw_cfg instead, so a drill can change it without a build). Without one, the image boots, says hello and halts, as in the steps above.
+
+```bash
+cargo run -p governor_node --features json --bin node-config -- --out target/node.bin --field 19200,8E1 --plc 1 --battery 2:profiles/sunspec.json
+GOVERNOR_NODE_CONFIG=target/node.bin cargo xtask build --release      # or: cargo xtask usb /media/$USER/<stick>
+```
+
+### The KVM option
+
+**Built, checked in QEMU under TCG, not run on the box or under KVM.** The box can also run the node as a KVM guest on its own Ubuntu, on the M.2 SSD, beside the gateway. The bare metal stays the main configuration; the guest is a fallback if the node misbehaves there, and a way to run the node's image on the box with Linux's tools around it. It costs what the main configuration avoids: Ubuntu under the node, and RTU's timing at one remove (below).
+
+`deploy/node-kvm.sh` starts the guest and `deploy/governor-node.service` runs it under systemd as the user `governor-node`, with nothing but `/dev/kvm` and the serial ports, and loopback only. The guest is the hardware image built as [above](#the-nodes-image), its ESP read-only behind a throwaway overlay, and it gets:
+
+- the CPU model `Denverton-v2` with the invariant TSC added (`NODE_CPU_FLAGS`, `+feature` or `-feature` words only), never `host` or `max`;
+- one vCPU and 1 GiB: the node runs on the boot CPU alone;
+- COM1 on the script's output, so the node's status line goes to the journal;
+- COM2, the field bus, and COM3, the gateway's link, at the box's own addresses and IRQs (0x2F8 on IRQ 3, 0x3E8 on IRQ 7), each passed through from one of the host's serial ports (`NODE_COM2`, `/dev/ttyS1` by default, and `NODE_COM3`, `/dev/ttyS2`), so the guest's line settings (19200 8E1) reach the real UART. With the gateway on the same box, COM3 can be a loopback socket instead (`NODE_COM3=listen:127.0.0.1:1511`, and the gateway's `--node tcp:127.0.0.1:1511`), with no cable.
+
+```bash
+sudo install -d /opt/governor/node /opt/governor/deploy /etc/governor
+sudo cp -r target/boot/hardware/release/esp /opt/governor/node/
+sudo install -m 755 deploy/node-kvm.sh /opt/governor/deploy/
+sudo install -m 644 deploy/governor.sysusers.conf /etc/sysusers.d/governor.conf && sudo systemd-sysusers
+printf 'NODE_COM2=/dev/ttyS1\nNODE_COM3=listen:127.0.0.1:1511\n' | sudo tee /etc/governor/node.env
+sudo install -m 644 deploy/governor-node.service /etc/systemd/system/ && sudo systemctl enable --now governor-node
+NODE_ESP=/opt/governor/node/esp deploy/node-kvm.sh print      # the QEMU command line, without starting it
+```
+
+Which `/dev/ttyS` is which port is Linux's to say: `sudo dmesg | grep ttyS` lists each with its address, and COM2 should be 0x2f8 and COM3 0x3e8. Nothing else on the host may hold them (no getty), and COM2's RS-485 mode is still set in the firmware. A reset or power-off of the guest ends QEMU and systemd starts it again. A panic halts the guest, which systemd doesn't see: the node's heartbeats stop, the PLC trips and the battery ramps to 0 W by itself, as in [drill 2](#drill-2-the-plc-trips-on-its-own), until the unit is restarted. The Super I/O's watchdog belongs to the host here, not the guest.
+
+What passthrough does to RTU's timing, worked out from how QEMU and Linux's serial driver behave, and not measured yet:
+
+- **Sending.** QEMU's emulated 16550 hands each byte to the host's port as the guest writes it, and the host's UART sends them back to back, so frames still leave whole. But the transmitter-empty bit the guest reads says QEMU took the byte, not that it left the wire. The node's reply timeout on the field bus starts up to a request's wire time early (about 10 ms for a 17-byte write at 19200 baud, out of 50), and RTS direction control can't work: released at transmitter-empty, it would cut off what's still in the host's buffer. Use the port's automatic direction, the default (`--field 19200,8E1`, without `,rts`).
+- **Receiving.** The node times RTU's silences from when bytes reach the guest, which is when the host's UART interrupts and QEMU passes them on. A 16550 interrupts at 8 or 14 bytes by default, so a long frame would arrive in pieces with false silences between them, and a silence over 1.5 characters inside a frame drops it. `node-kvm.sh prepare`, which the unit runs as root first, sets each passed-through port's receive FIFO to interrupt at every byte (`/sys/class/tty/ttySN/rx_trig_bytes`). What's left is the host's interrupt and scheduling latency, which has to stay under 1.5 characters (860 us at 19200 baud). A dropped frame costs a retry on the field bus, or a relayed lease the gateway settles from the telemetry; the CRC still guards every frame, so it never costs a wrong value.
+- **The control step.** It runs from the guest's local APIC timer, which KVM emulates; a host that deschedules the vCPU delays it. A drop-in can pin the guest to a core with `CPUAffinity=`.
+
+So the box's first run under KVM is a measurement: an hour at the field bus's settings, comparing the status line's `link_dropped`, `field_dropped` and `widest_step_ms` with the bare-metal node's. `scripts/node-kvm-check.sh`, which `scripts/ci.sh` runs, checks the script without KVM: what it refuses, the command line it prints, `prepare` against a stand-in for sysfs, and a boot under TCG of the hardware image with a node configuration, through `node-kvm.sh run --tcg`, with a gateway hearing the node on COM3.
 
 ## How it boots
 

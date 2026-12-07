@@ -10,19 +10,23 @@
 #      at all fails the check;
 #   2. every unit named in an OnFailure=, Conflicts= or the updater's
 #      --systemd is one deploy/ has, which verify doesn't check;
-#   3. deploy/apt-snapshot.sh writes sources pointing at the snapshot it's
+#   3. the units that open serial ports (the gateway's, for --node, and the
+#      KVM option's node) can see them: each allows char-ttyS and
+#      char-ttyUSB under DevicePolicy=closed and none sets PrivateDevices=,
+#      which would hide every serial port and pass verify;
+#   4. deploy/apt-snapshot.sh writes sources pointing at the snapshot it's
 #      given, and refuses a time that isn't one, as does
 #      deploy/host-os-update.sh;
-#   4. the gateway speaks the notify protocol its Type=notify unit and
+#   5. the gateway speaks the notify protocol its Type=notify unit and
 #      WatchdogSec= rely on: started with NOTIFY_SOCKET naming a socket
 #      this script listens on, it must send READY=1, then WATCHDOG=1 at
 #      least every 2 s (well inside the unit's 10 s), and STOPPING=1 when
 #      it's sent SIGTERM, and then exit 0;
-#   5. the remote access sshd's configuration (deploy/ssh/sshd_config) passes
+#   6. the remote access sshd's configuration (deploy/ssh/sshd_config) passes
 #      `sshd -t`, with its files put in a directory of their own: a host key
 #      and its certificate, the user CA, the principals file and an empty
 #      revocation list, all made here;
-#   6. the bench's netboot server (deploy/netboot/): its unit passes verify
+#   7. the bench's netboot server (deploy/netboot/): its unit passes verify
 #      through an instance for a made-up adapter, `netboot.sh print` fills
 #      the adapter into dnsmasq's config and nothing else, dnsmasq --test
 #      takes the result, and `netboot.sh check` refuses the Arty's adapter,
@@ -90,6 +94,19 @@ for name in $names; do
     [[ -f "deploy/$name" ]] || fail "a unit names $name, which deploy/ doesn't have"
 done
 echo "deploy-check: every unit the units name is in deploy/"
+
+for unit in deploy/governor-gateway.service deploy/governor-node.service; do
+    grep -qxF 'DevicePolicy=closed' "$unit" || fail "$unit doesn't close its device policy"
+    for class in char-ttyS char-ttyUSB; do
+        grep -qxF "DeviceAllow=$class rw" "$unit" || fail "$unit doesn't allow $class, so it can't open the serial port it's given"
+    done
+done
+for unit in $(grep -lE '^DeviceAllow=char-tty' deploy/*.service); do
+    if grep -qE '^PrivateDevices=' "$unit"; then
+        fail "$unit opens serial ports but sets PrivateDevices=, which hides them"
+    fi
+done
+echo "deploy-check: the units that open serial ports can see them"
 
 sources=$(deploy/apt-snapshot.sh --print 20261201T000000Z)
 grep -qxF "URIs: https://snapshot.ubuntu.com/ubuntu/20261201T000000Z" <<<"$sources" ||

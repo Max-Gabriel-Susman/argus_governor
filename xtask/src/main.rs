@@ -83,6 +83,13 @@ options:
   --release  optimized builds
   --tcg      run under TCG instead of KVM: slower, but it checks every
              instruction against the CPU model, so it is the strict test
+
+environment:
+  GOVERNOR_NODE_CONFIG=FILE
+             embed the node's configuration, as node-config wrote it, in
+             the hardware image (build, usb, netboot), which then runs the
+             node; without it the hardware image boots and halts. The QEMU
+             image takes its configuration from fw_cfg instead
 ";
 
 /// The command on the command line.
