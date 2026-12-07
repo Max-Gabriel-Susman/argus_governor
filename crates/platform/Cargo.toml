@@ -9,3 +9,6 @@ publish.workspace = true
 # BootInfo, for the inventory. Otherwise only core: everything here talks to
 # the hardware directly.
 governor_proto = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

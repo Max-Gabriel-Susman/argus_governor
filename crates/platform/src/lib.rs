@@ -8,6 +8,7 @@
 // std only for the unit tests, which run on the host.
 #![cfg_attr(not(test), no_std)]
 
+pub mod acpi;
 pub mod cpuid;
 pub mod inventory;
 pub mod phys;

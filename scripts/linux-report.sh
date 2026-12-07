@@ -8,9 +8,193 @@
 # ends with the inventory's lines as Linux sees them, in the inventory's
 # format and order, all but memory, so the two compare with diff. Serial
 # numbers, MAC and IP addresses are left out, so the report can be committed.
+#
+# One more form prints only some of those lines, without root, so tests can
+# check them against the loader's code:
+#
+#     linux-report.sh --acpi-lines <directory of ACPI tables>
 set -uo pipefail
 # Byte-wise matching, and the same output whatever the session's language.
 export LC_ALL=C
+
+# ---- The ACPI tables ---------------------------------------------------------
+# Linux keeps a copy of each table the XSDT lists in /sys/firmware/acpi/tables,
+# byte for byte, plus the DSDT and FACS, which the FADT points to. These read
+# them with the layouts governor_platform::acpi uses (docs/references.md) and
+# print the same lines. Linux took the tables from the XSDT only after
+# checking its checksum; it never checks the RSDP's, which it gets from the
+# UEFI configuration table, so that one is the loader's alone.
+
+# The table in $1, one decimal byte per element of `t`.
+load_table() { read -r -a t <<<"$(od -A n -v -t u1 "$1" | tr -s ' \n' '  ')"; }
+u8() { echo $((t[$1])); }
+u16() { echo $((t[$1] | t[$1 + 1] << 8)); }
+u32() { echo $((t[$1] | t[$1 + 1] << 8 | t[$1 + 2] << 16 | t[$1 + 3] << 24)); }
+u64() { echo $(($(u32 "$1") | $(u32 $(($1 + 4))) << 32)); }
+# Whether the first $1 bytes of `t` are there.
+has() { (($1 <= ${#t[@]})); }
+
+# The file of the first table in $1 with signature $2, by name order, which
+# is the XSDT's for tables that appear more than once (SSDT1, SSDT2, ...).
+table_file() {
+    local f
+    for f in "$1"/*; do
+        [[ -f $f && $(head -c 4 "$f") == "$2" ]] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+acpi_lines() {
+    local dir=$1 f sig sum b signatures=() bad=() line
+    for f in "$dir"/*; do
+        [[ -f $f ]] || continue
+        sig=$(head -c 4 "$f")
+        [[ $sig == DSDT || $sig == FACS ]] && continue
+        signatures+=("$sig")
+        load_table "$f"
+        sum=0
+        for b in "${t[@]}"; do sum=$((sum + b)); done
+        ((sum % 256 == 0)) || bad+=("$sig")
+    done
+    line="acpi tables:"
+    if ((${#signatures[@]} == 0)); then
+        line+=" none"
+    else
+        line+=$(printf '%s\n' "${signatures[@]}" | sort | uniq -c |
+            awk '{ printf " %s", $2; if ($1 > 1) printf " x%d", $1 }')
+    fi
+    if ((${#bad[@]} == 0)); then
+        line+=", checksums good"
+    else
+        line+=", bad checksums:$(printf ' %s' $(printf '%s\n' "${bad[@]}" | sort))"
+    fi
+    echo "$line"
+
+    madt_lines "$dir"
+
+    if f=$(table_file "$dir" HPET); then
+        load_table "$f"
+        if has 52 && (($(u8 40) == 0)); then
+            printf 'hpet: at %#x\n' "$(u64 44)"
+        else
+            echo "hpet: the table gives no memory address"
+        fi
+    else
+        echo "hpet: no table"
+    fi
+
+    if f=$(table_file "$dir" MCFG); then
+        load_table "$f"
+        local at=44 separator=" "
+        line="ecam:"
+        while has $((at + 16)); do
+            line+=$(printf '%sat %#x, segment %d, buses %d to %d' "$separator" \
+                "$(u64 $at)" "$(u16 $((at + 8)))" "$(u8 $((at + 10)))" "$(u8 $((at + 11)))")
+            separator="; "
+            at=$((at + 16))
+        done
+        if [[ $separator == " " ]]; then line+=" the MCFG lists no regions"; fi
+        echo "$line"
+    else
+        echo "ecam: no MCFG table"
+    fi
+
+    if f=$(table_file "$dir" FACP); then
+        load_table "$f"
+        if ! has 116; then
+            echo "pm timer: the FADT is too short"
+        else
+            local bits=24 space address
+            if (($(u32 112) & 1 << 8)); then bits=32; fi
+            address=0
+            if has 220; then space=$(u8 208) address=$(u64 212); fi
+            if ((address != 0)); then
+                case $space in
+                    1) printf 'pm timer: port %#x, %d bits\n' "$address" "$bits" ;;
+                    0) printf 'pm timer: memory at %#x, %d bits\n' "$address" "$bits" ;;
+                    *) echo "pm timer: the FADT is too short" ;;
+                esac
+            elif (($(u32 76) == 0 || $(u8 91) != 4)); then
+                echo "pm timer: none"
+            else
+                printf 'pm timer: port %#x, %d bits\n' "$(u32 76)" "$bits"
+            fi
+        fi
+    else
+        echo "pm timer: no FADT"
+    fi
+
+    if f=$(table_file "$dir" TPM2); then
+        load_table "$f"
+        if has 52; then
+            local method name
+            method=$(u32 48)
+            case $method in
+                2) name="an ACPI start method" ;;
+                6) name="the FIFO (TIS) interface" ;;
+                7) name="the CRB interface" ;;
+                8) name="the CRB interface with an ACPI start method" ;;
+                11) name="the CRB interface with an Arm SMC start method" ;;
+                *) name="" ;;
+            esac
+            echo "tpm2: start method $method${name:+, $name}"
+        else
+            echo "tpm2: the table is too short"
+        fi
+    else
+        echo "tpm2: no table"
+    fi
+
+    if table_file "$dir" WDAT >/dev/null; then echo "wdat: present"; else echo "wdat: no table"; fi
+}
+
+# The MADT's lines: its entries are a type byte and a length byte, then the
+# entry (ACPI 6.5, section 5.2.12).
+madt_lines() {
+    local f at kind len address ids="" ioapics="" overrides="" whole=yes flags mode
+    if ! f=$(table_file "$1" APIC); then
+        printf '%s: no MADT\n' "local apic" ioapic "irq overrides"
+        return
+    fi
+    load_table "$f"
+    address=""
+    if has 40; then address=$(u32 36); fi
+    at=44
+    while ((at < ${#t[@]})); do
+        if ! has $((at + 2)); then whole=no; break; fi
+        kind=$(u8 $at) len=$(u8 $((at + 1)))
+        if ((len < 2)) || ! has $((at + len)); then whole=no; break; fi
+        case $kind in
+            0) if ((len >= 8 && $(u32 $((at + 4))) & 1)); then ids+=" $(u8 $((at + 3)))"; fi ;;
+            9) if ((len >= 16 && $(u32 $((at + 8))) & 1)); then ids+=" $(u32 $((at + 4)))"; fi ;;
+            1) if ((len >= 12)); then
+                ioapics+="${ioapics:+, }$(u8 $((at + 2))) at $(printf '%#x' "$(u32 $((at + 4)))") from GSI $(u32 $((at + 8)))"
+            fi ;;
+            2) if ((len >= 10)); then
+                flags=$(u16 $((at + 8))) mode=""
+                case $(((flags >> 2) & 3)) in 1) mode+=" edge" ;; 3) mode+=" level" ;; esac
+                case $((flags & 3)) in 1) mode+=" high" ;; 3) mode+=" low" ;; esac
+                overrides+="${overrides:+, }$(u8 $((at + 3))) to GSI $(u32 $((at + 4)))$mode"
+            fi ;;
+            5) if ((len >= 12)); then address=$(u64 $((at + 4))); fi ;;
+        esac
+        at=$((at + len))
+    done
+    if [[ -n $address ]]; then
+        line=$(printf 'local apic: at %#x, APIC IDs' "$address")
+    else
+        line="local apic: the MADT is too short, APIC IDs"
+    fi
+    line+="${ids:- none}"
+    if [[ $whole == no ]]; then line+=", and the entries run past the table"; fi
+    echo "$line"
+    echo "ioapic: ${ioapics:-none}"
+    echo "irq overrides: ${overrides:-none}"
+}
+
+case ${1:-} in
+    --acpi-lines) acpi_lines "${2:?usage: linux-report.sh --acpi-lines <directory>}"; exit ;;
+esac
 
 if [[ $EUID -ne 0 ]]; then
     echo "linux-report: run it as root (sudo), to read the firmware tables and the kernel log" >&2
@@ -135,7 +319,16 @@ else
 fi
 if [[ -d /sys/firmware/acpi/tables ]]; then
     echo "tables: $(find /sys/firmware/acpi/tables -maxdepth 1 -type f -printf '%f\n' | sort | xargs)"
+    mapfile -t lines < <(acpi_lines /sys/firmware/acpi/tables)
+    inventory+=("${lines[@]}")
+else
+    inventory+=("acpi tables: none")
 fi
+# What Linux made of the same tables, to read against the lines above.
+echo "apicid of each CPU: $(awk -F': ' '$1 ~ /^apicid/ { print $2 }' /proc/cpuinfo | xargs)"
+grep -E 'Local APIC|IOAPIC|HPET|MMCONFIG' /proc/iomem
+grep -E 'PM_TMR' /proc/ioports
+grep -E 'INT_SRC_OVR|IOAPIC\[' <<<"$klog"
 
 section "serial ports"
 grep -E 'ttyS[0-9]+ at ' <<<"$klog"
@@ -155,7 +348,6 @@ else
         echo "${device##*/} $(<"$device/vendor"):$(<"$device/device") class $(<"$device/class")"
     done
 fi
-
 section "network"
 for interface in /sys/class/net/*; do
     name=${interface##*/}
