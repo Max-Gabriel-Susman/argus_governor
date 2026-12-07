@@ -12,6 +12,7 @@ pub mod acpi;
 pub mod cpuid;
 pub mod devices;
 pub mod fault;
+pub mod frames;
 pub mod fw_cfg;
 pub mod gdt;
 pub mod idt;

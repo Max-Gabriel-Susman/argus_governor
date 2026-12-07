@@ -36,6 +36,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
+use governor_platform::frames::Kept;
 use governor_platform::phys::IdentityMapped;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
@@ -168,6 +169,7 @@ fn main() -> Status {
             memory: boot_info::summarize(regions),
         },
         stack: (reserved.guard + 4096, reserved.stack_top),
+        regions,
     };
     // SAFETY: the stack is loader data, mapped by the new tables, 16-byte
     // aligned at its top, and nothing else uses it. `state` stays where it
@@ -188,6 +190,8 @@ struct State {
     info: BootInfo,
     /// The stack's lowest and one-past-highest addresses.
     stack: (u64, u64),
+    /// The copy of the memory map, in loader data.
+    regions: &'static [MemoryRegion],
 }
 
 /// The rest of the loader, on its own stack and page tables.
@@ -198,6 +202,7 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         mut com1,
         info,
         stack,
+        regions,
     } = unsafe { core::ptr::read(state as *const State) };
     let _ = writeln!(
         SerialWriter(&mut com1),
@@ -205,6 +210,9 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         (stack.1 - stack.0) / 1024,
         stack.0,
     );
+    // Only now, off the firmware's stack and tables, may boot-services
+    // memory be handed out; what never is stays as the map says.
+    let _ = Kept::of(regions).line(&mut SerialWriter(&mut com1));
 
     // A fault drill that needs our own tables or stack, if the QEMU run
     // asked for one.
