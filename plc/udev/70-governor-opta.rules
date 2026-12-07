@@ -1,0 +1,16 @@
+# The workstation's rules for the Arduino Opta on USB, installed as
+# /etc/udev/rules.d/70-governor-opta.rules (docs/opta.md says how). The
+# USB IDs are ArduinoCore-mbed's for the Opta (boards.txt): 2341:0364 is
+# the bootloader the upload talks to, and 0064, 0164 and 0264 are its
+# serial ports while a program runs.
+#
+# The bootloader: access for the user at the seat, so an upload needs no
+# root and no world-writable device. Before 73-seat-late.rules, which
+# applies the uaccess tag.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2341", ATTR{idProduct}=="0364", TAG+="uaccess"
+
+# ModemManager leaves the Opta alone: without this it may probe a new
+# serial port as a modem, sending AT commands into the Opta and holding the
+# port while the editor or the bench tools want it. Before ModemManager's
+# own rules (77-mm-*), which read the flag.
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0064|0164|0264|0364", ENV{ID_MM_DEVICE_IGNORE}="1"

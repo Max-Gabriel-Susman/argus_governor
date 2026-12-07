@@ -32,3 +32,29 @@ scripts/plc-check.sh defines             # after building in the editor: compare
 ```
 
 The comparison finds the `defines.h` under `plc/governor_plc/build/`, or takes a path, and prints any line that differs. A missing `MBSERIAL` line means the editor dropped RTU for this board (it narrows a server's transports to what the board's package says it carries), and a missing `MBSERIAL_TXPIN` means the RS-485 pin didn't reach the build.
+
+## The workstation's udev rules
+
+`plc/udev/70-governor-opta.rules` holds the two rules the workstation needs for the Opta on USB:
+
+- **The bootloader for the user at the seat.** The upload talks to the Opta's bootloader, USB ID 2341:0364, as a USB device rather than a serial port. `TAG+="uaccess"` gives the logged-in user access to it, so an upload needs neither root nor a device anyone can write.
+- **ModemManager leaves the Opta alone.** ModemManager probes new serial ports for modems by sending AT commands, which can land in the Opta and hold its port while the editor or the bench tools want it. `ENV{ID_MM_DEVICE_IGNORE}="1"` on 2341:0064, 0164, 0264 and 0364 tells it not to.
+
+The IDs are ArduinoCore-mbed's for the Opta (its `boards.txt`: the upload goes to 0364, and the other three are the running board's serial ports). The file's number puts it before `73-seat-late.rules`, which applies `uaccess`, and ModemManager's `77-mm-` rules, which read the flag. `plc/test_udev.py` parses the rules and matches them against an Opta's ports, its bootloader, other Arduino boards and two USB serial adapters, without udev; `scripts/plc-check.sh` runs it.
+
+On the workstation (prometheus@argus-workstation-iii), once:
+
+```
+sudo install -m 644 plc/udev/70-governor-opta.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=usb --subsystem-match=tty
+```
+
+Then unplug the Opta and plug it back in, and check with it running:
+
+```
+udevadm info --query=property --name=/dev/ttyACM0 | grep ID_MM_DEVICE_IGNORE   # ID_MM_DEVICE_IGNORE=1
+mmcli -L                                                                        # no modem listed for it
+```
+
+And in the bootloader (a double press of the Opta's reset button puts it there, or the editor does during an upload): `lsusb -d 2341:0364` names the bus and device, and `getfacl /dev/bus/usb/BUS/DEVICE` shows a `user:prometheus:rw-` line. **Not run on the workstation yet.**

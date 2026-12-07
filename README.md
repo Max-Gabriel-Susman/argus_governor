@@ -274,6 +274,7 @@ argus_governor/
 │   ├── comms-defines.expected  the comms block the editor's Opta build should write for the project
 │   ├── edit_project.py         edits a copy of the project the way the editor saves it, and in ways it must refuse
 │   ├── package.json            the npm packages the compile needs, pinned in package-lock.json
+│   ├── udev/                   the workstation's udev rules for the Opta on USB, with test_udev.py
 │   ├── harness.cpp             runs the compiled program a scan at a time, for the checks
 │   ├── check_trip.py           its state table as scenarios, on the compiled program
 │   ├── bench.py                the bench check: the Opta's register map, a heartbeat and the trip watched over Modbus TCP or RTU
