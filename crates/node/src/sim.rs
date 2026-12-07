@@ -1,7 +1,9 @@
 //! A simulated battery for the bench: an energy store with no losses and no
 //! limits of its own, so everything that keeps it in bounds is the core's.
+//! The gateway runs one when it keeps the controller itself, and the node
+//! when its configuration says to simulate the battery.
 
-use std::time::Duration;
+use core::time::Duration;
 
 use governor_core::units::Soc;
 

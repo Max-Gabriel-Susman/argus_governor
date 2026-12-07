@@ -21,7 +21,7 @@ The struct is `governor_core::lease::Lease`. Over JSON lines it's a `lease` mess
 
 `Leases::offer`, in `crates/core/src/lease.rs`, accepts a lease only when all of these hold, and otherwise returns why (`Rejected`) and changes nothing, so whatever lease was in force stays as it was:
 
-1. **The issuer is the primary host.** The site is told its host's issuer ID when it starts (`HOST`, 1, in `crates/gateway/src/site.rs`). Test: `only_the_primary_host_grants_leases`.
+1. **The issuer is the primary host.** The site is told its host's issuer ID when it starts (`HOST`, 1, in `crates/node/src/site.rs`). Test: `only_the_primary_host_grants_leases`.
 2. **It quotes this start's boot nonce.** The site draws a fresh random nonce at every start and tells the host in its birth (the JSON-lines birth message, or the NBIRTH's `Site/boot_nonce`), so a lease recorded before a restart can't count after it. The nonce is below 2^53 (`BootNonce::from_random`), so a host that holds it as a signed 64-bit integer or a double quotes it back unchanged. Tests: `a_lease_from_before_a_restart_is_refused`, `a_boot_nonce_from_any_random_number_is_below_2_to_the_53`, `every_boot_nonce_drawn_fits_a_signed_64_bit_integer_and_a_double`.
 3. **Its sequence is above the last one accepted.** A lease that arrives late or twice can't take effect. The birth carries the last sequence accepted (`Site/last_lease_sequence`), so a host that restarted numbers its leases above it without keeping state of its own. Test: `a_late_or_repeated_lease_changes_nothing`.
 4. **Its duration is above zero.** Test: `a_zero_duration_grants_nothing`.

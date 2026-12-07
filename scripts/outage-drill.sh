@@ -276,8 +276,9 @@ counted="JSON lines, payload bytes counted by the host at its socket"
 flagged="replayed"
 
 # The bench's numbers, which check 1's bound is worked out from: the lease the
-# host offers (passed to it below), the gateway's ramp limit (`max_ramp` in
-# crates/gateway/src/site.rs) and its sample period (`REPORT` in its main.rs).
+# host offers (passed to it below), the site's ramp limit (`max_ramp` in
+# crates/node/src/site.rs) and the gateway's sample period (`REPORT` in its
+# main.rs).
 # The ramp limit covers vars too, at the same number per second.
 setpoint_w=3000
 setpoint_var=1500

@@ -99,9 +99,10 @@ fn clock_gettime(clock: libc::clockid_t) -> io::Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::site::{HOST, Site};
+    use crate::site::Site;
     use governor_core::lease::{BootNonce, Lease, LeaseStatus};
     use governor_core::units::{Vars, Watts};
+    use governor_node::site::HOST;
     use std::cell::Cell;
 
     /// A stand-in for the kernel's two clocks, as clock_gettime(2) describes

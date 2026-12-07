@@ -1,43 +1,14 @@
 //! The bench site: the core's controller, driving a simulated battery.
 
-use std::time::Duration;
-
 use governor_core::controller::Controller;
-use governor_core::dispatch::Limits;
-use governor_core::lease::{BootNonce, IssuerId, Lease, LeaseConfig, LeaseStatus, Rejected};
+use governor_core::lease::{BootNonce, Lease, LeaseStatus, Rejected};
 use governor_core::time::Instant;
 use governor_core::units::{Soc, Watts};
 
-use crate::battery::SimBattery;
 use crate::modbus;
 use governor_node::profile::Measured;
-
-/// The primary host's issuer ID, the only one whose leases count.
-pub const HOST: IssuerId = IssuerId(1);
-
-/// The longest a lease can last, however long it asks for.
-pub const MAX_LEASE: Duration = Duration::from_secs(10);
-
-/// The site's limits. Like the node's, they come with the build, and nothing
-/// that arrives over the link changes them.
-pub const LIMITS: Limits = Limits {
-    max_discharge: 5_000,
-    max_charge: 5_000,
-    soc_floor: Soc::from_permille(100),
-    soc_ceiling: Soc::from_permille(900),
-    // IEEE 1547-2018's Category B: 44% of the rating, injected or absorbed.
-    max_inject: 2_200,
-    max_absorb: 2_200,
-    max_apparent: 5_000,
-    max_ramp: 1_000,
-    // Two of the control loop's periods, so a step after a stalled loop
-    // moves the output away from 0 by 200 ms of ramp at most.
-    max_step_interval: crate::PERIOD.saturating_mul(2),
-};
-
-/// The simulated battery: 10 kWh, starting half full.
-pub const CAPACITY_WH: u32 = 10_000;
-pub const START: Soc = Soc::from_permille(500);
+use governor_node::sim::SimBattery;
+use governor_node::site::{CAPACITY_WH, LEASES, LIMITS, START};
 
 pub struct Site {
     controller: Controller,
@@ -81,12 +52,8 @@ impl Site {
     }
 
     fn with(boot_nonce: BootNonce, now: Instant, battery: Battery) -> Self {
-        let leases = LeaseConfig {
-            issuer: HOST,
-            max_duration: MAX_LEASE,
-        };
         Self {
-            controller: Controller::new(leases, LIMITS, boot_nonce, now),
+            controller: Controller::new(LEASES, LIMITS, boot_nonce, now),
             battery,
             last: now,
         }
@@ -164,8 +131,11 @@ impl Site {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use governor_core::units::Vars;
+    use governor_node::site::HOST;
 
     const NONCE: BootNonce = BootNonce(0x5EED);
     /// A watt, in milliwatts.

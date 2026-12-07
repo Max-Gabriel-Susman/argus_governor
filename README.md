@@ -124,13 +124,12 @@ argus_governor/
 │   ├── gateway/                governor_gateway: the Linux service at the site
 │   │   └── src/
 │   │       ├── main.rs             the control loop ten times a second, a sample every second
-│   │       ├── battery.rs          a simulated battery, for the bench
 │   │       ├── clock.rs            the clock the control loop and the link share, which counts through a suspend
 │   │       ├── health.rs           the site's health report: the lease, the backlog, replays and thinning
 │   │       ├── link.rs             the JSON-lines link to the primary host: the I/O the core's link rules ask for
 │   │       ├── modbus.rs           a battery over Modbus TCP: the link to it, and the heartbeat
 │   │       ├── service.rs          systemd's notify protocol and the health file the updater reads
-│   │       ├── site.rs             the site's limits, and the core driving the battery
+│   │       ├── site.rs             the core driving the battery, within the site's limits
 │   │       ├── sparkplug.rs        the Sparkplug B uplink: the session's I/O over MQTT and TLS
 │   │       ├── store.rs            the telemetry store: the outbox's records in SQLite
 │   │       └── telemetry.rs        samples kept in the core's outbox until acknowledged
@@ -192,7 +191,9 @@ argus_governor/
 │   │       ├── lib.rs
 │   │       ├── list.rs             a short list kept in place, without an allocator
 │   │       ├── profile.rs          a device profile as register writes and readings, and its binary form
-│   │       └── profile/json.rs     the profile's JSON file, for the gateway (the json feature)
+│   │       ├── profile/json.rs     the profile's JSON file, for the gateway (the json feature)
+│   │       ├── sim.rs              a simulated battery, for a bench with none
+│   │       └── site.rs             what comes with the build: the battery's limits, the host, the longest lease
 │   ├── platform/               governor_platform: hardware access, for the loader and the kernel
 │   │   └── src/
 │   │       ├── lib.rs
@@ -583,7 +584,7 @@ The core does no I/O and reads no clock. The caller passes the time in, so the s
 | any | | a lease rejected | no change |
 | any | | a restart | `NeverHeld`, under a new boot nonce |
 
-A lease is accepted when it names the primary host, quotes this start's boot nonce, carries a sequence number above the last accepted one, and has a duration above zero. Otherwise it's rejected with the reason (`Rejected`), and nothing changes. An accepted lease expires its duration after it was received, by the node's own clock, with the duration capped first: at 10 s in the gateway (`MAX_LEASE` in `crates/gateway/src/site.rs`). In the gateway, the link thread takes the receipt time as each lease comes off the wire, so a control loop that gets to it late doesn't stretch it. The gateway's clock is the kernel's boot clock (CLOCK_BOOTTIME), not std's or tokio's `Instant`, which on Linux stop while the machine is suspended: a lease received before a suspend has run out after it, and the first step after the wake takes the output toward 0. A restart draws a new boot nonce, so no lease from before it can be accepted.
+A lease is accepted when it names the primary host, quotes this start's boot nonce, carries a sequence number above the last accepted one, and has a duration above zero. Otherwise it's rejected with the reason (`Rejected`), and nothing changes. An accepted lease expires its duration after it was received, by the node's own clock, with the duration capped first: at 10 s (`MAX_LEASE` in `crates/node/src/site.rs`, which the gateway and the node share). In the gateway, the link thread takes the receipt time as each lease comes off the wire, so a control loop that gets to it late doesn't stretch it. The gateway's clock is the kernel's boot clock (CLOCK_BOOTTIME), not std's or tokio's `Instant`, which on Linux stop while the machine is suspended: a lease received before a suspend has run out after it, and the first step after the wake takes the output toward 0. A restart draws a new boot nonce, so no lease from before it can be accepted.
 
 ## Store-and-forward
 

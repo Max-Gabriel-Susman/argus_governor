@@ -10,6 +10,9 @@
 //! - [`link`]: the link between the gateway and the node over COM3, with
 //!   the node as the Modbus RTU slave: the lease block the gateway writes,
 //!   the telemetry block it reads, and the node's side of both.
+//! - [`site`]: the settings that come with the build, the battery's limits
+//!   among them, for the node and the gateway alike.
+//! - [`sim`]: the simulated battery, for a bench with no battery.
 //!
 //! It's `no_std` and needs no allocator, like `governor_core`, and like it
 //! takes the time as an argument. The node puts the I/O around it.
@@ -27,6 +30,8 @@ pub mod link;
 mod list;
 pub mod plc;
 pub mod profile;
+pub mod sim;
+pub mod site;
 
 pub use list::List;
 

@@ -16,7 +16,6 @@
 //! Under systemd (deploy/governor-gateway.service) it speaks the notify
 //! protocol, and SIGTERM stops it the way Ctrl-C does.
 
-mod battery;
 mod clock;
 mod health;
 mod link;
@@ -52,7 +51,7 @@ use crate::store::Store;
 use crate::telemetry::{Backlog, Behind, CAPACITY, Telemetry};
 
 /// How often the control loop runs.
-const PERIOD: Duration = Duration::from_millis(100);
+const PERIOD: Duration = governor_node::site::PERIOD;
 
 /// How often the gateway records a telemetry sample, and logs where the site
 /// stands.
