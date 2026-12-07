@@ -22,6 +22,10 @@
 # QEMU_CPU_FLAGS adds features to the CPU model, never another model: for
 # example QEMU_CPU_FLAGS=+invtsc gives KVM runs the invariant TSC, so the
 # kernel's TSC clock and TSC-deadline wake-ups can be checked there.
+# QEMU_VARS=FILE keeps the variable store in FILE across runs instead of
+# starting from a fresh copy, as the box's flash keeps it; FILE is made from
+# the empty store the first time. scripts/signed-boot-check.sh uses it to
+# show that the security floor stays raised.
 # A run still going after QEMU_TIMEOUT seconds (default 60) is stopped.
 # QEMU_TIMEOUT=0 waits forever, for poking around the firmware by hand.
 
@@ -78,8 +82,18 @@ fi
 
 # ---- Variable store ---------------------------------------------------------
 # A fresh copy every run: no boot entries carried over, so every run starts
-# from the same firmware state. That is what scripted runs and CI want.
-install -m 644 "$OVMF_VARS" "$vars"
+# from the same firmware state. That is what scripted runs and CI want,
+# unless QEMU_VARS names a store to keep.
+if [[ -n "${QEMU_VARS:-}" ]]; then
+    vars="$QEMU_VARS"
+    if [[ "$vars" == *,* ]]; then
+        echo "qemu-run: QEMU_VARS has a comma in its path, which QEMU can't take." >&2
+        exit 2
+    fi
+    [[ -f "$vars" ]] || install -m 644 "$OVMF_VARS" "$vars"
+else
+    install -m 644 "$OVMF_VARS" "$vars"
+fi
 
 # ---- Accelerator and CPU ----------------------------------------------------
 # Denverton-v2: QEMU's Goldmont-core Atom, the same core as the target's

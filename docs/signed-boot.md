@@ -1,6 +1,6 @@
 # Signed kernels and the A/B choice
 
-**Built: the loader checks the signature of the kernel built into it, checked in QEMU under TCG and not run on the box; the slots and the floor are built as rules with host tests, and the loader doesn't use them yet.** Milestone 6's loader checks an Ed25519 signature over the kernel before it jumps, and chooses between two slots of kernels with a fallback. This page says what a signed kernel is, which kernel boots, and how the security floor rises. The rules are in `crates/boot`, with no I/O, so the loader, the build machine's signing command and the updater share them.
+**Built: the loader reads the slots from its boot medium, checks each kernel's signature and keeps the floor, checked in QEMU under TCG from a disk and over TFTP, and not run on the box.** Milestone 6's loader checks an Ed25519 signature over the kernel before it jumps, and chooses between two slots of kernels with a fallback. This page says what a signed kernel is, which kernel boots, and how the security floor rises. The rules are in `crates/boot`, with no I/O, so the loader, the build machine's signing command and the updater share them.
 
 ## A signed kernel
 
@@ -22,7 +22,21 @@ governor/a/confirmed     there once the updater has confirmed slot a
 governor/b/...           the same for slot b
 ```
 
-The loader tries the slot `try` names, then the other slot, then the kernel built into the loader, and boots the first one that is signed by the node release key and at or above the security floor. A `try` file that holds anything but `a` or `b` (with or without a line ending) still leaves both slots to try, a first. A medium with no `try` boots the built-in kernel, under the same two checks, which is how QEMU's runs and a bring-up stick boot.
+The loader tries the slot `try` names, then the other slot, then the kernel built into the loader, and boots the first one that is signed by the node release key and at or above the security floor. A `try` file that holds anything but `a` or `b` (with or without a line ending) still leaves both slots to try, a first. A medium with no `try` boots the built-in kernel, under the same two checks, which is how QEMU's runs and a bring-up stick boot. If nothing passes, nothing boots: the loader ends with each candidate's reason on COM1.
+
+The medium is wherever the loader itself came from. Booted from a disk (a stick, or QEMU's FAT drive), it reads the files through the firmware's Simple File System protocol on that disk. Netbooted, it reads them over TFTP through the PXE Base Code protocol, from the server that answered its DHCP request with the boot file: the server address in the DHCP acknowledgement, or in a proxy DHCP offer, which dnsmasq and QEMU's user network both fill in. Either way it's the same tree, so the bench's TFTP root holds the slots next to `EFI/BOOT/BOOTX64.EFI`. A medium of neither kind (no file system and no PXE on the loader's device) has no slots, and the built-in kernel boots.
+
+The loader prints what it read and decided once it has left the firmware, and hands the same record to the kernel, which prints it again:
+
+```text
+The security floor: 3
+Kernel slots: from the TFTP server at 10.0.2.2, which the loader came from; the try file names slot b
+  slot b: refused: security version 2 is below the floor, 3
+  slot a: boots: version 0.9.3-a, security version 3 (confirmed)
+The kernel's signature holds: slot a, version 0.9.3-a, security version 3, by the node release key
+...
+This kernel is slot a, a fallback: version 0.9.3-a, security version 3, security floor 3
+```
 
 ## The security floor
 
@@ -35,6 +49,10 @@ Two odd states:
 - **The variable has runtime access.** Something after a handoff made it: an OS on the box, before this loader ever ran there, since once the loader has made the variable nothing at runtime can make another of that name. The floor was 0 then, so the loader deletes it and starts again from 0.
 - **The variable holds something that isn't a floor** (another length, other attributes). Only code running before a handoff can write it, so this is a bug or a loader that isn't ours. Nothing boots until it's cleared by hand, because any floor the loader picked could be a downgrade.
 
+The loader reads the floor before it chooses and raises it, if the chosen kernel raises it, before it leaves the firmware: after that, with boot-services access only, the variable is out of its reach too.
+
 ## How it's checked
+
+`scripts/signed-boot-check.sh`, run by `scripts/ci.sh`, boots the QEMU image under TCG with slots that hold its own kernel, each signed under a version of its own, and a bad slot that is the same kernel with one byte changed after signing: no slots (the built-in kernel); `try` naming b with both slots good (slot b); b altered (slot a, as a fallback); both altered (the built-in kernel, as a fallback); in one variable store kept across runs (`QEMU_VARS`), a confirmed slot at security version 3 raising the floor from 0, the next boot finding 3, and a slot at 2 refused as below it; then everything below the floor or refused, where nothing boots and the loader ends with the reasons; and the slots over TFTP from QEMU's own server. The floor variable's two odd states are only in the unit tests, because nothing outside the firmware can make a boot-services variable. The box's flash keeping the floor through a power cut, and the bench's dnsmasq serving the slots, are on the checkoff list.
 
 `cargo test -p governor_boot`: the signature against RFC 8032's first test vector, every refusal, a changed byte anywhere in the file or the kernel (a property test), the incremental check against a check of the whole message, the order of the candidates, the fallback, the floor's rise and the variable's odd states, and a property test that what boots is signed, at or above the floor and the first such, and that the floor never falls and rises only to a confirmed slot's version.

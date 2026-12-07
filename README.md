@@ -107,6 +107,11 @@ argus_governor/
 │   │   │   ├── proc_net.rs         /proc/net/tcp, for the socket a session holds
 │   │   │   └── bin/                the access service's commands, and the reaper's I/O
 │   │   └── tests/keygen.rs     certificates and lists made by ssh-keygen, read back by it and by krl.rs
+│   ├── boot/                   governor_boot: signed kernels and which one boots, without I/O (docs/signed-boot.md)
+│   │   └── src/
+│   │       ├── signature.rs        the detached signature: its format, the Ed25519 check and the signing
+│   │       ├── choice.rs           the slots' order, each verdict, the security floor and its variable
+│   │       └── bin/governor_sign.rs  makes the node release key, signs and checks a kernel
 │   ├── core/                   governor_core: the site controller's logic, without I/O
 │   │   ├── src/
 │   │   │   ├── lib.rs
@@ -163,7 +168,9 @@ argus_governor/
 │   │   └── src/
 │   │       ├── main.rs
 │   │       ├── boot_info.rs        the RSDP and the memory map summary, from the firmware
-│   │       ├── kernel.rs           the kernel it carries: copied into loader code and relocated
+│   │       ├── kernel.rs           the kernel: chosen from the slots or its own image, checked, copied into loader code and relocated
+│   │       ├── medium.rs           the boot medium it came from, a disk or a TFTP server, read for the slots
+│   │       ├── floor.rs            the security floor's UEFI variable, read and raised
 │   │       ├── memory.rs           the pages it takes before ExitBootServices: tables, stack, the map
 │   │       ├── firmware_serial.rs  SerialPort over the UEFI Serial I/O protocol
 │   │       ├── halt.rs             how the hardware image stops: cli; hlt
@@ -393,6 +400,7 @@ argus_governor/
 │   ├── outage-drill.sh         the host and the gateway through five failures, the last with the node in QEMU on a simulated field bus, then both promises, the node's timing and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link; with --plc, drill 2, the PLC tripping on its own
 │   ├── qemu-run.sh             boots an ESP directory (or with --netboot a TFTP root) in QEMU and maps the exit code
 │   ├── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
+│   ├── signed-boot-check.sh    the loader's choice of signed kernel in QEMU: the slots, the fallbacks, the floor, over TFTP too
 │   └── watchdog-check.sh       the node's watchdog in QEMU: fed while healthy, and a hung node reset by q35's TCO
 ├── profiles/                   device profiles: a battery's register map as data
 │   ├── sunspec.json            SunSpec models 1, 701, 704, 713 and 802, and the project's vendor model
@@ -460,7 +468,7 @@ There are two images, each with its own ESP:
 - `target/boot/qemu/<profile>/esp`: the loader's `qemu` feature is on, so a run ends by writing to QEMU's isa-debug-exit device. `run` builds this one and hands it to `scripts/qemu-run.sh`.
 - `target/boot/hardware/<profile>/esp`: no `qemu` feature, so the loader ends in a `cli; hlt` loop. This is the image for the box, where nothing waits for an exit status and port 0xF4 isn't QEMU's device.
 
-`scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. With `--netboot`, it boots a TFTP root that `cargo xtask netboot --qemu` staged, over PXE from QEMU's own TFTP server, with no disk ([docs/netboot.md](docs/netboot.md)). Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`. `QEMU_CPU_FLAGS` adds features to the CPU model (`+feature` or `-feature`, comma-separated), never another model: `QEMU_CPU_FLAGS=+invtsc cargo xtask run` gives a KVM run the invariant TSC, for the [time base](#time-and-interrupts)'s TSC paths.
+`scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. With `--netboot`, it boots a TFTP root that `cargo xtask netboot --qemu` staged, over PXE from QEMU's own TFTP server, with no disk ([docs/netboot.md](docs/netboot.md)). Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`. `QEMU_CPU_FLAGS` adds features to the CPU model (`+feature` or `-feature`, comma-separated), never another model: `QEMU_CPU_FLAGS=+invtsc cargo xtask run` gives a KVM run the invariant TSC, for the [time base](#time-and-interrupts)'s TSC paths. `QEMU_VARS=FILE` keeps the variable store in FILE across runs instead, as the box's flash does, for the [security floor](docs/signed-boot.md#the-security-floor).
 
 Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host, and the tests run there too: `cargo test -p governor_core -p governor_platform -p governor_proto`.
 
@@ -477,6 +485,10 @@ Hello, Atom! (UEFI)
 Hello from bare metal: boot services exited
 Our own GDT, TSS and IDT are loaded, with double faults on their own stack
 Our own page tables are loaded: 17 ranges, 5 of them devices (uncached), in 20 tables at 0x7e0dd000; only code is executable
+The security floor: 0, as no floor was ever set
+Kernel slots: from the disk the loader came from; no try file, so only the built-in kernel
+  the built-in kernel: boots: version 0.1.0, security version 1
+The kernel's signature holds: the built-in kernel, version 0.1.0, security version 1, by the node release key
 The kernel is loaded: 248 KiB at 0x7e08a000, 855 relocations applied, entry at 0x7e09b390
 Running on our own stack: 64 KiB at 0x7e0cd000, with an unmapped guard page below it
 inventory:
@@ -504,6 +516,7 @@ inventory:
   pci 00:1f.3: 8086:2930, class 0c.05.00, BAR4 io 0x6000 64 bytes
 Handing over to the kernel at 0x7e09b390
 Hello from the kernel: 248 KiB at 0x7e08a000, handed 127 memory regions, page tables at 0x7e0dd000 and a 64 KiB stack at 0x7e0cd000
+This kernel is the built-in kernel: version 0.1.0, security version 1, security floor 0
 Frames to hand out: 8180 MiB of free RAM; never handed out: 262656 KiB reserved, 2024 KiB ACPI NVS, 3608 KiB runtime services, 5208 KiB the loader's
 COM ports: COM1 at 0x3f8 on IRQ 4 (ACPI's COM1), COM2 none, COM3 none, COM4 none
 Interrupts: both 8259s masked, local APIC 0 (version 0x14) in xAPIC mode; the I/O APIC routes IRQ 4 (GSI 4) to 0x24, IRQ 3 (GSI 3) to 0x23 masked, IRQ 7 (GSI 7) to 0x27 masked, the rest masked
@@ -515,7 +528,7 @@ qemu-run: PASS
 
 `cargo run` prints the same without the `TCG by request` line, except that under KVM the inventory's hypervisor, feature and TSC lines differ, as [Hardware inventory](#hardware-inventory) describes.
 
-The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The next four lines are the loader moving off everything the firmware left: its own descriptor tables, page tables, the kernel copied and relocated, and its own stack; then the inventory. From `Hello from the kernel` on, the kernel runs: it reports what it was handed, which memory it will and won't hand out, where the COM ports are, how interrupts are routed and which clock it keeps time with, shows COM1's interrupt arriving, and runs an Embassy task that waits on four 25 ms timers in turn with the CPU halted. [How it boots](#how-it-boots) has each step. Under KVM the Time line differs (the TSC is measured at the host's rate, and on a host with an invariant TSC and `QEMU_CPU_FLAGS=+invtsc` it becomes the clock, with TSC-deadline wake-ups).
+The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The next lines are the loader moving off everything the firmware left: its own descriptor tables and page tables, which kernel it chose and why ([docs/signed-boot.md](docs/signed-boot.md): the security floor, the medium's slots, each candidate's verdict and the signature that holds), that kernel copied and relocated, and its own stack; then the inventory. From `Hello from the kernel` on, the kernel runs: it reports what it was handed and which kernel it is, which memory it will and won't hand out, where the COM ports are, how interrupts are routed and which clock it keeps time with, shows COM1's interrupt arriving, and runs an Embassy task that waits on four 25 ms timers in turn with the CPU halted. [How it boots](#how-it-boots) has each step. Under KVM the Time line differs (the TSC is measured at the host's rate, and on a host with an invariant TSC and `QEMU_CPU_FLAGS=+invtsc` it becomes the clock, with TSC-deadline wake-ups).
 
 ### Exit status
 
@@ -543,7 +556,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 8. both images booted under TCG: the QEMU image must report success, with its Embassy task's four 25 ms timers run out on the HPET clock and each woken by the APIC timer (the CPU halted at least four times, so every interrupt was ended), once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
 9. the [KVM option](#the-kvm-option)'s launch script (`scripts/node-kvm-check.sh`): its refusals, the command line it prints, its `prepare` against a stand-in for sysfs, and the hardware image with a node configuration booted through it under TCG, with a gateway hearing the node on COM3;
-10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL;
+10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL; then the loader's [choice of signed kernel](docs/signed-boot.md) (`scripts/signed-boot-check.sh`): the slots, the fallbacks, the security floor kept across boots, and the slots over TFTP;
 11. the dependency policy in `deny.toml` (`cargo deny`);
 12. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 13. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);

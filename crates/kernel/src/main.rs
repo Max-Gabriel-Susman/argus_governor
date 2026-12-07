@@ -48,7 +48,7 @@ use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use governor_platform::{gdt, idt};
-use governor_proto::Handoff;
+use governor_proto::{Handoff, boot_source};
 
 /// The entry point, where the loader jumps with interrupts masked.
 ///
@@ -93,6 +93,25 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         handoff.page_tables,
         (handoff.stack_end - handoff.stack_start) / 1024,
         handoff.stack_start,
+    );
+    // Which kernel this is, as the loader chose and checked it
+    // (docs/signed-boot.md). The node link serves the same record.
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "This kernel is {}{}: version {}, security version {}, security floor {}",
+        match handoff.boot_source {
+            boot_source::SLOT_A => "slot a",
+            boot_source::SLOT_B => "slot b",
+            _ => "the built-in kernel",
+        },
+        if handoff.fallback != 0 {
+            ", a fallback"
+        } else {
+            ""
+        },
+        handoff.kernel_version(),
+        handoff.security_version,
+        handoff.floor,
     );
     // Off the firmware's stack and tables since the loader's last steps,
     // boot-services memory may now be handed out; what never is stays as

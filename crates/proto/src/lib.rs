@@ -188,7 +188,7 @@ pub const HANDOFF_MAGIC: u64 = u64::from_le_bytes(*b"govhandf");
 /// The layout of [`Handoff`] this code builds and reads. A change to the
 /// struct changes it, so a loader and a kernel built apart can't misread
 /// each other.
-pub const HANDOFF_VERSION: u32 = 1;
+pub const HANDOFF_VERSION: u32 = 2;
 
 /// What the loader hands the kernel when it jumps to it (step 4.3).
 ///
@@ -223,6 +223,25 @@ pub struct Handoff {
     pub page_tables: u64,
     /// Whether those tables set NX on everything but code.
     pub nx: u64,
+    /// Where the kernel came from (docs/signed-boot.md): one of
+    /// [`boot_source`]'s values.
+    pub boot_source: u32,
+    /// 1 if it was a fallback: not the first kernel the loader tried.
+    pub fallback: u32,
+    /// Its version as signed: text padded with zero bytes.
+    pub kernel_version: [u8; 32],
+    /// Its security version as signed.
+    pub security_version: u32,
+    /// The security floor, after any rise this boot.
+    pub floor: u32,
+}
+
+/// [`Handoff::boot_source`]'s values.
+pub mod boot_source {
+    /// The kernel built into the loader.
+    pub const BUILT_IN: u32 = 0;
+    pub const SLOT_A: u32 = 1;
+    pub const SLOT_B: u32 = 2;
 }
 
 /// Why a [`Handoff`] was refused.
@@ -281,6 +300,17 @@ impl Handoff {
         }
     }
 
+    /// The kernel's version, as text: up to the first zero byte, and empty
+    /// if that isn't UTF-8.
+    pub fn kernel_version(&self) -> &str {
+        let end = self
+            .kernel_version
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.kernel_version.len());
+        core::str::from_utf8(&self.kernel_version[..end]).unwrap_or("")
+    }
+
     /// The firmware's facts, as [`BootInfo`].
     pub fn boot_info(&self, regions: &[MemoryRegion]) -> BootInfo {
         BootInfo {
@@ -308,18 +338,27 @@ mod tests {
             stack_end: 0x7E0D_D000,
             page_tables: 0x7E0D_D000,
             nx: 1,
+            boot_source: boot_source::SLOT_B,
+            fallback: 0,
+            kernel_version: *b"0.2.0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            security_version: 2,
+            floor: 1,
         }
     }
 
     #[test]
     fn the_handoff_layout_is_fixed() {
-        // Ten 8-byte fields and two 4-byte ones, with no padding: what both
-        // programs agree on, whatever either is compiled for.
-        assert_eq!(size_of::<Handoff>(), 88);
+        // Ten 8-byte fields, six 4-byte ones and the 32-byte version, with
+        // no padding: what both programs agree on, whatever either is
+        // compiled for.
+        assert_eq!(size_of::<Handoff>(), 136);
         assert_eq!(core::mem::offset_of!(Handoff, version), 8);
         assert_eq!(core::mem::offset_of!(Handoff, size), 12);
         assert_eq!(core::mem::offset_of!(Handoff, regions), 24);
         assert_eq!(core::mem::offset_of!(Handoff, nx), 80);
+        assert_eq!(core::mem::offset_of!(Handoff, boot_source), 88);
+        assert_eq!(core::mem::offset_of!(Handoff, kernel_version), 96);
+        assert_eq!(core::mem::offset_of!(Handoff, floor), 132);
         assert_eq!(&HANDOFF_MAGIC.to_le_bytes(), b"govhandf");
     }
 
@@ -330,11 +369,21 @@ mod tests {
         h.magic = 0;
         assert_eq!(h.check(), Err(HandoffError::Magic(0)));
         let mut h = handoff();
-        h.version = 2;
-        assert_eq!(h.check(), Err(HandoffError::Version(2)));
+        h.version = 1;
+        assert_eq!(h.check(), Err(HandoffError::Version(1)));
         let mut h = handoff();
         h.size = 80;
         assert_eq!(h.check(), Err(HandoffError::Size(80)));
+    }
+
+    #[test]
+    fn the_kernel_version_is_the_text_before_the_padding() {
+        assert_eq!(handoff().kernel_version(), "0.2.0");
+        let mut h = handoff();
+        h.kernel_version = [b'x'; 32];
+        assert_eq!(h.kernel_version().len(), 32);
+        h.kernel_version[0] = 0xff;
+        assert_eq!(h.kernel_version(), "");
     }
 
     #[test]

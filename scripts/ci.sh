@@ -70,7 +70,12 @@
 #      WDAT for q35's TCO handed to the firmware, the node fed while healthy
 #      and an NMI from the monitor counted, then the node reset by the TCO's
 #      second timeout when a task never yields, when interrupts are masked,
-#      and in the hardware image built with GOVERNOR_STALL;
+#      and in the hardware image built with GOVERNOR_STALL; then the
+#      loader's choice of signed kernel (scripts/signed-boot-check.sh): no
+#      slots, the slot the try file names, a fallback past an altered slot
+#      to the other and then to the built-in kernel, the security floor
+#      raised by a confirmed slot and kept across boots, a medium with
+#      nothing at or above it refused, and the slots read over TFTP;
 #  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -474,6 +479,9 @@ scripts/node-kvm-check.sh
 
 step "The node's watchdog, under TCG"
 scripts/watchdog-check.sh
+
+step "Signed kernels and their slots, under TCG"
+scripts/signed-boot-check.sh
 
 step "Dependency policy"
 cargo deny check

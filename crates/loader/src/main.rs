@@ -12,6 +12,9 @@
 //! Hardware inventory: print what CPUID, the memory map, the ACPI tables,
 //! the legacy COM ports and a PCI scan say about the machine, to compare
 //! QEMU with the box.
+//! Milestone 6: the kernel is the first of the boot medium's two slots, then
+//! the one built into the loader, signed by the node release key and at or
+//! above the security floor (docs/signed-boot.md).
 //! Then hand over to the kernel, which runs the Embassy executor (milestone
 //! 3's task moved there) and ends the run.
 //!
@@ -24,8 +27,10 @@
 
 mod boot_info;
 mod firmware_serial;
+mod floor;
 mod halt;
 mod kernel;
+mod medium;
 mod memory;
 mod panic;
 #[cfg(feature = "qemu")]
@@ -34,6 +39,7 @@ mod qemu;
 use core::arch::asm;
 use core::fmt::Write;
 
+use governor_boot::choice::{Slot, Source};
 use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
 use governor_platform::phys::IdentityMapped;
@@ -41,7 +47,7 @@ use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use governor_platform::{gdt, idt, inventory, paging};
 use governor_proto::{
-    BootInfo, HANDOFF_MAGIC, HANDOFF_VERSION, Handoff, MemoryRegion, MemorySummary,
+    BootInfo, HANDOFF_MAGIC, HANDOFF_VERSION, Handoff, MemoryRegion, MemorySummary, boot_source,
 };
 use uefi::prelude::*;
 
@@ -76,11 +82,42 @@ fn main() -> Status {
         Ok(reserved) => reserved,
         Err(err) => panic!("couldn't allocate the loader's pages: {err}"),
     };
-    // The kernel, copied out of the loader's image into loader code and
+    // The kernel: the first of the medium's slots, then the one built into
+    // the loader, that the node release key signed and that is at or above
+    // the security floor (docs/signed-boot.md). Copied into loader code and
     // relocated for where it landed.
-    let kernel = match kernel::load() {
+    let (floor, found) = match floor::read() {
+        Ok(read) => read,
+        Err(status) => panic!(
+            "the security floor's variable holds something else ({status:?}), so nothing boots until it is cleared (docs/signed-boot.md)"
+        ),
+    };
+    let mut medium = medium::open();
+    let (chosen, report) = kernel::choose(&mut medium, floor);
+    // The protocols close here, while boot services still exist to close
+    // them.
+    drop(medium);
+    let Some(chosen) = chosen else {
+        panic!(
+            "{}\n{}",
+            kernel::Problem::NoneBoots,
+            report.lines(floor, found, floor)
+        );
+    };
+    let kernel = match chosen.load() {
         Ok(kernel) => kernel,
         Err(problem) => panic!("{problem}"),
+    };
+    // The floor rises only when a confirmed slot boots, and before
+    // ExitBootServices: the variable has no runtime access.
+    let raised = chosen.floor_after(floor);
+    let floor_now = if raised > floor {
+        match floor::raise(raised) {
+            Ok(()) => raised,
+            Err(status) => panic!("couldn't raise the security floor to {raised}: {status:?}"),
+        }
+    } else {
+        floor
     };
 
     // SAFETY: no protocol is open, nothing allocates, and nothing below uses
@@ -176,11 +213,17 @@ fn main() -> Status {
         },
     );
 
+    let _ = write!(
+        SerialWriter(&mut com1),
+        "{}",
+        report.lines(floor, found, floor_now)
+    );
     let _ = writeln!(
         SerialWriter(&mut com1),
-        "The kernel's signature holds: version {}, security version {}, by the node release key",
-        kernel.manifest.version(),
-        kernel.manifest.security_version,
+        "The kernel's signature holds: {}, version {}, security version {}, by the node release key",
+        chosen.source,
+        chosen.manifest.version(),
+        chosen.manifest.security_version,
     );
     let _ = writeln!(
         SerialWriter(&mut com1),
@@ -201,6 +244,17 @@ fn main() -> Status {
         regions,
         kernel: (kernel.start, kernel.end, kernel.loaded.entry),
         tables: (built.root, nx),
+        record: Record {
+            boot_source: match chosen.source {
+                Source::BuiltIn => boot_source::BUILT_IN,
+                Source::Slot(Slot::A) => boot_source::SLOT_A,
+                Source::Slot(Slot::B) => boot_source::SLOT_B,
+            },
+            fallback: chosen.fallback.into(),
+            kernel_version: chosen.manifest.version_bytes(),
+            security_version: chosen.manifest.security_version,
+            floor: floor_now,
+        },
     };
     // SAFETY: the stack is loader data, mapped by the new tables, 16-byte
     // aligned at its top, and nothing else uses it. `state` stays where it
@@ -227,6 +281,16 @@ struct State {
     kernel: (u64, u64, u64),
     /// The page tables' root, and whether they use NX.
     tables: (u64, bool),
+    record: Record,
+}
+
+/// Which kernel boots and why, for the Handoff.
+struct Record {
+    boot_source: u32,
+    fallback: u32,
+    kernel_version: [u8; 32],
+    security_version: u32,
+    floor: u32,
 }
 
 /// The rest of the loader, on its own stack and page tables.
@@ -240,6 +304,7 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         regions,
         kernel,
         tables,
+        record,
     } = unsafe { core::ptr::read(state as *const State) };
     let _ = writeln!(
         SerialWriter(&mut com1),
@@ -284,6 +349,11 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         stack_end: stack.1,
         page_tables: tables.0,
         nx: tables.1.into(),
+        boot_source: record.boot_source,
+        fallback: record.fallback,
+        kernel_version: record.kernel_version,
+        security_version: record.security_version,
+        floor: record.floor,
     };
     let _ = writeln!(
         SerialWriter(&mut com1),
