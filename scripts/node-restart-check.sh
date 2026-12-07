@@ -40,8 +40,15 @@ esp="$target/boot/qemu/debug/esp"
 kernel="$target/boot/qemu/debug/kernel.elf"
 work=$(mktemp -d)
 pids=()
+qemu_pid=
 cleanup() {
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    # QEMU runs under qemu-run.sh and timeout, in a process group of its own
+    # (setsid), so the whole group goes: killing qemu-run.sh alone would
+    # leave QEMU running after the check, slowing every check after it.
+    if [[ -n "$qemu_pid" ]]; then
+        kill -KILL -- "-$qemu_pid" 2>/dev/null || true
+    fi
     wait 2>/dev/null || true
     rm -rf "$work"
 }
@@ -109,13 +116,13 @@ wait_for() { # <seconds> <what> <command...>
 }
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-QEMU_REBOOT=1 QEMU_TIMEOUT=0 scripts/qemu-run.sh --tcg "$work/medium" \
+QEMU_REBOOT=1 QEMU_TIMEOUT=0 setsid scripts/qemu-run.sh --tcg "$work/medium" \
     -fw_cfg "name=opt/governor/node,file=$work/node.bin" \
     -chardev null,id=com2 -device isa-serial,chardev=com2,index=1,iobase=0x2f8,irq=3 \
     -chardev "socket,id=com3,host=127.0.0.1,port=$port,server=on,wait=off" \
     -device isa-serial,chardev=com3,index=2,iobase=0x3e8,irq=7 \
     </dev/null >"$work/com1.raw" 2>&1 &
-pids+=($!)
+qemu_pid=$!
 
 start_gateway() { # <log name>
     rm -f "$work/health.json"
