@@ -178,14 +178,24 @@ pub fn init(
 /// The time in microseconds since the clock's counter started, or 0 before
 /// [`init`].
 pub fn now() -> u64 {
+    at_hz(TICK_HZ)
+}
+
+/// The time in nanoseconds, on the same clock, for the RTU lines, whose
+/// silences are counted in fractions of a millisecond.
+pub fn now_ns() -> u64 {
+    at_hz(1_000_000_000)
+}
+
+fn at_hz(to_hz: u64) -> u64 {
     let hz = CLOCK_HZ.load(Ordering::Relaxed);
     match CLOCK_KIND.load(Ordering::Relaxed) {
-        CLOCK_TSC => clock::scale(msr::rdtsc(), hz, TICK_HZ),
+        CLOCK_TSC => clock::scale(msr::rdtsc(), hz, to_hz),
         CLOCK_HPET => {
             // SAFETY: init stored the address of the HPET it checked, which
             // stays mapped; reading the counter changes nothing.
             let mut hpet = unsafe { hpet::Mmio::new(HPET_BASE.load(Ordering::Relaxed)) };
-            clock::scale(hpet.read(hpet::MAIN_COUNTER), hz, TICK_HZ)
+            clock::scale(hpet.read(hpet::MAIN_COUNTER), hz, to_hz)
         }
         _ => 0,
     }

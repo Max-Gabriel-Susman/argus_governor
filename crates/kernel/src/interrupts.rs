@@ -7,6 +7,7 @@
 //! 0xFF. Any other vector reaches the IDT's default, which reports it as an
 //! interrupt with no handler and ends the run.
 
+use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use governor_platform::apic::{self, Access, LocalApic};
@@ -62,6 +63,29 @@ pub fn local_apic() -> LocalApic<Access> {
     };
     LocalApic::new(access, access == Access::X2Apic)
 }
+
+/// Masks interrupts, and says whether they were unmasked before, for
+/// [`restore`].
+pub fn mask() -> bool {
+    let flags: u64;
+    // SAFETY: reads RFLAGS, then masks interrupts; no memory is touched but
+    // the stack, which PUSHFQ and POP balance. No `nomem`: what follows must
+    // not be moved before the CLI.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags, options(preserves_flags)) };
+    flags & IF != 0
+}
+
+/// Unmasks interrupts again if [`mask`] found them unmasked.
+pub fn restore(were_unmasked: bool) {
+    if were_unmasked {
+        // SAFETY: STI only unmasks interrupts, as they were before `mask`.
+        // No `nomem`, as in `mask`.
+        unsafe { asm!("sti", options(nostack)) };
+    }
+}
+
+/// RFLAGS's interrupt flag.
+const IF: u64 = 1 << 9;
 
 /// Ends the interrupt being handled.
 pub fn end_of_interrupt() {
@@ -130,6 +154,26 @@ pub fn init(devices: &Devices, x2apic: bool, com_irqs: [u8; 4]) -> Result<Setup,
         apic_version: lapic.version(),
         routes,
     })
+}
+
+/// Routes ISA IRQ `irq` to the boot CPU at `ISA_BASE + irq`, unmasked, once
+/// a driver is ready for it. Returns the GSI it arrives at, or None where no
+/// I/O APIC routes it.
+pub fn unmask(devices: &Devices, irq: u8) -> Option<u32> {
+    // init() checked that the APIC ID fits in 8 bits.
+    let destination = local_apic().id() as u8;
+    let (gsi, flags) = devices.isa_irq(irq);
+    let entry = ioapic::redirection(ISA_BASE + irq, flags, destination, false);
+    let mut routed = None;
+    for io in devices.ioapics.iter().flatten() {
+        // SAFETY: as in init().
+        let mut ioapic = IoApic::new(unsafe { Mmio::new(io.address) }, io.gsi_base);
+        if ioapic.routes(gsi) {
+            ioapic.set(gsi, entry);
+            routed = Some(gsi);
+        }
+    }
+    routed
 }
 
 /// For spurious interrupts, which take no EOI.

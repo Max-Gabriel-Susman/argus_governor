@@ -8,8 +8,13 @@
 //! interrupt controllers and the time base, and runs the Embassy executor
 //! with its task (step 4.4), halting the CPU whenever there's nothing to do.
 //!
-//! With the `qemu` feature the run ends through isa-debug-exit; without it,
-//! as on the real box, the kernel halts.
+//! With a configuration for the node (milestone 5), from fw_cfg under QEMU
+//! or embedded in the hardware image, the kernel also starts the node
+//! (src/node.rs): the RTU slave on COM3, the field bus's master on COM2 and
+//! the control step, and then runs for good.
+//!
+//! Without one, with the `qemu` feature the run ends through isa-debug-exit;
+//! without it, as on the real box, the kernel halts.
 
 #![no_std]
 #![no_main]
@@ -17,6 +22,7 @@
 mod executor;
 mod halt;
 mod interrupts;
+mod node;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
@@ -26,6 +32,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
 use governor_platform::clock;
 use governor_platform::comports;
@@ -34,6 +41,7 @@ use governor_platform::devices::Devices;
 use governor_platform::frames::Kept;
 use governor_platform::idt::Frame;
 use governor_platform::phys::IdentityMapped;
+use governor_platform::random;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
@@ -195,12 +203,56 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         com_irqs[0]
     );
 
+    // The node, if this run or this image has a configuration for it.
+    let mut config = [0u8; governor_node::config::MAX_ENCODED];
+    #[cfg(feature = "qemu")]
+    let length = qemu::node_config(&mut config);
+    #[cfg(not(feature = "qemu"))]
+    let length = {
+        let embedded = EMBEDDED_CONFIG;
+        if embedded.len() > config.len() {
+            panic!(
+                "the embedded node configuration is {} bytes, more than one can be",
+                embedded.len()
+            );
+        }
+        config[..embedded.len()].copy_from_slice(embedded);
+        embedded.len()
+    };
+    let node = (length > 0).then(|| {
+        // SAFETY: RDRAND is used only when CPUID says the CPU has it.
+        let random = cpu
+            .has(&cpuid::RDRAND)
+            .then(|| unsafe { random::rdrand() })
+            .flatten();
+        match node::start(&config[..length], random, &devices, &com_ports) {
+            Ok(started) => started,
+            Err(problem) => panic!("the node can't start: {problem}"),
+        }
+    });
+    if let Some(started) = &node {
+        let _ = writeln!(SerialWriter(&mut com1), "{started}");
+    }
+
     // An Embassy task. COM1 moves into it, and the executor runs until the
-    // task says it has printed. unwrap() fails only if the task's pool, one
-    // slot by default, is already taken.
+    // task says it has printed, or, with the node, for good. unwrap() fails
+    // only if the task's pool, one slot by default, is already taken.
+    // The node's tasks start with it, so its control steps begin at once;
+    // its status line takes COM1 over once `hello` is done with it.
+    let with_node = node.is_some();
     executor::run(
-        move |spawner| spawner.spawn(hello(com1).unwrap()),
-        || HELLO_DONE.load(Ordering::Acquire),
+        move |spawner| {
+            spawner.spawn(hello(com1, spawner, with_node).unwrap());
+            if with_node {
+                // Each task has a pool of one, and each is spawned once.
+                spawner.spawn(node::control().unwrap());
+                spawner.spawn(node::link().unwrap());
+                if node::has_field_bus() {
+                    spawner.spawn(node::field().unwrap());
+                }
+            }
+        },
+        move || !with_node && HELLO_DONE.load(Ordering::Acquire),
     );
 
     finish()
@@ -218,6 +270,11 @@ fn com1_interrupt(_frame: &Frame) {
     interrupts::end_of_interrupt();
 }
 
+/// The node's configuration in the hardware image, from GOVERNOR_NODE_CONFIG
+/// when it was built (build.rs); empty without one.
+#[cfg(not(feature = "qemu"))]
+static EMBEDDED_CONFIG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/node-config.bin"));
+
 /// Set by `hello` once it has printed.
 static HELLO_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -227,8 +284,10 @@ static HELLO_DONE: AtomicBool = AtomicBool::new(false);
 /// the task waits, so it halts at least once a timer. More than one timer
 /// shows each interrupt was ended: without the end of interrupt, the local
 /// APIC holds back the next one and the task never finishes.
+///
+/// With the node, COM1 then moves on to the node's status line.
 #[embassy_executor::task]
-async fn hello(mut com1: Uart16550<PortIo>) {
+async fn hello(mut com1: Uart16550<PortIo>, spawner: Spawner, with_node: bool) {
     let halts = executor::halts();
     let start = Instant::now();
     for _ in 0..4 {
@@ -241,6 +300,9 @@ async fn hello(mut com1: Uart16550<PortIo>) {
         Times(executor::halts() - halts),
     );
     HELLO_DONE.store(true, Ordering::Release);
+    if with_node {
+        spawner.spawn(node::status(com1).unwrap());
+    }
 }
 
 /// A count of times, as "once" or "3 times".

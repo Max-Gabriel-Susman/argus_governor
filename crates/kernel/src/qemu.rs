@@ -59,3 +59,23 @@ pub fn time_limits() -> governor_platform::clock::Limits {
         Err(word) => panic!("{TIME_FILE} has an unknown word: {word}"),
     }
 }
+
+/// fw_cfg's file with the node's configuration, as `node-config` writes it.
+const NODE_FILE: &str = "opt/governor/node";
+
+/// The node's configuration the run gives, into `out`: how many bytes, 0
+/// when there's none. One longer than `out` ends the run, so it can't be
+/// read cut short and then refused for a reason that hides the real one.
+pub fn node_config(out: &mut [u8]) -> usize {
+    use governor_platform::fw_cfg::FwCfg;
+
+    // SAFETY: as in drill().
+    let registers = unsafe { governor_platform::fw_cfg::PortIo::new() };
+    let length = FwCfg::probe(registers)
+        .and_then(|mut fw_cfg| fw_cfg.read_file(NODE_FILE, out))
+        .unwrap_or(0);
+    if length > out.len() {
+        panic!("{NODE_FILE} is {length} bytes, more than a configuration can be");
+    }
+    length
+}

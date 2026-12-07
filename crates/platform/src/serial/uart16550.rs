@@ -438,6 +438,9 @@ impl<R: Registers> Port<R> {
     /// time, with which carried errors and whether the FIFO's timeout
     /// raised the interrupt. Returns true once the frame being sent is all
     /// in the transmitter, so the caller can wait for [`finish`](Self::finish).
+    /// A frame that fits the FIFO is all in as soon as [`send`](Self::send)
+    /// returns, with no interrupt to say so: [`sending`](Self::sending) is
+    /// the state to wait on.
     pub fn interrupt(&mut self, mut received: impl FnMut(&Batch)) -> bool {
         let mut drained = false;
         // A UART has four interrupt sources, and each pass clears one; a

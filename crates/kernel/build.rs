@@ -1,0 +1,35 @@
+//! Puts the node's configuration where `include_bytes!` finds it.
+//!
+//! The hardware image has no fw_cfg, so its configuration comes with the
+//! build: `cargo xtask` names the file `node-config` wrote in
+//! GOVERNOR_NODE_CONFIG, and this copies it to OUT_DIR/node-config.bin,
+//! which src/main.rs embeds. With none named, it embeds an empty file, and
+//! the kernel then runs without the node, as before it had one. QEMU runs
+//! take theirs from fw_cfg instead (src/qemu.rs).
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo::rerun-if-env-changed=GOVERNOR_NODE_CONFIG");
+    let out =
+        PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("node-config.bin");
+    match env::var_os("GOVERNOR_NODE_CONFIG") {
+        Some(config) => {
+            let config = PathBuf::from(config);
+            println!("cargo::rerun-if-changed={}", config.display());
+            if let Err(err) = fs::copy(&config, &out) {
+                panic!(
+                    "can't copy the node's configuration from {}: {err}",
+                    config.display()
+                );
+            }
+        }
+        None => {
+            if let Err(err) = fs::write(&out, []) {
+                panic!("can't write {}: {err}", out.display());
+            }
+        }
+    }
+}
