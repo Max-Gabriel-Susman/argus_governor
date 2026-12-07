@@ -9,10 +9,11 @@
 # format and order, all but memory, so the two compare with diff. Serial
 # numbers, MAC and IP addresses are left out, so the report can be committed.
 #
-# One more form prints only some of those lines, without root, so tests can
+# Two more forms print only some of those lines, without root, so tests can
 # check them against the loader's code:
 #
 #     linux-report.sh --acpi-lines <directory of ACPI tables>
+#     linux-report.sh --pci-lines <directory standing for /sys/bus/pci/devices>
 set -uo pipefail
 # Byte-wise matching, and the same output whatever the session's language.
 export LC_ALL=C
@@ -192,8 +193,71 @@ madt_lines() {
     echo "irq overrides: ${overrides:-none}"
 }
 
+# ---- PCI ---------------------------------------------------------------------
+# Linux's own scan, from sysfs, in the loader's format: Linux finds the
+# functions and sizes the BARs itself, so this checks governor_platform::pci
+# against an independent view. Each device's resource file has a line per
+# BAR, 0 to 5: start, end and flags (IORESOURCE_IO 0x100, IORESOURCE_MEM
+# 0x200, IORESOURCE_PREFETCH 0x2000, IORESOURCE_MEM_64 0x100000).
+
+size_text() {
+    local bytes=$1 unit name
+    for unit in $((1 << 30)):GiB $((1 << 20)):MiB $((1 << 10)):KiB; do
+        name=${unit#*:} unit=${unit%%:*}
+        if ((bytes >= unit && bytes % unit == 0)); then echo "$((bytes / unit)) $name"; return; fi
+    done
+    echo "$bytes bytes"
+}
+
+pci_lines() {
+    local devices=$1 d name vendor device class count=0 i210s="" line i start end flags kind
+    for d in "$devices"/0000:*; do
+        [[ -d $d ]] || continue
+        count=$((count + 1))
+        vendor=$(($(<"$d/vendor"))) device=$(($(<"$d/device")))
+        if ((vendor == 0x8086)); then
+            case $device in
+                $((0x1533)) | $((0x1536)) | $((0x1537)) | $((0x1538)) | $((0x157b)) | $((0x157c)) | $((0x15f6)))
+                    i210s+=" ${d##*/0000:}" ;;
+            esac
+        fi
+    done
+    line="pci: $count functions, "
+    case $(wc -w <<<"$i210s") in
+        0) line+="no I210" ;;
+        1) line+="1 I210 at$i210s" ;;
+        *) line+="$(wc -w <<<"$i210s") I210s at$i210s" ;;
+    esac
+    echo "$line"
+    for d in "$devices"/0000:*; do
+        [[ -d $d ]] || continue
+        name=${d##*/0000:}
+        vendor=$(($(<"$d/vendor"))) device=$(($(<"$d/device"))) class=$(($(<"$d/class")))
+        line=$(printf 'pci %s: %04x:%04x, class %02x.%02x.%02x' "$name" "$vendor" "$device" \
+            $((class >> 16)) $((class >> 8 & 0xff)) $((class & 0xff)))
+        i=0
+        while ((i < 6)) && read -r start end flags; do
+            start=$((start)) end=$((end)) flags=$((flags))
+            if ((end > start || start != 0)); then
+                if ((flags & 0x100)); then
+                    kind=io
+                elif ((flags & 0x100000)); then
+                    kind=mem64
+                else
+                    kind=mem32
+                fi
+                line+=$(printf ', BAR%d %s %#x %s' "$i" "$kind" "$start" "$(size_text $((end - start + 1)))")
+                if ((flags & 0x2000)); then line+=" prefetchable"; fi
+            fi
+            i=$((i + 1))
+        done <"$d/resource"
+        echo "$line"
+    done
+}
+
 case ${1:-} in
     --acpi-lines) acpi_lines "${2:?usage: linux-report.sh --acpi-lines <directory>}"; exit ;;
+    --pci-lines) pci_lines "${2:?usage: linux-report.sh --pci-lines <directory>}"; exit ;;
 esac
 
 if [[ $EUID -ne 0 ]]; then
@@ -348,6 +412,9 @@ else
         echo "${device##*/} $(<"$device/vendor"):$(<"$device/device") class $(<"$device/class")"
     done
 fi
+mapfile -t lines < <(pci_lines /sys/bus/pci/devices)
+inventory+=("${lines[@]}")
+
 section "network"
 for interface in /sys/class/net/*; do
     name=${interface##*/}
