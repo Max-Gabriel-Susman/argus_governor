@@ -455,26 +455,9 @@ impl Frames for Pool {
 mod cpu {
     use core::arch::asm;
 
-    /// The model-specific registers this touches.
-    const IA32_PAT: u32 = 0x277;
-    const IA32_EFER: u32 = 0xC000_0080;
+    use crate::msr::{self, IA32_EFER, IA32_PAT};
+
     const EFER_NXE: u64 = 1 << 11;
-
-    unsafe fn read_msr(msr: u32) -> u64 {
-        let (low, high): (u32, u32);
-        // SAFETY: the caller names an MSR the CPU has.
-        unsafe {
-            asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
-        };
-        u64::from(high) << 32 | u64::from(low)
-    }
-
-    unsafe fn write_msr(msr: u32, value: u64) {
-        // SAFETY: the caller names an MSR the CPU has and a valid value.
-        unsafe {
-            asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags));
-        }
-    }
 
     /// Sets the PAT to its power-on value, turns NX on if `nx`, and loads
     /// `root` into CR3.
@@ -488,9 +471,9 @@ mod cpu {
         // SAFETY: every x86-64 CPU has the PAT and EFER; the caller vouches
         // for NX and for the tables.
         unsafe {
-            write_msr(IA32_PAT, super::DEFAULT_PAT);
+            msr::write(IA32_PAT, super::DEFAULT_PAT);
             if nx {
-                write_msr(IA32_EFER, read_msr(IA32_EFER) | EFER_NXE);
+                msr::write(IA32_EFER, msr::read(IA32_EFER) | EFER_NXE);
             }
             asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
         }

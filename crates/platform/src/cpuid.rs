@@ -63,10 +63,17 @@ pub const FEATURES: [Feature; 16] = [
     flag("bmi1", 7, Register::Ebx, 3),
     flag("bmi2", 7, Register::Ebx, 8),
     flag("lzcnt", 0x8000_0001, Register::Ecx, 5),
-    flag("x2apic", 1, Register::Ecx, 21),
-    flag("tsc-deadline", 1, Register::Ecx, 24),
-    flag("invariant-tsc", 0x8000_0007, Register::Edx, 8),
+    X2APIC,
+    TSC_DEADLINE,
+    INVARIANT_TSC,
 ];
+
+/// The local APIC's x2APIC mode, where its registers are MSRs.
+pub const X2APIC: Feature = flag("x2apic", 1, Register::Ecx, 21);
+/// The local APIC timer's TSC-deadline mode.
+pub const TSC_DEADLINE: Feature = flag("tsc-deadline", 1, Register::Ecx, 24);
+/// A TSC that runs at one rate in every power and performance state.
+pub const INVARIANT_TSC: Feature = flag("invariant-tsc", 0x8000_0007, Register::Edx, 8);
 
 /// No-execute pages (leaf 0x8000_0001, EDX bit 20), which the page tables
 /// use when the CPU has them. Every x86-64 CPU the node targets does; it's

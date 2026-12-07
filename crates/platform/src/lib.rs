@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod acpi;
+pub mod apic;
 pub mod cpuid;
 pub mod devices;
 pub mod drill;
@@ -19,9 +20,12 @@ pub mod fw_cfg;
 pub mod gdt;
 pub mod idt;
 pub mod inventory;
+pub mod ioapic;
+pub mod msr;
 pub mod paging;
 pub mod pci;
 pub mod phys;
+pub mod pic;
 pub mod port;
 pub mod qemu;
 pub mod serial;

@@ -15,15 +15,22 @@
 
 mod executor;
 mod halt;
+mod interrupts;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
 
+use core::arch::asm;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
+use governor_platform::devices::Devices;
 use governor_platform::frames::Kept;
+use governor_platform::idt::Frame;
+use governor_platform::phys::IdentityMapped;
 use governor_platform::serial::SerialWriter;
+use governor_platform::serial::uart16550;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use governor_platform::{gdt, idt};
 use governor_proto::Handoff;
@@ -82,6 +89,55 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         fault.raise();
     }
 
+    // The interrupt controllers, from what the ACPI tables say, then one
+    // interrupt from COM1 to show its IRQ reaches us through the I/O APIC.
+    let cpu = CpuInfo::new(ThisCpu);
+    // SAFETY: the loader's tables map RAM and the devices one to one, and
+    // nothing else drives a device.
+    let physical = unsafe { IdentityMapped::new(cpu.physical_address_bits()) };
+    let rsdp = (handoff.rsdp != 0).then_some(handoff.rsdp);
+    let devices = Devices::discover(&physical, rsdp);
+    let setup = match interrupts::init(&devices, cpu.has(&cpuid::X2APIC)) {
+        Ok(setup) => setup,
+        Err(problem) => panic!("no interrupts: {problem}"),
+    };
+    let _ = write!(
+        SerialWriter(&mut com1),
+        "Interrupts: both 8259s masked, local APIC {} (version {:#x}) in {} mode; the I/O APIC routes",
+        setup.apic_id,
+        setup.apic_version,
+        if setup.x2apic { "x2APIC" } else { "xAPIC" },
+    );
+    for (irq, route) in interrupts::COM_IRQS.iter().zip(setup.routes) {
+        let _ = match route {
+            Some(gsi) => write!(
+                SerialWriter(&mut com1),
+                " IRQ {irq} (GSI {gsi}) to {:#x}{},",
+                interrupts::ISA_BASE + irq,
+                if *irq == 4 { "" } else { " masked" },
+            ),
+            None => write!(SerialWriter(&mut com1), " IRQ {irq} nowhere,"),
+        };
+    }
+    let _ = writeln!(SerialWriter(&mut com1), " the rest masked");
+    governor_platform::idt::set_handler(interrupts::ISA_BASE + 4, com1_interrupt);
+    com1.request_interrupt();
+    // SAFETY: every vector that can arrive now has a handler or reaches the
+    // IDT's default, which reports it.
+    unsafe { asm!("sti", options(nomem, nostack)) };
+    let arrived = (0..100_000_000).any(|_| {
+        core::hint::spin_loop();
+        COM1_INTERRUPTS.load(Ordering::Acquire) > 0
+    });
+    if !arrived {
+        panic!("COM1's IRQ 4 never arrived");
+    }
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "COM1's IRQ 4 arrived through the I/O APIC at vector {:#x}",
+        interrupts::ISA_BASE + 4
+    );
+
     // An Embassy task. COM1 moves into it, and the executor runs until the
     // task says it has printed. unwrap() fails only if the task's pool, one
     // slot by default, is already taken.
@@ -91,6 +147,18 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
     );
 
     finish()
+}
+
+/// COM1's interrupts so far.
+static COM1_INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+
+/// COM1's IRQ 4: quiets the UART again, counts, and ends the interrupt.
+fn com1_interrupt(_frame: &Frame) {
+    // SAFETY: COM1 is a 16550; its interrupt registers are only touched by
+    // request_interrupt, before this, and here.
+    unsafe { uart16550::quiet(COM1_BASE) };
+    COM1_INTERRUPTS.fetch_add(1, Ordering::AcqRel);
+    interrupts::end_of_interrupt();
 }
 
 /// Set by `hello` once it has printed.

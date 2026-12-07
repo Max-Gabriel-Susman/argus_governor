@@ -23,6 +23,7 @@ pub const LEGACY_COM_BASES: [u16; 4] = [0x3F8, 0x2F8, 0x3E8, 0x2E8];
 const THR: u8 = 0; // transmit holding register (write); divisor low byte with DLAB
 const IER: u8 = 1; // interrupt enable; divisor high byte with DLAB
 const FCR: u8 = 2; // FIFO control (write)
+const IIR: u8 = 2; // interrupt identification (read)
 const LCR: u8 = 3; // line control
 const MCR: u8 = 4; // modem control
 const LSR: u8 = 5; // line status
@@ -33,6 +34,8 @@ const LCR_8N1: u8 = 0x03; // 8 data bits, no parity, 1 stop bit
 const FCR_ENABLE_AND_CLEAR: u8 = 0xC7; // FIFOs on, both cleared, 14-byte RX trigger
 const MCR_DTR_RTS: u8 = 0x03; // OUT2 stays off: on a PC it gates the UART's IRQ line
 const LSR_THR_EMPTY: u8 = 0x20; // the UART can take another byte
+const IER_THR_EMPTY: u8 = 0x02; // interrupt when the transmitter can take a byte
+const MCR_OUT2: u8 = 0x08; // on a PC, connects the UART's interrupt to its IRQ line
 
 /// How the driver reaches the UART's registers, numbered 0 to 7.
 pub trait Registers {
@@ -91,6 +94,32 @@ impl<R: Registers> Uart16550<R> {
         regs.write(MCR, MCR_DTR_RTS);
         Self { regs }
     }
+}
+
+impl<R: Registers> Uart16550<R> {
+    /// Asks for one interrupt, to check that the UART's IRQ reaches the CPU:
+    /// the transmitter-empty interrupt, which an idle UART raises at once.
+    /// The interrupt handler turns it off again with [`quiet`].
+    pub fn request_interrupt(&mut self) {
+        self.regs.write(MCR, MCR_DTR_RTS | MCR_OUT2);
+        self.regs.write(IER, IER_THR_EMPTY);
+    }
+}
+
+/// For an interrupt handler: turns the UART's interrupts off again, OUT2
+/// with them, and reads its interrupt identification, which is what clears
+/// a transmitter-empty interrupt. Returns that identification.
+///
+/// # Safety
+///
+/// As for [`PortIo::new`]: `base` is a 16550's, and while this runs nothing
+/// else touches its IER, MCR or IIR.
+pub unsafe fn quiet(base: u16) -> u8 {
+    // SAFETY: as the caller promises.
+    let mut regs = unsafe { PortIo::new(base) };
+    regs.write(IER, 0);
+    regs.write(MCR, MCR_DTR_RTS);
+    regs.read(IIR)
 }
 
 impl<R: Registers> SerialPort for Uart16550<R> {
