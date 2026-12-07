@@ -1,0 +1,17 @@
+# The independent DNP3 master for scripts/dnp3-check.sh, pinned with the
+# hash of each wheel PyPI has for this version on x86_64 Linux (CPython 3.9
+# to 3.15), so pip takes nothing else:
+#     .venv/bin/python -I -m pip install --require-hashes --only-binary=:all: -r scripts/dnp3-requirements.txt
+# yadnp3 (Apache-2.0) is Python bindings to a fork of opendnp3, the open
+# source DNP3 stack, and shares no code with crates/dnp3. It's marked Beta,
+# and its wheels carry their own OpenSSL 1.1.1k for DNP3 over TLS, which the
+# check doesn't use: it talks plain TCP on loopback, and nothing installs it
+# beyond the venv. It needs nothing else from PyPI.
+yadnp3==3.2.1.7 \
+    --hash=sha256:d5eef0ebe34c51657aca3714041a1be392c42fc4b91213c64d33c15f6e6a7e3c \
+    --hash=sha256:df52828779e5ee779dd22aaef6794366151cf95818d838df57e63835f182011f \
+    --hash=sha256:c89d7610bca9ff11a752112fcf6d5619c79364cdc12fb11757934aa83c780533 \
+    --hash=sha256:284731272d4290389825fdcc4d11a280436e6e3ce42845dff12ff3ba5e166cc8 \
+    --hash=sha256:0d136bdb4e4836c1f67cf751a02887bd9063faf9d0eac47432773b62b76c11ce \
+    --hash=sha256:be64c2e911ab72ae19e72d5c20cf6dba4f1fc92ce8047b2e345fa90382377baa \
+    --hash=sha256:6e9025a1a6fa58244db5cac4420a1ee545026005476e86cfca5760572f17f742
