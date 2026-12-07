@@ -112,6 +112,46 @@ With `--battery modbus`, the gateway reads the same profile as the simulator (`c
 
 Each point goes in a request of its own, with function code 16 for writes and 03 for reads, so 32-bit points are always written whole. A reading that is the type's "not implemented" value, and a scale factor outside -3 to 6 or not implemented, can't be used: the reading drops the connection, and the scale factor stops it from opening.
 
+## The link between the gateway and the node
+
+From milestone 5 the node runs the controller, and the gateway reaches it over a serial link: the node's COM3, Modbus RTU, with the node as the slave at unit 1 and the gateway as the only master. The gateway keeps the uplink, the store and the host's session. It relays the host's leases to the node and reads back what the node reports; it never issues a lease, and nothing it writes changes the node's limits, which come with the node's image. The rules for both ends are in `crates/node/src/link.rs`, with no I/O, and host tests check them; the node's I/O around them and the gateway's master come with the rest of milestone 5.
+
+Two blocks of holding registers, apart so a write to one can't touch the other. Every 32-bit value is two registers, high word first, and the boot nonce four.
+
+| Address | Direction | What |
+| --- | --- | --- |
+| holding 0 | written by the gateway | the lease's issuer |
+| holding 1 to 4 | | its boot nonce, a u64 |
+| holding 5, 6 | | its sequence, a u32 |
+| holding 7, 8 | | the real power setpoint in W, an i32 |
+| holding 9, 10 | | the reactive power setpoint in var, an i32 |
+| holding 11, 12 | | the duration in ms, a u32 |
+| holding 100 | read by the gateway | the block's version, 1 |
+| holding 101 to 104 | | the node's boot nonce, a u64 |
+| holding 105 | | the lease: 0 never held, 1 in force, 2 lapsed |
+| holding 106, 107 | | in force: the ms it has left; lapsed: the ms since it ran out |
+| holding 108 to 111 | | in force: its real and reactive setpoints, i32s; otherwise 0 |
+| holding 112 | | 1 if a lease has been accepted since the node started |
+| holding 113, 114 | | the last sequence accepted, a u32 |
+| holding 115 | | the last lease offered: 0 none yet, 1 accepted, 2 another issuer, 3 another start's nonce, 4 a sequence not above the last, 5 a duration of 0 |
+| holding 116 to 119 | | the output in W and var, i32s, rounded halves away from zero |
+| holding 120 | | the state of charge the controller steps with, in tenths of a percent, 0xFFFF when unknown |
+| holding 121 | | the battery: 0 simulated in the node, 1 a fresh reading, 2 no fresh reading |
+| holding 122 to 125 | | a fresh reading's output in W and var, i32s |
+| holding 126 | | the PLC: 0 not on the field bus, 1 a fresh reading, 2 no fresh reading |
+| holding 127 to 130 | | a fresh reading of the PLC's state block (holding 16 to 19 on the PLC) |
+| holding 131 | | the widest gap between two control steps over the last second, in ms |
+| holding 132 | | how long the last full poll of the field bus took, in ms |
+| holding 133 | | requests on the field bus with no answer in time, since the node started |
+| holding 134, 135 | | frames dropped on COM3 and on COM2 since the node started (a gap inside a frame, a line error, a bad CRC) |
+
+The counts in 133 to 135 wrap at 65536. A block of another version, or with a value its register can't hold (a lease state of 3, a state of charge of 1001, a PLC state block the PLC's own map doesn't allow), is refused whole by the gateway rather than read as a guess.
+
+- **A lease is one function code 16 write of all 13 registers.** The node offers it to its controller only when the whole frame has arrived with a good CRC: the line drops a frame with a gap of more than 1.5 characters, a line error or a bad CRC before it gets that far, so a lease is applied whole or not at all, never in part. A lease the controller accepts is answered with the normal response; one it turns down with exception 03, and the reason goes in holding 115. A write of part of the block, of more than the block, or anywhere else gets exception 02 and changes nothing.
+- **The telemetry is read with function code 03**, all 36 registers or any part of them; anything outside 100 to 135, the lease block included, gets exception 02. Function code 06 gets exception 01: nothing on the node is written one register at a time.
+- **Broadcasts and other units get no reply** and change nothing. A lease counts only when it's addressed to the node, so the gateway always hears whether it took.
+- **Duration from receipt, at the node.** The node counts a lease's duration from its frame's last byte, as the line timed it, not from the end of the silence after it. The gateway relays a lease with the time it held it taken off the duration, rounded down to the millisecond, and doesn't relay one with nothing left, so the relay never stretches a lease ([leases.md](leases.md#how-long-it-holds)).
+
 ## The PLC's trip
 
 The PLC watches the node's heartbeat. When the heartbeat goes stale, the PLC trips: it drops the battery controller's enable first, so the controller ramps to 0 kW by itself, then opens the contactor once the measured current has fallen, or after 2 s, whichever comes first, and stays tripped until someone resets it on site. That's fail-safe behavior: it de-energizes, and it doesn't trust the controller it watches. It isn't a certified safety function.

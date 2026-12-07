@@ -494,6 +494,7 @@ name = "governor_node"
 version = "0.1.0"
 dependencies = [
  "governor_core",
+ "governor_modbus",
  "proptest",
  "serde",
  "serde_json",

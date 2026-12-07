@@ -12,6 +12,7 @@ json = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 governor_core = { workspace = true }
+governor_modbus = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
