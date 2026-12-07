@@ -40,10 +40,14 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a report from the wrong site's certificate, a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's updates wait for milestone 6 |
 | 4d Remote access | Short SSH certificates for one site and one role, an outbound tunnel to a relay, the PLC only through a grant that names it, a reaper for sessions that outlive their grant, and revocation through the update channel, with the threat model | Built, checked in CI's container, not run on the box or a real relay: `governor_access` and `governor_reaper` ([docs/remote-access.md](docs/remote-access.md#as-built)), the gateway's sshd, the tunnel and the reaper's units in `deploy/`, and the access drill (`scripts/access-drill.sh`) through grants for the PLC and a shell, refused certificates, a grant running out mid-session, the relay going away and back, and a revocation carried by the updater |
 | Specs | How the node's loader is authenticated | Open: [docs/ota.md](docs/ota.md#how-the-loader-is-authenticated) |
-| 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
-| 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
-| 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
-| 5 to 7 Control on the node | The core on bare-metal Embassy with Modbus RTU to the gateway and the field (5), the kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md), with the UEFI handoff that comes first and milestone 5's RTU checklist. Nothing in it is built |
+| Boot before milestone 5 | Our own GDT, TSS (an IST stack for double faults) and IDT, whose handlers print the vector, error code, RIP and CR2 on COM1; our own page tables and stack in loader data, devices uncached; reserved, ACPI NVS and runtime-services memory never handed out | Built, checked in QEMU under TCG, not run on the box: the [boot](#how-it-boots), with unit tests on the tables' bits, and fault drills in `scripts/ci.sh`, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), each ending in its line from our own IDT |
+| 4.2 Kernel loading | The kernel carried inside the loader with `include_bytes!`, copied into loader-code pages and relocated before ExitBootServices | Built, checked in QEMU under TCG, not run on the box: an ELF loader for static position-independent kernels, with unit tests on made-up images (segments, permissions, relocations and what it refuses), its relocations counted in the boot log |
+| 4.3 Handoff | The loader jumps to the kernel on its own stack and page tables, handing over a `Handoff`: the boot information and the memory map | Built, checked in QEMU under TCG, not run on the box: `governor_proto`'s `Handoff`, with a magic number and version the kernel checks, and its tests |
+| 4.4 Embassy in the kernel | The executor and the hello task in the kernel, then interrupts, and `sti; hlt` when idle | Built, checked in QEMU under TCG, not run on the box: both 8259s masked, the local APIC (xAPIC, or x2APIC where the CPU has it) and the I/O APIC routing COM1's IRQ, which the boot shows arriving; the executor halts between wake-ups, and the hello task waits on a 100 ms embassy-time timer |
+| Time base | The clock and timer wake-ups for embassy-time: the invariant TSC at CPUID leaf 0x15's frequency or measured against the HPET, the HPET where the TSC won't do, and the local APIC timer in TSC-deadline or one-shot mode | Built, checked in QEMU, not run on the box: the [rules](#time-and-interrupts) with no I/O and their unit and property tests, every path booted under TCG through test options (the HPET clock with one-shot wake-ups, the TSC clock), and TSC-deadline and x2APIC left to KVM runs on the workstation, since TCG can't emulate them |
+| COM ports from ACPI | COM1 to COM4's addresses and IRQs from the ACPI namespace, COM3 and COM4 sharing IRQ 7, routed through the I/O APIC | Built, checked in QEMU under TCG, not run on the box: a scan of the DSDT and SSDTs for 16550s with its tests, and a boot with COM3 away from its legacy address, found where QEMU's DSDT puts it. A `_CRS` written as a method, which the box's may be, is counted, not read |
+| Netboot | The image over PXE from the workstation: `cargo xtask netboot`, dnsmasq on a dedicated adapter, and a unit bound to it | Built, checked in QEMU and in CI's container, not run on the workstation or the box: [docs/netboot.md](docs/netboot.md), a PXE boot from QEMU's own TFTP server in `scripts/ci.sh`, and dnsmasq run with the bench's config on a veth pair, its DHCP offers and TFTP checked |
+| 5 to 7 Control on the node | The core on bare-metal Embassy with Modbus RTU to the gateway and the field (5), the kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md), with milestone 5's RTU checklist. The boot work before them is built (the rows above), and so is the kernel's split from the loader, which the roadmap put in milestone 6; the node's updates are not |
 | DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
 
 Next: COM2's RS-485 check on the box. After that, site control moves from the gateway to the node, over a serial cable.
@@ -144,16 +148,24 @@ argus_governor/
 │   │   └── tests/
 │   │       └── properties.rs       property tests for the filter's rules
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), carried inside the loader
-│   │   └── src/main.rs             the entry point, empty for now
+│   │   └── src/
+│   │       ├── main.rs             the entry point: the Handoff, the interrupt controllers, the time base, the task
+│   │       ├── executor.rs         raw Embassy executor: the __pender, and the loop that polls or halts
+│   │       ├── interrupts.rs       both 8259s masked, the local APIC, and the I/O APIC routing the COM ports
+│   │       ├── time.rs             embassy-time's driver: the clock, the timer queue and the APIC timer
+│   │       ├── halt.rs             how the hardware image stops: cli; hlt
+│   │       ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
+│   │       └── qemu.rs             isa-debug-exit and the time test options, in QEMU builds only
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
 │   │   └── src/
 │   │       ├── main.rs
 │   │       ├── boot_info.rs        the RSDP and the memory map summary, from the firmware
-│   │       ├── executor.rs         raw Embassy executor: the __pender and the poll loop
+│   │       ├── kernel.rs           the kernel it carries: copied into loader code and relocated
+│   │       ├── memory.rs           the pages it takes before ExitBootServices: tables, stack, the map
 │   │       ├── firmware_serial.rs  SerialPort over the UEFI Serial I/O protocol
 │   │       ├── halt.rs             how the hardware image stops: cli; hlt
 │   │       ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
-│   │       └── qemu.rs             isa-debug-exit, in QEMU builds only (the `qemu` feature)
+│   │       └── qemu.rs             isa-debug-exit and fault drills, in QEMU builds only (the `qemu` feature)
 │   ├── modbus/                 governor_modbus: Modbus at the byte level, without I/O
 │   │   ├── src/
 │   │   │   ├── lib.rs              the errors, and the exception a server answers each with
@@ -179,16 +191,33 @@ argus_governor/
 │   ├── platform/               governor_platform: hardware access, for the loader and the kernel
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── acpi.rs             the ACPI tables: root pointer, checksums, MADT, HPET, MCFG, FADT, TPM2
+│   │       ├── acpi.rs             the ACPI tables: root pointer, checksums, MADT, HPET, MCFG, FADT, TPM2, the DSDT
+│   │       ├── apic.rs             the local APIC, in xAPIC or x2APIC mode, and its timer
+│   │       ├── clock.rs            the time base's rules: which clock, which wake-ups, and the Time line
+│   │       ├── comports.rs         COM1 to COM4 from the ACPI namespace: addresses, IRQs and the COM line
 │   │       ├── cpuid.rs            what CPUID says: vendor, model, feature flags, TSC leaf
+│   │       ├── devices.rs          where the node's devices are, from the ACPI tables and the PCI scan
+│   │       ├── drill.rs            fault drills for QEMU images, asked for through fw_cfg
+│   │       ├── elf.rs              the kernel's ELF: its segments, loaded and relocated
+│   │       ├── fault.rs            what a fault prints, and what happens after
+│   │       ├── frames.rs           physical frames to hand out: free RAM only, never reserved or runtime memory
+│   │       ├── fw_cfg.rs           QEMU's firmware configuration device
+│   │       ├── gdt.rs              our own GDT and TSS, with an IST stack for double faults
+│   │       ├── hpet.rs             the HPET's main counter
+│   │       ├── idt.rs              our own IDT, every vector to a handler of ours
 │   │       ├── inventory.rs        the hardware inventory printed at boot
+│   │       ├── ioapic.rs           the I/O APIC's redirection table
+│   │       ├── msr.rs              model-specific registers and the TSC
+│   │       ├── paging.rs           our own page tables: RAM and the devices, devices uncached, only code executable
 │   │       ├── pci.rs              the PCI scan through ECAM: IDs, classes and BAR sizes
 │   │       ├── phys.rs             physical memory access, refused past what the CPU addresses
+│   │       ├── pic.rs              the two 8259s, remapped and masked
 │   │       ├── port.rs             x86 I/O port access
+│   │       ├── qemu.rs             isa-debug-exit's codes
 │   │       ├── serial.rs           SerialPort trait and the write!/writeln! adapter
 │   │       └── serial/
 │   │           └── uart16550.rs    SerialPort over a 16550, and the COM port probe
-│   ├── proto/                  governor_proto: BootInfo, what the loader hands on
+│   ├── proto/                  governor_proto: BootInfo and the Handoff, what the loader hands on
 │   │   └── src/lib.rs
 │   ├── sparkplug/              governor_sparkplug: the Sparkplug B rules, without I/O
 │   │   ├── src/
@@ -252,11 +281,16 @@ argus_governor/
 │   ├── apt-snapshot.sh                 sources for one snapshot date, then the upgrade to it
 │   ├── apt/ubuntu-snapshot.sources.in  that sources file, in deb822
 │   ├── host-os-update.sh               what the updater runs for a host OS bundle
-│   └── tpm-site-key.sh                 the site's TLS key in the TPM: ECC P-256, sealed to PCRs 0 and 7
+│   ├── tpm-site-key.sh                 the site's TLS key in the TPM: ECC P-256, sealed to PCRs 0 and 7
+│   └── netboot/                        the bench's netboot server, on the workstation (docs/netboot.md)
+│       ├── dnsmasq.conf                    DHCP and TFTP on one dedicated adapter, no DNS
+│       ├── governor-netboot@.service       dnsmasq for that adapter, while it's plugged in
+│       └── netboot.sh                      installs them, and refuses an adapter on a real network
 ├── docs/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
 │   ├── deployment.md           the units, the network, the state disk, host OS updates and the TPM key
 │   ├── dnp3.md                 DNP3: how store-and-forward would map onto it, planned, no code
+│   ├── netboot.md              the node's image over PXE: the xtask command, QEMU, dnsmasq on the bench
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
 │   ├── inventory/
@@ -324,7 +358,7 @@ argus_governor/
 │   ├── fuzz.sh                 the fuzz targets, for a set time each, by hand or weekly in CI
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
-│   ├── deploy-check.sh         the units in deploy/ through systemd-analyze verify, and the snapshot script's refusals
+│   ├── deploy-check.sh         the units in deploy/ through systemd-analyze verify, the snapshot script's refusals, and the netboot server
 │   ├── tpm-check.sh            the site key in a TPM, against swtpm: its policy, a TLS handshake, a changed PCR
 │   ├── update-drill.sh         an update server and two sites through every case docs/ota.md lists
 │   ├── access-drill.sh         remote access on loopback: grants, refusals, the reaper, an outage, a revocation
@@ -333,7 +367,7 @@ argus_governor/
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
 │   ├── plc-defines.sh          compares the editor's comms block for the Opta with the one the project states
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link; with --plc, drill 2, the PLC tripping on its own
-│   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
+│   ├── qemu-run.sh             boots an ESP directory (or with --netboot a TFTP root) in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
 ├── profiles/                   device profiles: a battery's register map as data
 │   ├── sunspec.json            SunSpec models 1, 701, 704, 713 and 802, and the project's vendor model
@@ -351,7 +385,7 @@ argus_governor/
 │   │   └── test_*.py           the tests, on a fake clock
 │   └── upstream/               governor_upstream: a stand-in for the primary host
 │       └── src/main.rs
-└── xtask/                      the build tool: builds both crates, lays out the ESPs, fills a stick, opens the console
+└── xtask/                      the build tool: builds both crates, lays out the ESPs, stages netboot, fills a stick, opens the console
     └── src/main.rs
 ```
 
@@ -389,6 +423,7 @@ cargo xtask run --tcg        # the same under TCG: slower, but strict about inst
 cargo xtask run --release    # the same, optimized
 cargo xtask build            # build both images, the QEMU one and the hardware one
 cargo xtask usb DIR          # put the hardware image on the FAT32 stick mounted at DIR (On the box, below)
+cargo xtask netboot          # stage the hardware image as a TFTP root for PXE (docs/netboot.md)
 cargo xtask console          # the box's serial console, logged (On the box, below)
 cargo xtask help             # the commands and options
 ```
@@ -400,7 +435,7 @@ There are two images, each with its own ESP:
 - `target/boot/qemu/<profile>/esp`: the loader's `qemu` feature is on, so a run ends by writing to QEMU's isa-debug-exit device. `run` builds this one and hands it to `scripts/qemu-run.sh`.
 - `target/boot/hardware/<profile>/esp`: no `qemu` feature, so the loader ends in a `cli; hlt` loop. This is the image for the box, where nothing waits for an exit status and port 0xF4 isn't QEMU's device.
 
-`scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`.
+`scripts/qemu-run.sh` puts a fresh writable copy of the OVMF variable store next to the ESP, boots QEMU with the directory as a FAT drive and the serial port on your terminal, and turns the result into its exit status. With `--netboot`, it boots a TFTP root that `cargo xtask netboot --qemu` staged, over PXE from QEMU's own TFTP server, with no disk ([docs/netboot.md](docs/netboot.md)). Arguments after `--` go to QEMU, for example `cargo xtask run -- -d cpu_reset -D qemu.log`. `QEMU_CPU_FLAGS` adds features to the CPU model (`+feature` or `-feature`, comma-separated), never another model: `QEMU_CPU_FLAGS=+invtsc cargo xtask run` gives a KVM run the invariant TSC, for the [time base](#time-and-interrupts)'s TSC paths.
 
 Plain cargo commands only touch the build tool, and `cargo run` runs it with no command, which means `run`. There's no global target, so rust-analyzer checks every crate for the host, and the tests run there too: `cargo test -p governor_core -p governor_platform -p governor_proto`.
 
@@ -408,20 +443,24 @@ Expected output of `cargo xtask run --tcg` with Ubuntu 22.04's QEMU 6.2, without
 
 ```text
 xtask: qemu ESP ready at target/boot/qemu/debug/esp
-  EFI/BOOT/BOOTX64.EFI         251904 bytes, with the kernel inside (1021040 bytes)
+  EFI/BOOT/BOOTX64.EFI        2870784 bytes, with the kernel inside (2477232 bytes)
 qemu-run: TCG by request: every instruction is checked against Denverton-v2.
 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 Hello, Atom! (UEFI)
 Hello, Atom! (UEFI)
 Hello from bare metal: boot services exited
+Our own GDT, TSS and IDT are loaded, with double faults on their own stack
+Our own page tables are loaded: 17 ranges, 5 of them devices (uncached), in 20 tables at 0x7e0dd000; only code is executable
+The kernel is loaded: 248 KiB at 0x7e08a000, 855 relocations applied, entry at 0x7e09b390
+Running on our own stack: 64 KiB at 0x7e0cd000, with an unmapped guard page below it
 inventory:
   cpu: GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)
   hypervisor: TCGTCGTCGTCG
   has: sse4.2 popcnt movbe aes rdrand
   lacks: sha rdseed avx avx2 fma bmi1 bmi2 lzcnt x2apic tsc-deadline invariant-tsc
   tsc: CPUID 0x15: crystal 0 Hz, ratio 0/0, no frequency
-  memory: 8191 MiB of RAM, 8185 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 125 map entries
+  memory: 8191 MiB of RAM, 8180 MiB free (6141 MiB above 4 GiB), RAM ends at 0x280000000, 127 map entries
   acpi: RSDP at 0x7fb7d014
   acpi tables: APIC FACP HPET MCFG WAET, checksums good
   local apic: at 0xfee00000, APIC IDs 0 1 2 3
@@ -438,13 +477,20 @@ inventory:
   pci 00:1f.0: 8086:2918, class 06.01.00
   pci 00:1f.2: 8086:2922, class 01.06.01, BAR4 io 0x6040 32 bytes, BAR5 mem32 0xc0000000 4 KiB
   pci 00:1f.3: 8086:2930, class 0c.05.00, BAR4 io 0x6000 64 bytes
-Hello from an Embassy task
+Handing over to the kernel at 0x7e09b390
+Hello from the kernel: 248 KiB at 0x7e08a000, handed 127 memory regions, page tables at 0x7e0dd000 and a 64 KiB stack at 0x7e0cd000
+Frames to hand out: 8180 MiB of free RAM; never handed out: 262656 KiB reserved, 2024 KiB ACPI NVS, 3608 KiB runtime services, 5208 KiB the loader's
+COM ports: COM1 at 0x3f8 on IRQ 4 (ACPI's COM1), COM2 none, COM3 none, COM4 none
+Interrupts: both 8259s masked, local APIC 0 (version 0x14) in xAPIC mode; the I/O APIC routes IRQ 4 (GSI 4) to 0x24, IRQ 3 (GSI 3) to 0x23 masked, IRQ 7 (GSI 7) to 0x27 masked, the rest masked
+Time: CPUID leaf 0x15 gives no TSC frequency; the HPET (100.000 MHz, 64-bit) measures it at 2091.686 MHz; the TSC isn't invariant. The clock is the HPET at 100.000 MHz; wake-ups come from the local APIC timer in one-shot mode at 996.072 MHz, measured against the HPET
+COM1's IRQ 4 arrived through the I/O APIC at vector 0x24
+Hello from an Embassy task, after a 100 ms timer that took 101445 us by the kernel's clock, with the CPU halted once while it waited
 qemu-run: PASS
 ```
 
 `cargo run` prints the same without the `TCG by request` line, except that under KVM the inventory's hypervisor, feature and TSC lines differ, as [Hardware inventory](#hardware-inventory) describes.
 
-The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers, and the inventory follows it. The fourth greeting comes from an Embassy task that owns COM1 from then on. The kernel is on the ESP, but nothing loads it yet.
+The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The next four lines are the loader moving off everything the firmware left: its own descriptor tables, page tables, the kernel copied and relocated, and its own stack; then the inventory. From `Hello from the kernel` on, the kernel runs: it reports what it was handed, which memory it will and won't hand out, where the COM ports are, how interrupts are routed and which clock it keeps time with, shows COM1's interrupt arriving, and runs an Embassy task that waits on a 100 ms timer with the CPU halted. [How it boots](#how-it-boots) has each step. Under KVM the Time line differs (the TSC is measured at the host's rate, and on a host with an invariant TSC and `QEMU_CPU_FLAGS=+invtsc` it becomes the clock, with TSC-deadline wake-ups).
 
 ### Exit status
 
@@ -470,7 +516,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 5. the [Sparkplug end-to-end run](#the-stand-in-hosts-sparkplug-mode) (`scripts/sparkplug-e2e.sh`);
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
-8. both images booted under TCG: the QEMU image must report success, again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes, and the hardware image must reach its Embassy task and halt;
+8. both images booted under TCG: the QEMU image must report success, with its Embassy task's 100 ms timer run out on the HPET clock and woken by the APIC timer, once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
 9. the dependency policy in `deny.toml` (`cargo deny`);
 10. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
@@ -478,7 +524,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 13. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
 14. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
 15. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
-16. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, and the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's;
+16. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's, and the [netboot server](docs/netboot.md#whats-checked-where): its refusals, and dnsmasq's DHCP offers and TFTP answers on a veth pair, which skips without CAP_NET_ADMIN except in CI;
 17. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
 18. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
 
@@ -1113,17 +1159,34 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 ## How it boots
 
 1. QEMU starts OVMF from the read-only code flash. OVMF keeps its settings in the separate, writable variable flash. On the box, the AMI firmware does the same from its own flash.
-2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk. The loader carries the kernel inside its own image, so the disk needs nothing else.
+2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk; with `--netboot` there is no disk, and the PXE entry fetches the same file over TFTP ([docs/netboot.md](docs/netboot.md)). The loader carries the kernel inside its own image, so that one file is the whole image.
 3. The firmware loads the PE image and calls its entry point with the image handle and the system table. The uefi crate's `#[entry]` stores both, and `main` runs with boot services (console, protocols, memory allocation) available.
 4. `main` greets through the firmware: once on the console, once through the Serial I/O protocol, which it closes again.
-5. `main` notes where the ACPI tables start, from the UEFI configuration table, then calls ExitBootServices, which returns the memory map. The firmware stops its drivers and timer, boot-services memory becomes free, and only runtime services (time, variables, reset) remain. The loader masks interrupts, since the IDT still points at firmware handlers.
-6. From here only code in this repo drives the hardware. The loader programs COM1's 16550 from scratch, greets, and prints the hardware inventory.
-7. COM1 moves into an Embassy task, spawned on a raw executor. The executor calls our `__pender` when the task is ready, and a loop polls it until the task reports that it has printed. With no interrupts configured, the loop spins rather than halting.
-8. The QEMU image writes the success code to isa-debug-exit. The hardware image halts with interrupts off.
+5. While boot services still run, `main` notes where the ACPI tables start, from the UEFI configuration table, and takes the pages it keeps after the firmware is gone, as loader data: a pool for page tables, a 64 KiB stack with a guard page below it, and room for a copy of the memory map. It copies the kernel out of its own image into pages allocated as loader code and applies the kernel's relocations for where it landed (step 4.2). It never runs the kernel from its own data section, which firmware may map non-executable.
+6. `main` calls ExitBootServices, which returns the memory map. The firmware stops its drivers and timer, boot-services memory becomes free, and only runtime services (time, variables, reset) remain. The loader masks interrupts and at once loads its own GDT, TSS and IDT: every vector goes to a handler of ours that prints the vector, the error code, RIP and CR2 on COM1, and a double fault runs on a stack of its own (IST1), so even a stack overflow is reported. From here only code in this repo drives the hardware. The loader programs COM1's 16550 from scratch and greets.
+7. The loader builds its own page tables in the pool, from the memory map and the devices the ACPI tables and the PCI scan name (the local APIC, the I/O APIC, the HPET, the PCI configuration space, the I210s' BARs, the TPM): RAM and those devices mapped one to one, the devices uncached, and only code (the loader's and the kernel's) executable where the CPU has NX. Page 0 is left out, so a null pointer faults. It switches CR3 to them, then RSP to its own stack, and prints the inventory through them.
+8. The loader hands over to the kernel (step 4.3): it jumps to the kernel's relocated entry point with a pointer to a `Handoff` (`governor_proto`), which carries a magic number and a version, the boot information, the memory map's copy, and where the page tables and the stack are. The kernel copies it before anything else and checks the magic number and the version.
+9. The kernel loads its own GDT, TSS and IDT, so it needs nothing from the loader's image, and reports what it was handed and which memory its frame allocator may hand out: free RAM, once off the firmware's stack and tables, including what boot services used. Reserved memory, ACPI NVS, runtime services' code and data, and the loader's own pages are never handed out: EDK II based firmware parks the other cores in reserved memory, and runtime services need theirs mapped.
+10. The kernel masks both 8259s, enables the boot CPU's local APIC (in x2APIC mode where the CPU has it, xAPIC otherwise), finds COM1 to COM4 in the ACPI namespace, and programs the I/O APIC to route their IRQs. It asks COM1 for one interrupt, to show the line reaches it. Then it picks its [time base](#time-and-interrupts) and arms the APIC timer.
+11. The kernel spawns its Embassy task on a raw executor and runs it (step 4.4). The task waits on a 100 ms embassy-time timer, and the executor halts the CPU until the timer's interrupt, then prints how long the timer took and how many times it halted.
+12. The QEMU image writes the success code to isa-debug-exit. The hardware image halts with interrupts off.
 
 ## Embassy without a platform
 
-`embassy-executor` 0.10 is built with no `platform-*` feature (the older releases' `arch-*`), so it brings no run loop of its own. `src/executor.rs` supplies the two pieces it needs: a function exported as `__pender`, which the executor calls whenever a task is spawned or woken, and a loop that calls `poll` after that. The pender only raises a flag, because `poll` must never run inside it. Task storage is static on stable Rust, so nothing here needs nightly or an allocator. The `&'static` executor comes from a `StaticCell`.
+`embassy-executor` 0.10 is built with no `platform-*` feature (the older releases' `arch-*`), so it brings no run loop of its own. The kernel's `src/executor.rs` supplies the two pieces it needs: a function exported as `__pender`, which the executor calls whenever a task is spawned or woken, and a loop that calls `poll` after that. The pender only raises a flag, because `poll` must never run inside it. The loop masks interrupts, looks at the flags, and with nothing to do runs `sti; hlt`: `sti` lets interrupts in only after the next instruction, so no interrupt can land between the check and the `hlt` and leave the CPU asleep with work waiting. Task storage is static on stable Rust, so nothing here needs nightly or an allocator. The `&'static` executor comes from a `StaticCell`.
+
+`embassy-time` gets its driver from `src/time.rs`: `now()` in microseconds from the clock, and `schedule_wake`, which queues the task (embassy-time-queue-utils' queue) and arms the APIC timer when it is now the earliest. The timer's interrupt only raises a flag; the loop sees it and wakes the due tasks, so the queue is never touched from an interrupt and needs no lock.
+
+## Time and interrupts
+
+The rules are in `crates/platform/src/clock.rs`, with no I/O, so every path is tested on the host whatever its CPU has:
+
+- **The clock** is the TSC when it is invariant (one rate in every power state) and its frequency is known: from CPUID leaf 0x15, the core crystal times a ratio, or measured against the HPET where the leaf gives nothing. Otherwise it is the HPET's main counter, if it is 64 bits wide. Otherwise the kernel refuses to run rather than keep time badly. Both frequencies are logged when both exist. On the box, leaf 0x15 should give 19.2 MHz times 249/3, so 1,593.6 MHz.
+- **Wake-ups** come from the local APIC timer: in TSC-deadline mode where the CPU has it and the clock is the TSC, since a deadline is a TSC value, and in one-shot mode otherwise, at the frequency measured against the HPET (or the TSC, with no HPET).
+- **The interrupt controllers**: both 8259s remapped to vectors 0xE0 to 0xEF and masked, so a spurious interrupt from them lands on a vector of ours; the local APIC in x2APIC mode where the CPU has it, xAPIC otherwise; and the I/O APIC routing the COM ports' IRQs, ISA IRQ n to vector 0x20 + n, with the MADT's overrides applied. COM1 is IRQ 4, COM2 IRQ 3, and COM3 and COM4 share IRQ 7 on the box, routed once. The APIC timer is vector 0x40.
+- **COM3 and COM4** come from the ACPI namespace: the kernel scans the DSDT and every SSDT for 16550s (`_HID` PNP0501) and reads each one's `_UID` and its I/O and IRQ resources from `_CRS`. A port ACPI doesn't describe falls back to its legacy address only if a UART answers there. A `_CRS` that is a method rather than a fixed buffer would need an AML interpreter, so it is counted on the COM line, not guessed at.
+
+QEMU can't show every path. Under TCG it reports leaf 0x15 as zeros, its Denverton-v2 model has no invariant TSC, and it can't emulate TSC-deadline mode or x2APIC, so a plain TCG run takes the HPET clock and one-shot wake-ups in xAPIC mode. The QEMU image reads test options from fw_cfg's `opt/governor/time`, words separated by spaces (or commas, doubled inside QEMU's `string=`): `tsc-clock` treats the TSC as invariant, `hpet-clock` keeps the HPET as the clock, `one-shot` refuses TSC-deadline mode and `xapic` refuses x2APIC. An unknown word stops the run, so a typo can't pass a check by testing nothing. CI boots plain and with `tsc-clock` under TCG. TSC-deadline wake-ups and x2APIC need KVM, on a host whose CPU has them, with `QEMU_CPU_FLAGS=+invtsc`; those runs are for the workstation, not CI. The hardware image has no test options.
 
 ## QEMU settings
 
@@ -1156,10 +1219,14 @@ Both targets compile for baseline x86-64 with soft float: `x86_64-unknown-uefi` 
 ## Rules for bare-metal code
 
 - Build for baseline x86-64, or Goldmont at most, and run `cargo xtask run --tcg` before trusting a change on the box.
-- After ExitBootServices, program every device in use from scratch. Don't rely on the state the firmware left, its serial console redirection included. The 16550 driver already works this way.
+- After ExitBootServices, program every device in use from scratch. Don't rely on the state the firmware left, its serial console redirection included. The 16550 driver, the 8259s, the local APIC and the I/O APIC already work this way.
+- Nothing runs on the firmware's GDT, IDT, page tables or stack after ExitBootServices longer than it takes to load ours: they sit in memory the map now calls free.
+- Never hand out reserved, ACPI NVS or runtime-services memory, or the loader's own pages. Boot-services memory is free only once nothing runs on the firmware's stack or tables.
+- Run code only from pages allocated as loader code, never from a data section, which firmware may map non-executable. Map only code executable, and devices uncached.
 - Before the loader waits for anything inside boot services, a key press for example, call `SetWatchdogTimer(0)`. UEFI arms a five-minute watchdog before it starts a boot option, and resets the machine when it fires. The loader doesn't wait anywhere yet.
 - Take the addresses of COM3 and COM4 from the firmware (ACPI). Only COM1 at 0x3F8 and COM2 at 0x2F8 are fixed. On the box COM3 and COM4 share IRQ 7, so an interrupt handler there has to check both.
-- Once code touches memory-mapped devices (the local APIC, the I/O APIC, the HPET, PCIe configuration space, the I210s, the TPM), stop relying on the firmware's page tables. Build an identity map covering RAM and those regions, with the devices mapped uncached. OVMF and the box's AMI firmware lay memory out differently, and code that only works with OVMF's layout will fault on the box.
+- Once interrupts work, idle with `sti; hlt`, never a spin: the box is fanless, and under KVM a spinning guest takes a core the gateway needs.
+- Time comes from the kernel's clock, never from a loop count, and the kernel refuses to run without a clock it trusts.
 
 ## Troubleshooting
 
@@ -1186,6 +1253,12 @@ After `cargo run --`, the arguments go to the build tool, which only passes on w
 
 **`qemu-run: ... has no EFI/BOOT/BOOTX64.EFI`**
 `scripts/qemu-run.sh` was given a directory that isn't a built ESP. Run it through `cargo run`, or run `cargo xtask build` first.
+
+**`opt/governor/time has an unknown word: ...`**
+A QEMU run's time test option has a word the kernel doesn't know, so it stopped rather than test nothing. The words are `hpet-clock`, `tsc-clock`, `one-shot` and `xapic`, separated by spaces; inside QEMU's `string=`, a comma ends the option unless it's doubled.
+
+**A netboot that never gets past the firmware**
+`scripts/qemu-run.sh --netboot` needs a root that `cargo xtask netboot --qemu` staged, with `EFI/BOOT/BOOTX64.EFI` in it. On the bench, [docs/netboot.md](docs/netboot.md) has the server's checks; `journalctl -u governor-netboot@<adapter>` shows dnsmasq's DHCP and TFTP lines.
 
 **`!!!! X64 Exception Type - 06(#UD - Invalid Opcode)` under `--tcg`, then a timeout**
 The code used an instruction the Goldmont model lacks, and the firmware's exception handler printed the registers. The line starting `!!!! Find image based on IP` names the image; RIP minus its ImageBase is the offset into it. Under KVM the same code can pass, because the host CPU runs the instruction.
@@ -1237,12 +1310,12 @@ The firmware started its built-in UEFI shell instead of the stick. Type `map -r`
 
 ## Later
 
-[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7 and the boot work before them. The pieces, in short:
+[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7. The boot work before them is built (the [Status](#status) table's rows from "Boot before milestone 5" to "Netboot"). What's left, in short:
 
-- The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE, and PXE from the dev box over a direct cable to one I210 port.
-- A time driver on the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET, wake-ups through the local APIC timer, and both 8259 PICs masked.
-- An I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later) or `e1000e` on older QEMU.
-- RS-485 on COM2, and the TPM, an SLB9665 TPM 2.0, through the firmware's EFI_TCG2 protocol first, after its firmware update.
+- Milestone 5: the core under Embassy on the node, with Modbus RTU to the gateway on COM3 and to the field on COM2, the 16550 with parity and RTU's timing, and the Super I/O's watchdog as the backstop.
+- Milestone 6: a signature on the kernel with A/B fallback, the node's updates over netboot, Secure Boot with keys of our own, and the TPM's measurements.
+- Milestone 7: an I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later), with embassy-net and Modbus TCP from the node.
+- The TPM, an SLB9665 TPM 2.0, only with ECC keys: its firmware has the ROCA flaw in RSA key generation.
 
 ## Provenance
 
