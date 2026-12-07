@@ -244,6 +244,10 @@
         }
       ]
     },
+    "serial": {
+      "enable_rs485_en_pin": true,
+      "rs485_en_pin": "56"
+    },
     "network": {
       "enabled": true,
       "interface": "Ethernet",
@@ -497,6 +501,10 @@
             "modeValue": "bool"
           }
         ]
+      },
+      "serial": {
+        "enable_rs485_en_pin": true,
+        "rs485_en_pin": "56"
       },
       "network": {
         "enabled": true,

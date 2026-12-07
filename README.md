@@ -261,6 +261,7 @@ argus_governor/
 │   │   ├── box.txt             the box's inventory, from its first boot
 │   │   └── qemu-tcg.txt        the inventory under TCG, to compare the box's with
 │   ├── leases.md               the lease contract as built, with the code and tests behind each rule
+│   ├── opta.md                 the Opta's software beside the trip: RTU, its acceptance test, built and unrun
 │   ├── ota.md                  over-the-air updates: the design, and the gateway's and host's as built
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip
@@ -270,12 +271,15 @@ argus_governor/
 ├── plc/                        the PLC's trip, for the Arduino Opta under OpenPLC v4
 │   ├── governor_plc/           the OpenPLC Editor project: the program, its task, the board and the Modbus server
 │   ├── compile.mjs             checks the project's files and compiles it with STruC++ as the editor does
-│   ├── edit_project.py         edits a copy of project.json the way the editor saves it, for the check
+│   ├── comms-defines.expected  the comms block the editor's Opta build should write for the project
+│   ├── edit_project.py         edits a copy of the project the way the editor saves it, and in ways it must refuse
 │   ├── package.json            the npm packages the compile needs, pinned in package-lock.json
 │   ├── harness.cpp             runs the compiled program a scan at a time, for the checks
 │   ├── check_trip.py           its state table as scenarios, on the compiled program
-│   ├── bench.py                the bench check: the Opta's register map, a heartbeat and the trip watched over Modbus TCP
-│   └── test_bench.py           bench.py against a simulated Opta
+│   ├── bench.py                the bench check: the Opta's register map, a heartbeat and the trip watched over Modbus TCP or RTU
+│   ├── test_bench.py           bench.py against a simulated Opta
+│   ├── standin.py              the PLC stand-in: the compiled program on the real clock behind Modbus TCP and RTU
+│   └── check_standin.py        the stand-in's checks, bench.py's map check among them
 ├── fleet/                      governor_fleet: the update server and the repository's commands
 │   ├── rollout.json            the bench's rollout rings
 │   ├── relay/sshd_config.example   the relay's sshd: the gateways' tunnels and the operators' jumps, no shells
@@ -315,6 +319,7 @@ argus_governor/
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
+│   ├── plc-defines.sh          compares the editor's comms block for the Opta with the one the project states
 │   ├── outage-drill.sh         the host and the gateway through five failures, then both promises and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link
 │   ├── qemu-run.sh             boots an ESP directory in QEMU and maps the exit code
 │   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
@@ -542,13 +547,14 @@ The project's files are as the editor writes them, and the board, slot and I/O m
 
 1. In the editor, **File > Open**, then the `plc/governor_plc` folder.
 2. Build it, and read the build's output for errors. The editor writes its build into `plc/governor_plc/build/`, which git ignores.
-3. With the Opta on USB, upload it. The Opta then answers Modbus TCP at 10.98.0.10, port 502, unit 1.
+3. With the Opta on USB, upload it. The Opta then answers Modbus TCP at 10.98.0.10, port 502, unit 1, and Modbus RTU on its RS-485 terminals at 19200 8N1, unit 1 ([docs/opta.md](docs/opta.md#modbus-rtu-on-the-rs-485-port), which also says what the editor's Opta target can't do for RTU).
+4. `scripts/plc-check.sh defines` compares the comms block the editor wrote into its `defines.h` with the one the project states.
 
 The editor may write the files back with their keys in another order when it saves, and it writes the debugger's watch list into `project.json` as `debugVariables` whenever a variable is watched; neither changes what the build reads. `scripts/plc-check.sh` compiles a copy of the project saved that way and checks the output is the same, byte for byte, and that a key the editor never writes is still refused.
 
 How CI checks it: `scripts/plc-check.sh` checks the project's files against the shapes the editor's schemas accept and that every located variable is backed by an I/O channel or the Modbus server, compiles the program to C++ with STruC++ 0.8.1 the way the editor does (`plc/compile.mjs`), builds that C++ with `plc/harness.cpp` into a library, and runs `plc/check_trip.py`: 27 scenarios that walk every row of the state table, each timing just under and just over its limit, on the compiled program, a 10 ms scan at a time on a stepped clock, with the button and the feedback set through their input bits, and one that turns each of the board's outputs on between scans and checks that the next scan puts it back. It fetches STruC++ from its release, checked against its SHA-256, and the npm packages `plc/package-lock.json` pins, into `target/plc/`, once; it needs Node.js 22 or later, and without it on PATH it fetches a pinned Node.js release, or says SKIP and why where it can't. `scripts/ci.sh`, and CI on every push, run it; it takes about 10 s the first time and a few seconds after.
 
-It also runs `plc/test_bench.py`, the bench check's tests against a simulated Opta, one of which holds the bench's map to the project's Modbus server.
+It also runs `plc/test_bench.py`, the bench check's tests against a simulated Opta, one of which holds the bench's map to the project's Modbus server. And it checks the RTU server: `plc/compile.mjs` writes the comms block the editor's build should put in `defines.h` and refuses an RTU server the Opta's build can't honor (a parity it would drop, or no RS-485 pin), the block must match `plc/comms-defines.expected`, written by hand from the editor's rules, and `scripts/plc-defines.sh`, which compares it with the editor's, is checked on a changed, missing and absent block.
 
 On the bench, with the Opta on the field network: `scripts/plc-check.sh bench` runs `plc/bench.py` against it, at 10.98.0.10, port 502, unit 1 unless told otherwise. It first checks the register map one address at a time: holding registers 0 to 19 must answer, and holding register 20, input register 0, coil 0 and discrete input 0 must each answer exception 2, illegal data address; it reports a mismatch and goes on, and its exit status says whether the map matched. Then it writes the heartbeat to holding register 0 every 100 ms, the only thing it writes by default, and prints the state, both relays and the feedback with a timestamp whenever one changes. Press Enter to stop the heartbeat, and the trip should start 1 s later; press it again to start the heartbeat, then the USER button to reset the trip. Everything it prints also goes to a log in `target/plc-bench/`. Readings over Modbus show the order of events, not their timing: a change is stamped when the poll saw it, up to 100 ms and a round trip late, so the trip's timings are measured on an input or with a meter (milestone 5b). **It hasn't been run against the Opta yet.**
 
@@ -558,6 +564,8 @@ On the bench, with the Opta on the field network: `scripts/plc-check.sh bench` r
 scripts/plc-check.sh                  # the compiled program, as ci.sh runs it
 scripts/plc-check.sh bench            # the Opta, over Modbus TCP
 scripts/plc-check.sh bench --probe-coil-2   # with the field fuse open: is a write to O3 refused, kept or cleared?
+scripts/plc-check.sh bench --rtu /dev/serial/by-id/...   # the Opta, over Modbus RTU through the RS-485 adapter
+scripts/plc-check.sh defines          # after an editor build: did it take the RTU server as stated?
 scripts/plc-check.sh bench --help
 .venv/bin/python plc/check_trip.py --help
 ```

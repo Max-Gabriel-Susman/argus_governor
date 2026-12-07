@@ -32,6 +32,12 @@
 # bench --rtu DEVICE talks Modbus RTU on the Opta's RS-485 port instead,
 # through a USB adapter.
 #
+# defines [FILE]: after the editor has built the project for the Opta,
+# compares the `//Comms Configuration` block in the defines.h it wrote
+# (FILE, or the one found under plc/governor_plc/build/) with the block
+# plc/compile.mjs says it should write, from the last compile here. It's
+# how to see that the editor took the RTU server as this project states it.
+#
 # standin: plc/standin.py, the compiled program from the last compile,
 # scanned on the real clock behind Modbus TCP and RTU, with a simulated
 # panel, for the drills; ARGS are passed on (--help lists them).
@@ -41,7 +47,7 @@ cd "$(dirname "$0")/.."
 mode="${1:-compile}"
 case "$mode" in
 -h | --help)
-    sed -n '2,37p' "$0" | sed -E 's/^# ?//'
+    sed -n '2,43p' "$0" | sed -E 's/^# ?//'
     exit 0
     ;;
 compile) ;;
@@ -53,6 +59,10 @@ bench)
     fi
     exec "$python" -I plc/bench.py "$@"
     ;;
+defines)
+    shift
+    exec bash scripts/plc-defines.sh "$@"
+    ;;
 standin)
     shift
     python=python3
@@ -62,7 +72,7 @@ standin)
     exec "$python" -I plc/standin.py --lib "${CARGO_TARGET_DIR:-target}/plc/build/libtrip.so" "$@"
     ;;
 *)
-    echo "plc-check: say compile, bench or standin, not '$1' (--help says more)" >&2
+    echo "plc-check: say compile, bench, defines or standin, not '$1' (--help says more)" >&2
     exit 2
     ;;
 esac
@@ -179,6 +189,31 @@ if ! grep -q "doesn't fit what the build reads" "$work/stray.err"; then
     exit 1
 fi
 echo "plc-check: same output with the watch list, and a stray key still refused"
+
+# The comms block: RTU on the Opta's RS-485 is refused with a parity the
+# build would drop, or without the transceiver's driver-enable pin.
+echo "plc-check: an RTU server the Opta's build can't honor is refused"
+for change in parity nopin; do
+    rm -rf "$edited" "$work/$change-build"
+    cp -r plc/governor_plc "$edited"
+    "$python" -I plc/edit_project.py "$change" "$edited"
+    if "$node" plc/compile.mjs --modules "$modules" --project "$edited" --out "$work/$change-build" 2>"$work/$change.err"; then
+        echo "plc-check: the $change change got past the comms check" >&2
+        exit 1
+    fi
+    if ! grep -q "RTU" "$work/$change.err"; then
+        echo "plc-check: the $change change failed, but not at the comms check:" >&2
+        cat "$work/$change.err" >&2
+        exit 1
+    fi
+done
+# The block written down by hand from the editor's rules for this project,
+# so a change to how compile.mjs writes it shows.
+if ! diff plc/comms-defines.expected "$build/comms-defines.h" >&2; then
+    echo "plc-check: compile.mjs's comms block differs from plc/comms-defines.expected (< expected)" >&2
+    exit 1
+fi
+bash scripts/plc-defines.sh --self-test "$build/comms-defines.h"
 runtime="$modules/node_modules/strucpp/src/runtime/include"
 g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$build" -o "$build/libtrip.so" \
     plc/harness.cpp "$build"/*.cpp

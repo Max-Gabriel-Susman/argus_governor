@@ -1,0 +1,17 @@
+//Comms Configuration
+#define MBSERIAL_IFACE Serial2
+#define MBSERIAL_BAUD 19200
+#define MBSERIAL_SLAVE 1
+#define MBSERIAL_ON_SECONDARY
+#define MBSERIAL_TXPIN 56
+#define MBSERIAL
+#define MBTCP_MAC 0
+#define MBTCP_IP 10, 98, 0, 10
+#define MBTCP_DNS 0
+#define MBTCP_GATEWAY 0
+#define MBTCP_SUBNET 255, 255, 255, 0
+#define MBTCP_ETHERNET
+#define OPLC_NET_ENABLED
+#define MBTCP_PORT 502
+#define MBTCP
+#define MODBUS_ENABLED

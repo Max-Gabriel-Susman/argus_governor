@@ -7,7 +7,9 @@
 // installs from plc/package-lock.json (strucpp and zod). The output
 // directory gets what the editor's build writes for the program:
 // program.st, the per-POU split STruC++ was given, and STruC++'s C++
-// (configuration.cpp, pou_TRIP.cpp, generated.hpp, generated_debug.cpp).
+// (configuration.cpp, pou_TRIP.cpp, generated.hpp, generated_debug.cpp),
+// and comms-defines.h, the `//Comms Configuration` block the editor's
+// board build should write into its defines.h for this project.
 //
 // The editor's steps, mirrored for what this project uses and refused for
 // anything else, so a project this can't compile the editor's way fails
@@ -142,10 +144,17 @@ function schemas(z) {
       modbusSlaveConfig: z
         .object({
           enabled: z.literal(true),
-          transports: z.array(z.literal('tcp')).length(1),
+          // TCP alone, or TCP and RTU: one server with two transports, as
+          // the editor keeps them.
+          transports: z.union([z.tuple([z.literal('tcp')]), z.tuple([z.literal('tcp'), z.literal('rtu')])]),
           networkInterface: z.string(),
           port: z.number().int().min(1).max(65535),
-          slaveId: z.number().int().min(0).max(247),
+          slaveId: z.number().int().min(1).max(247),
+          // RTU's line. The editor's schema takes a parity, but its
+          // baremetal build never passes one on (see comms below).
+          serialPort: z.string().min(1).optional(),
+          baudRate: z.number().int().positive().optional(),
+          parity: z.enum(['N', 'E', 'O']).optional(),
           bufferMapping: z
             .object({
               holdingRegisters: z.object({ qwCount: count, mwCount: count, mdCount: count, mlCount: count }).strict(),
@@ -173,7 +182,13 @@ function schemas(z) {
   const ioEntry = z
     .object({ channelName: z.string().min(1), iecAddress: z.string().regex(/^%[IQ]X\d+\.[0-7]$/) })
     .passthrough()
-  const screens = z.object({ 'io-mapping': z.object({ entries: z.array(ioEntry) }).passthrough(), network }).passthrough()
+  // The serial screen: the RS-485 driver-enable pin the build drives
+  // while it sends. The default UART's baud_rate isn't set here, so it
+  // stays the package's.
+  const serial = z.object({ enable_rs485_en_pin: z.boolean(), rs485_en_pin: z.string().regex(/^\d+$/) }).strict()
+  const screens = z
+    .object({ 'io-mapping': z.object({ entries: z.array(ioEntry) }).passthrough(), serial: serial.optional(), network })
+    .passthrough()
   const device = z
     .object({
       deviceBoard: z.literal('Arduino Opta'),
@@ -298,6 +313,63 @@ function splitProgramSt(source, pous) {
   return files
 }
 
+// ------------------------------------------------------------- the comms
+
+// The Arduino Opta's RS-485, from ArduinoCore-mbed's OPTA variant
+// (pins_arduino.h and variant.cpp): RS485_SERIAL_PORT is Serial2, the
+// transceiver's driver enable (RS485_DEFAULT_DE_PIN, PB_14) is Arduino pin
+// 56, and its receiver enable (RS485_DEFAULT_RE_PIN, PB_13, low to
+// receive) is pin 55.
+const OPTA_RS485_PORT = 'Serial2'
+const OPTA_RS485_DE_PIN = '56'
+// The UART the editor's own connection uses on the Opta, which is USB.
+const OPTA_DEFAULT_SERIAL = 'Serial'
+
+// The `//Comms Configuration` block the editor's baremetal build writes
+// into defines.h for this project, by the rules OpenPLC Editor 4.4.0
+// follows (backend/shared/compile/steps/modbus-defines.ts there): RTU on
+// a UART of its own gets that UART, the server's baud and slave id,
+// MBSERIAL_ON_SECONDARY and the RS-485 pin; the network gets the static
+// address as byte lists, 0 for what's unset; TCP gets its port. Written
+// here to compare with what the editor builds (scripts/plc-check.sh
+// defines), and refused for anything this project doesn't use.
+function emitComms(config, screens) {
+  const lines = ['//Comms Configuration']
+  if (config.transports.includes('rtu')) {
+    if (config.serialPort !== OPTA_RS485_PORT) fail(`devices/servers: RTU is on ${config.serialPort ?? 'the default UART'}; the Opta's RS-485 is ${OPTA_RS485_PORT}`)
+    if (!config.baudRate) fail('devices/servers: RTU on a UART of its own needs its baudRate')
+    if (config.parity !== undefined && config.parity !== 'N') {
+      fail(`devices/servers: RTU parity ${config.parity}, but the editor's baremetal build opens the UART at 8N1 whatever the server says`)
+    }
+    const pin = screens.serial
+    if (!pin || pin.enable_rs485_en_pin !== true || pin.rs485_en_pin !== OPTA_RS485_DE_PIN) {
+      fail(`devices/configuration.json: RTU on the Opta needs the serial screen's RS-485 pin on, at ${OPTA_RS485_DE_PIN} (its transceiver's driver enable)`)
+    }
+    lines.push(`#define MBSERIAL_IFACE ${config.serialPort}`)
+    lines.push(`#define MBSERIAL_BAUD ${config.baudRate}`)
+    lines.push(`#define MBSERIAL_SLAVE ${config.slaveId}`)
+    lines.push(config.serialPort === OPTA_DEFAULT_SERIAL ? '#define MBSERIAL_SHARES_DEBUG_SERIAL' : '#define MBSERIAL_ON_SECONDARY')
+    lines.push(`#define MBSERIAL_TXPIN ${pin.rs485_en_pin}`)
+    lines.push('#define MBSERIAL')
+  } else if (screens.serial) {
+    fail('devices/configuration.json: an RS-485 pin with no RTU to drive it')
+  }
+  const net = screens.network
+  if (net.interface !== 'Ethernet') fail(`devices/configuration.json: network interface ${net.interface}; the Opta's is Ethernet`)
+  const bytes = (ip) => (ip ? ip.split('.').join(', ') : '0')
+  lines.push('#define MBTCP_MAC 0')
+  lines.push(`#define MBTCP_IP ${bytes(net.ip_address)}`)
+  lines.push(`#define MBTCP_DNS ${bytes(net.dns)}`)
+  lines.push(`#define MBTCP_GATEWAY ${bytes(net.gateway)}`)
+  lines.push(`#define MBTCP_SUBNET ${bytes(net.subnet)}`)
+  lines.push('#define MBTCP_ETHERNET')
+  lines.push('#define OPLC_NET_ENABLED')
+  lines.push(`#define MBTCP_PORT ${config.port}`)
+  lines.push('#define MBTCP')
+  lines.push('#define MODBUS_ENABLED')
+  return lines.join('\n') + '\n'
+}
+
 // ------------------------------------------------------------------ main
 
 const args = parseArgs(process.argv.slice(2))
@@ -365,6 +437,7 @@ for (const pou of pous) {
   }
 }
 
+const comms = emitComms(server.modbusSlaveConfig, screens)
 const programSt = pous.map(emitPou).join('') + emitConfiguration(resource)
 const split = splitProgramSt(programSt, pous)
 const libdir = path.join(path.dirname(require.resolve('strucpp/package.json')), 'libs')
@@ -390,9 +463,11 @@ if (!result.success) fail(`STruC++ refused the program:\n  ${result.errors.map(w
 
 mkdirSync(path.join(args.out, 'split'), { recursive: true })
 writeFileSync(path.join(args.out, 'program.st'), programSt)
+writeFileSync(path.join(args.out, 'comms-defines.h'), comms)
 for (const [name, source] of split) writeFileSync(path.join(args.out, 'split', name), source)
 const outputs = result.cppFiles?.length > 0 ? result.cppFiles : [{ name: 'generated.cpp', content: result.cppCode }]
 outputs.push({ name: 'generated.hpp', content: result.headerCode })
 if (result.debugTableCpp !== undefined) outputs.push({ name: 'generated_debug.cpp', content: result.debugTableCpp })
 for (const f of outputs) writeFileSync(path.join(args.out, f.name), f.content)
 console.log(`compile: STruC++ compiled ${pous.map((p) => p.name).join(', ')} into ${outputs.map((f) => f.name).join(', ')}`)
+console.log(`compile: serving Modbus over ${server.modbusSlaveConfig.transports.join(' and ')}; the comms block the editor should write is in comms-defines.h`)
