@@ -2,10 +2,14 @@
 # Boots an ESP directory in QEMU. `cargo run` builds the QEMU image, lays it
 # out as an ESP, and calls this as
 #
-#     scripts/qemu-run.sh [--tcg] <esp dir> [extra QEMU args...]
+#     scripts/qemu-run.sh [--tcg] [--netboot] <esp dir> [extra QEMU args...]
 #
 # It boots that directory the way a PC boots a USB stick, where UEFI loads
-# EFI/BOOT/BOOTX64.EFI when no boot entry says otherwise:
+# EFI/BOOT/BOOTX64.EFI when no boot entry says otherwise. With --netboot the
+# directory is a TFTP root instead (`cargo xtask netboot --qemu` stages one):
+# the VM has no disk, only a virtio NIC on QEMU's user network, whose built-in
+# DHCP and TFTP server hand OVMF's PXE client EFI/BOOT/BOOTX64.EFI, as the
+# bench's dnsmasq does for the box (deploy/netboot/). The rest is the same:
 #   1. makes a fresh, writable copy of the OVMF variable store next to it;
 #   2. starts QEMU on q35 with OVMF (no Secure Boot), a Goldmont CPU model like
 #      the target's Atom x5-E3940, 8 GiB of RAM, the directory as a FAT drive
@@ -24,17 +28,30 @@
 set -euo pipefail
 
 force_tcg=false
-if [[ "${1:-}" == "--tcg" ]]; then
-    force_tcg=true
+netboot=false
+while [[ "${1:-}" == --tcg || "${1:-}" == --netboot ]]; do
+    case "$1" in
+        --tcg) force_tcg=true ;;
+        --netboot) netboot=true ;;
+    esac
     shift
-fi
-esp="${1:?usage: qemu-run.sh [--tcg] <esp dir> [extra QEMU args...]}"
+done
+esp="${1:?usage: qemu-run.sh [--tcg] [--netboot] <esp dir> [extra QEMU args...]}"
 shift
 
 esp="$(cd "$esp" && pwd)"
+if [[ "$esp" == *,* ]]; then
+    # QEMU ends an option's value at a comma.
+    echo "qemu-run: $esp has a comma in its path, which QEMU can't take. Use another directory." >&2
+    exit 2
+fi
 vars="$(dirname "$esp")/OVMF_VARS.fd"
 if [[ ! -f "$esp/EFI/BOOT/BOOTX64.EFI" ]]; then
-    echo "qemu-run: $esp has no EFI/BOOT/BOOTX64.EFI. Build it with: cargo xtask build" >&2
+    if [[ "$netboot" == true ]]; then
+        echo "qemu-run: $esp has no EFI/BOOT/BOOTX64.EFI. Stage it with: cargo xtask netboot --qemu" >&2
+    else
+        echo "qemu-run: $esp has no EFI/BOOT/BOOTX64.EFI. Build it with: cargo xtask build" >&2
+    fi
     exit 2
 fi
 
@@ -118,12 +135,27 @@ qemu_args=(
     -object "memory-backend-ram,id=ram,size=8G,reserve=off"
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE"
     -drive "if=pflash,format=raw,unit=1,file=$vars"
-    -drive "format=raw,file=fat:rw:$esp"
     -display none
     -serial stdio
     -no-reboot
     -device "isa-debug-exit,iobase=0xf4,iosize=0x04"
 )
+
+# The boot medium. A disk: the directory as a FAT drive. Netboot: a virtio
+# NIC on QEMU's user network. restrict=on keeps the guest off the host's
+# network (it reaches only QEMU's own DHCP and TFTP server), bootfile= is the
+# file name its DHCP offers, as dhcp-boot= does in the bench's dnsmasq, and
+# an empty romfile= leaves the NIC without iPXE's option ROM, so OVMF's own
+# virtio driver and PXE client do the boot, as the box's firmware does with
+# its own NIC.
+if [[ "$netboot" == true ]]; then
+    qemu_args+=(
+        -netdev "user,id=net0,restrict=on,tftp=$esp,bootfile=EFI/BOOT/BOOTX64.EFI"
+        -device "virtio-net-pci,netdev=net0,romfile="
+    )
+else
+    qemu_args+=(-drive "format=raw,file=fat:rw:$esp")
+fi
 
 # ---- Run and report ---------------------------------------------------------
 # The loader writes 0x10 (success), 0x11 (panic) or 0x12 (a CPU exception,

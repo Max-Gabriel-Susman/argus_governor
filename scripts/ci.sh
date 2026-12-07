@@ -54,7 +54,8 @@
 #      against the Goldmont model: the QEMU image must report success, with
 #      its Embassy task's 100 ms timer run out on the HPET clock and woken by
 #      the APIC timer, once more on the TSC clock, and refuse an unknown time
-#      option, and find COM3 and COM4 where QEMU's DSDT puts them; the
+#      option, and find COM3 and COM4 where QEMU's DSDT puts them, and
+#      boot over PXE from QEMU's TFTP server (cargo xtask netboot); the
 #      hardware image must reach its Embassy task and halt; the QEMU
 #      image's fault drills (#UD, #GP, #BP, a page fault at page 0 and a
 #      double fault off the end of the loader's stack), each ending in its
@@ -338,6 +339,31 @@ for expect in \
     fi
 done
 tr -d '\r' <"$log" | grep "^COM ports: "
+
+step "Netboot under TCG"
+# The QEMU image staged as a TFTP root and booted with no disk at all: OVMF's
+# PXE client gets the loader from QEMU's own DHCP and TFTP server, as the box
+# gets it from the bench's dnsmasq. The firmware's lines show it came over
+# the network, and the kernel's that the whole image works from there.
+mkdir -p "$target/netboot-root"
+cargo xtask netboot --qemu --root "$target/netboot-root" 2>&1 | tail -n 2
+log="$target/netboot.log"
+if ! scripts/qemu-run.sh --tcg --netboot "$target/netboot-root" >"$log" 2>&1; then
+    cat "$log"
+    echo "ci: the QEMU image didn't report success when netbooted" >&2
+    exit 1
+fi
+for expect in \
+    "NBP file downloaded successfully." \
+    'BdsDxe: starting Boot0001 "UEFI PXEv4 (MAC:525400123456)"' \
+    "Hello from an Embassy task, after a 100 ms timer"; do
+    if ! sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' "$log" | grep -Fq "$expect"; then
+        cat "$log"
+        echo "ci: the netboot log has no line with: $expect" >&2
+        exit 1
+    fi
+done
+sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' "$log" | grep -E "^BdsDxe: starting|NBP file"
 
 step "Fault drills under TCG"
 # The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault

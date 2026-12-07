@@ -29,6 +29,11 @@
 //! block device, and refuses a mount that isn't vfat, or that is this
 //! machine's own ESP.
 //!
+//! `netboot` stages an image as a TFTP root, for the box to PXE-boot from
+//! the bench's dnsmasq (deploy/netboot/) or for QEMU to boot from its own
+//! TFTP server (`scripts/qemu-run.sh --netboot`). It writes one file under
+//! the root it is given, and replaces it in one rename.
+//!
 //! `bundle` and `release` are the build machine's half of updates
 //! (docs/ota.md): `bundle` builds the gateway and the reaper and packs them
 //! with their `bundle.json`, and `release` signs a new targets list naming the bundles.
@@ -53,6 +58,14 @@ commands:
           scripts/linux-report.sh, onto a FAT32 stick that is already
           mounted there. It refuses anything that isn't a vfat mount, and
           never formats or writes a device
+  netboot [--qemu] [--release] [--root DIR]
+          build an image and stage it in DIR as a TFTP root for a PXE
+          boot: the hardware image (always release), or with --qemu the
+          QEMU image (debug unless --release). DIR must exist; by default
+          it is target/netboot/<image>, made if needed. For the bench's
+          dnsmasq it is /srv/governor/esp (docs/netboot.md). Only
+          EFI/BOOT/BOOTX64.EFI under DIR is written, swapped in with one
+          rename, so a box booting meanwhile gets the old file or the new
   console [--adapter NAME] [--log FILE]
           open the box's console on the USB serial adapter at 115200 8N1
           with picocom, or tio, logging to FILE (by default a new
@@ -92,7 +105,7 @@ impl Action {
 }
 
 /// Which machine an image is for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Image {
     /// QEMU: the loader's `qemu` feature is on, so runs end through
     /// isa-debug-exit.
@@ -156,6 +169,9 @@ fn main() -> ExitCode {
             return release(env::args().skip(2).collect()).unwrap_or_else(|code| code);
         }
         Some("usb") => return usb(env::args().skip(2).collect()).unwrap_or_else(|code| code),
+        Some("netboot") => {
+            return netboot(env::args().skip(2).collect()).unwrap_or_else(|code| code);
+        }
         Some("console") => {
             return console(env::args().skip(2).collect()).unwrap_or_else(|code| code);
         }
@@ -694,6 +710,124 @@ fn usb(args: Vec<String>) -> Result<ExitCode, ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+// ---- netboot -----------------------------------------------------------------
+
+/// What `netboot` was asked for.
+#[derive(Debug, PartialEq, Eq)]
+struct Netboot {
+    image: Image,
+    release: bool,
+    /// The TFTP root, or None for the default under the target directory.
+    root: Option<PathBuf>,
+}
+
+fn parse_netboot(args: &[String]) -> Result<Netboot, String> {
+    let mut qemu = false;
+    let mut release = false;
+    let mut root = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--qemu" => qemu = true,
+            "--release" => release = true,
+            "--root" if root.is_none() => {
+                let dir = args.next().ok_or("--root needs a directory")?;
+                root = Some(PathBuf::from(dir));
+            }
+            other => return Err(format!("netboot doesn't take {other}")),
+        }
+    }
+    Ok(if qemu {
+        Netboot {
+            image: Image::Qemu,
+            release,
+            root,
+        }
+    } else {
+        // The box only ever runs optimized builds, as with `usb`.
+        Netboot {
+            image: Image::Hardware,
+            release: true,
+            root,
+        }
+    })
+}
+
+/// Puts the loader from `esp` at EFI/BOOT/BOOTX64.EFI under `root` and
+/// returns its path. It is copied to a temporary name in the same directory,
+/// flushed, made readable by everyone (dnsmasq serves files as its own user)
+/// and renamed over the old file, so a TFTP read sees one file or the other,
+/// never a half-written one.
+fn stage(esp: &Path, root: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !root.is_dir() {
+        return Err(format!(
+            "{} isn't a directory. Make it first (docs/netboot.md says how)",
+            root.display()
+        ));
+    }
+    let target = root.join(LOADER_ESP_PATH);
+    let dir = target.parent().expect("the loader's path has a directory");
+    let temporary = dir.join(format!(".BOOTX64.EFI.{}", std::process::id()));
+    let result = fs::create_dir_all(dir)
+        .and_then(|()| fs::copy(esp.join(LOADER_ESP_PATH), &temporary))
+        .and_then(|_| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)))
+        .and_then(|()| fs::File::open(&temporary)?.sync_all())
+        .and_then(|()| fs::rename(&temporary, &target))
+        .and_then(|()| fs::File::open(dir)?.sync_all());
+    result.map(|()| target).map_err(|err| {
+        let _ = fs::remove_file(&temporary);
+        format!("staging {}: {err}", root.join(LOADER_ESP_PATH).display())
+    })
+}
+
+fn netboot(args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let asked = parse_netboot(&args).map_err(|reason| usage_error(&reason))?;
+    let root = match asked.root {
+        Some(root) => root,
+        None => {
+            let target_dir = env::var_os("CARGO_TARGET_DIR")
+                .map_or_else(|| workspace_root().join("target"), PathBuf::from);
+            let root = target_dir.join("netboot").join(asked.image.name());
+            fs::create_dir_all(&root).map_err(|err| {
+                eprintln!("xtask: making {}: {err}", root.display());
+                ExitCode::FAILURE
+            })?;
+            root
+        }
+    };
+    // Checked before the build too, so a typo fails at once.
+    if !root.is_dir() {
+        eprintln!(
+            "xtask: {} isn't a directory. Make it first (docs/netboot.md says how)",
+            root.display()
+        );
+        return Err(ExitCode::from(2));
+    }
+    let esp = build(asked.image, asked.release)?;
+    let staged = stage(&esp, &root).map_err(|reason| {
+        eprintln!("xtask: {reason}");
+        ExitCode::FAILURE
+    })?;
+    println!(
+        "xtask: {} image staged for netboot at {}",
+        asked.image.name(),
+        staged.display()
+    );
+    match asked.image {
+        Image::Qemu => println!(
+            "  boot it with: scripts/qemu-run.sh --netboot {}",
+            root.display()
+        ),
+        Image::Hardware => println!(
+            "  dnsmasq serves it when its tftp-root is {}",
+            root.display()
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 // ---- console -----------------------------------------------------------------
 
 /// Where udev names serial adapters by their USB identity, which stays the
@@ -964,6 +1098,91 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, ["EFI", "linux-report.sh"]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn netboot_stages_the_optimized_hardware_image_by_default() {
+        let hardware = |root: Option<&str>| Netboot {
+            image: Image::Hardware,
+            release: true,
+            root: root.map(PathBuf::from),
+        };
+        assert_eq!(parse_netboot(&[]), Ok(hardware(None)));
+        assert_eq!(parse_netboot(&words("--release")), Ok(hardware(None)));
+        assert_eq!(
+            parse_netboot(&words("--root /srv/governor/esp")),
+            Ok(hardware(Some("/srv/governor/esp")))
+        );
+        assert_eq!(
+            parse_netboot(&words("--qemu")),
+            Ok(Netboot {
+                image: Image::Qemu,
+                release: false,
+                root: None
+            })
+        );
+        assert_eq!(
+            parse_netboot(&words("--release --qemu --root here")),
+            Ok(Netboot {
+                image: Image::Qemu,
+                release: true,
+                root: Some(PathBuf::from("here"))
+            })
+        );
+    }
+
+    #[test]
+    fn netboot_refuses_what_it_doesnt_know() {
+        assert!(parse_netboot(&words("--root")).is_err());
+        assert!(parse_netboot(&words("--root a --root b")).is_err());
+        assert!(parse_netboot(&words("--tcg")).is_err());
+        assert!(parse_netboot(&words("/srv/governor/esp")).is_err());
+    }
+
+    #[test]
+    fn staging_replaces_only_the_loader_and_leaves_it_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = env::temp_dir().join(format!("xtask-netboot-{}", std::process::id()));
+        let esp = base.join("esp");
+        let root = base.join("root");
+        fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
+        fs::create_dir_all(root.join("EFI/BOOT")).unwrap();
+        fs::write(esp.join(LOADER_ESP_PATH), b"new loader").unwrap();
+        fs::set_permissions(esp.join(LOADER_ESP_PATH), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(root.join(LOADER_ESP_PATH), b"old loader").unwrap();
+        fs::write(root.join("other"), b"left alone").unwrap();
+
+        let staged = stage(&esp, &root).unwrap();
+        assert_eq!(staged, root.join(LOADER_ESP_PATH));
+        assert_eq!(fs::read(&staged).unwrap(), b"new loader");
+        let mode = fs::metadata(&staged).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+        assert_eq!(fs::read(root.join("other")).unwrap(), b"left alone");
+        let names: Vec<_> = fs::read_dir(root.join("EFI/BOOT"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["BOOTX64.EFI"], "no temporary file is left");
+
+        assert!(stage(&esp, &base.join("missing")).is_err());
+        fs::remove_dir_all(&esp).unwrap();
+        assert!(stage(&esp, &root).is_err());
+        let names: Vec<_> = fs::read_dir(root.join("EFI/BOOT"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            ["BOOTX64.EFI"],
+            "a failed copy leaves nothing behind"
+        );
+        assert_eq!(fs::read(&staged).unwrap(), b"new loader");
         fs::remove_dir_all(&base).unwrap();
     }
 

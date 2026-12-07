@@ -56,7 +56,7 @@ jobs:
             ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf sqlite3 \
             python3 python3-venv mosquitto openssl iproute2 nftables strace \
             g++ xz-utils systemd swtpm swtpm-tools tpm2-tools \
-            openssh-client openssh-server autossh
+            openssh-client openssh-server autossh dnsmasq-base
 
       # Actions are pinned to commits; each comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

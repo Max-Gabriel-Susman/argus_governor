@@ -1,0 +1,33 @@
+# The bench's netboot server on one dedicated adapter, %i: dnsmasq with
+# /etc/governor/netboot-%i.conf (deploy/netboot/dnsmasq.conf), serving DHCP
+# and TFTP there and nowhere else. netboot.sh installs and enables it
+# (docs/netboot.md).
+#
+# It starts when the adapter appears and stops when it goes, through
+# BindsTo= on the adapter's device unit and the WantedBy= below, so
+# unplugging the adapter stops dnsmasq with it.
+[Unit]
+Description=Netboot server for the governor box on %i (DHCP and TFTP)
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device
+ConditionPathExists=/etc/governor/netboot-%i.conf
+
+[Service]
+Type=simple
+# Refuses the Arty's adapter, the interface with the default route, a
+# wireless one, one with any other address, and one NetworkManager manages.
+ExecStartPre=/usr/local/lib/governor/netboot.sh check %i
+ExecStartPre=/usr/sbin/ip address replace 10.99.0.1/24 dev %i
+ExecStartPre=/usr/sbin/ip link set %i up
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/governor/netboot-%i.conf --pid-file=/run/governor-netboot-%i/dnsmasq.pid --dhcp-leasefile=/run/governor-netboot-%i/leases
+ExecStopPost=-/usr/sbin/ip address del 10.99.0.1/24 dev %i
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=governor-netboot-%i
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=sys-subsystem-net-devices-%i.device

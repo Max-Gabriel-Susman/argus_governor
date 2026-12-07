@@ -21,12 +21,26 @@
 #   5. the remote access sshd's configuration (deploy/ssh/sshd_config) passes
 #      `sshd -t`, with its files put in a directory of their own: a host key
 #      and its certificate, the user CA, the principals file and an empty
-#      revocation list, all made here.
+#      revocation list, all made here;
+#   6. the bench's netboot server (deploy/netboot/): its unit passes verify
+#      through an instance for a made-up adapter, `netboot.sh print` fills
+#      the adapter into dnsmasq's config and nothing else, dnsmasq --test
+#      takes the result, and `netboot.sh check` refuses the Arty's adapter,
+#      a name that isn't one, a missing interface, loopback and the
+#      interface with the default route. Then, with CAP_NET_ADMIN, on a veth
+#      pair made here: check passes the bare adapter, refuses it with a
+#      home-LAN address and passes it with 10.99.0.1/24; dnsmasq run with
+#      the config listens for DHCP and TFTP but not DNS, offers a UEFI x86-64
+#      PXE client an address in 10.99.0.50 to .60 and the boot file, offers a
+#      client that isn't one an address and no file, and serves the file
+#      over TFTP as its own user. Without CAP_NET_ADMIN that half says SKIP,
+#      unless DRILL_NETEM_STRICT is 1 (as in CI), when it fails, as the
+#      outage drill's netem profiles do for the same capability.
 #
 # It builds the gateway, the updater and the reaper first. It needs
 # systemd-analyze (the systemd package), which runs here without systemd
 # running, and sshd, ssh-keygen and autossh (openssh-server, openssh-client,
-# autossh), which the units name.
+# autossh), which the units name, and dnsmasq (dnsmasq-base).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -43,6 +57,7 @@ fail() {
 command -v systemd-analyze >/dev/null || fail "no systemd-analyze here: sudo apt install systemd"
 command -v ssh-keygen >/dev/null && [[ -x /usr/sbin/sshd ]] && command -v autossh >/dev/null ||
     fail "no sshd, ssh-keygen or autossh here: sudo apt install openssh-server openssh-client autossh"
+command -v dnsmasq >/dev/null || fail "no dnsmasq here: sudo apt install dnsmasq-base"
 for package in governor_gateway governor_updater governor_access; do
     cargo build --quiet -p "$package"
 done
@@ -56,8 +71,11 @@ for unit in deploy/*.service; do
         -e "s|/opt/governor/updater/governor_updater|$bin/governor_updater|" \
         -e "s|/opt/governor/deploy/|$deploy/|" "$unit" >"$units/$(basename "$unit")"
 done
+sed -e "s|/usr/local/lib/governor/netboot.sh|$deploy/netboot/netboot.sh|" \
+    deploy/netboot/governor-netboot@.service >"$units/governor-netboot@.service"
 # A template is verified through an instance of it.
 cp "$units/governor-apt-snapshot@.service" "$units/governor-apt-snapshot@20261201T000000Z.service"
+cp "$units/governor-netboot@.service" "$units/governor-netboot@enxbench0.service"
 checked=()
 for unit in "$units"/*.service; do
     [[ "$unit" == *@.service ]] || checked+=("$unit")
@@ -146,5 +164,142 @@ moved=$(grep -v '^ *#' "$ssh/sshd_config" | grep '/etc/\|/var/' || true)
 out=$(/usr/sbin/sshd -t -f "$ssh/sshd_config" 2>&1) || fail "sshd -t refused deploy/ssh/sshd_config: $out"
 [[ -z "$out" ]] || fail "sshd -t had something to say about deploy/ssh/sshd_config: $out"
 echo "deploy-check: sshd -t takes deploy/ssh/sshd_config"
+
+# The bench's netboot server.
+netboot=deploy/netboot/netboot.sh
+printed=$("$netboot" print enxbench0)
+expected=$(sed 's|@INTERFACE@|enxbench0|' deploy/netboot/dnsmasq.conf)
+[[ "$(sed -n '2,/^$/p' <<<"$printed" | sed '$d')" == "$expected" ]] ||
+    fail "netboot.sh print didn't give dnsmasq.conf with the adapter filled in: $printed"
+grep -qxF "interface=enxbench0" <<<"$printed" || fail "netboot.sh print has no interface=enxbench0"
+grep -qxF "unmanaged-devices=interface-name:enxbench0" <<<"$printed" ||
+    fail "netboot.sh print doesn't leave the adapter unmanaged: $printed"
+! grep -q '@INTERFACE@' <<<"$printed" || fail "netboot.sh print left @INTERFACE@ in: $printed"
+sed 's|@INTERFACE@|enxbench0|' deploy/netboot/dnsmasq.conf >"$work/netboot.conf"
+out=$(dnsmasq --test --conf-file="$work/netboot.conf" 2>&1) || fail "dnsmasq --test refused the netboot config: $out"
+default_dev=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+refusals=("enx00e04c685e7e|the Arty's adapter" "../etc|isn't an interface name" "eth0;reboot|isn't an interface name"
+    "enxnosuch0|there is no interface" "lo|isn't Ethernet")
+[[ -z "$default_dev" ]] || refusals+=("$default_dev|carries a default route")
+for refusal in "${refusals[@]}"; do
+    adapter=${refusal%%|*}
+    if out=$("$netboot" check "$adapter" 2>&1); then
+        fail "netboot.sh check passed $adapter: $out"
+    fi
+    grep -qF "${refusal#*|}" <<<"$out" || fail "netboot.sh check refused $adapter, but not for the reason expected: $out"
+done
+"$netboot" print enx00e04c685e7e >/dev/null 2>&1 && fail "netboot.sh print took the Arty's adapter"
+echo "deploy-check: netboot.sh fills in the adapter, dnsmasq takes the config, and check refuses ${#refusals[@]} adapters it must"
+
+# The same on a veth pair: the server's end, gvnb0, is the dedicated adapter
+# and the other end, gvnb1, is the box's NIC.
+if ! ip link add gvnb0 type veth peer name gvnb1 2>/dev/null; then
+    why="needs CAP_NET_ADMIN to make a veth pair (run it as root, or in a container with --cap-add=NET_ADMIN)"
+    [[ "${DRILL_NETEM_STRICT:-0}" != 1 ]] || fail "the netboot server's run $why, and DRILL_NETEM_STRICT is 1"
+    echo "deploy-check: SKIP the netboot server's run: it $why"
+else
+    trap 'ip link del gvnb0 2>/dev/null || true; [[ -z "${dnsmasq_pid:-}" ]] || kill "$dnsmasq_pid" 2>/dev/null || true; rm -rf "$units" "$work"' EXIT
+    ip link set gvnb1 up
+    "$netboot" check gvnb0 >/dev/null || fail "netboot.sh check refused a bare adapter"
+    ip address add 192.168.1.23/24 dev gvnb0
+    out=$("$netboot" check gvnb0 2>&1) && fail "netboot.sh check passed an adapter with a home-LAN address"
+    grep -qF "192.168.1.23/24" <<<"$out" || fail "netboot.sh check refused the home-LAN address, but said: $out"
+    ip address flush dev gvnb0
+    ip address replace 10.99.0.1/24 dev gvnb0
+    ip link set gvnb0 up
+    "$netboot" check gvnb0 >/dev/null || fail "netboot.sh check refused the adapter with 10.99.0.1/24"
+
+    root="$work/tftp"
+    mkdir -p "$root/EFI/BOOT"
+    chmod 755 "$work" "$root" "$root/EFI" "$root/EFI/BOOT"
+    head -c 100000 /dev/urandom >"$root/EFI/BOOT/BOOTX64.EFI"
+    chmod 644 "$root/EFI/BOOT/BOOTX64.EFI"
+    sed -e 's|@INTERFACE@|gvnb0|' -e "s|^tftp-root=.*|tftp-root=$root|" deploy/netboot/dnsmasq.conf >"$work/gvnb0.conf"
+    dnsmasq --keep-in-foreground --conf-file="$work/gvnb0.conf" --pid-file="$work/dnsmasq.pid" \
+        --dhcp-leasefile="$work/leases" --log-facility="$work/dnsmasq.log" &
+    dnsmasq_pid=$!
+    for _ in $(seq 50); do ss -lnu | grep -q ':69 ' && break; sleep 0.1; done
+    listening=$(ss -lnup | grep '"dnsmasq"' || true)
+    grep -qE '0\.0\.0\.0%gvnb0:67 |0\.0\.0\.0:67 ' <<<"$listening" || fail "dnsmasq doesn't listen for DHCP: $listening"
+    grep -qF '10.99.0.1:69 ' <<<"$listening" || fail "dnsmasq doesn't listen for TFTP on 10.99.0.1 alone: $listening"
+    ! grep -qE ':53 ' <<<"$listening" || fail "dnsmasq listens for DNS, which port=0 turns off: $listening"
+    python3 -I - "$root/EFI/BOOT/BOOTX64.EFI" <<'PY' || fail "the netboot server's DHCP or TFTP answers were wrong: $(cat "$work/dnsmasq.log")"
+import socket, struct, sys, os
+
+# A DHCP client sends from 0.0.0.0 before it has an address, so these go
+# out as whole frames on the client's end of the pair, as a PXE ROM's do.
+def checksum(header):
+    total = sum(struct.unpack(f"!{len(header) // 2}H", header))
+    while total > 0xFFFF:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+def discover(arch):
+    xid = os.urandom(4)
+    with open("/sys/class/net/gvnb1/address") as f:
+        mac = bytes.fromhex(f.read().strip().replace(":", ""))
+    dhcp = struct.pack("!BBBB4sHH4s4s4s4s16s64s128s", 1, 1, 6, 0, xid, 0, 0x8000,
+                       bytes(4), bytes(4), bytes(4), bytes(4), mac.ljust(16, b"\0"), bytes(64), bytes(128))
+    dhcp += b"\x63\x82\x53\x63" + bytes([53, 1, 1])
+    if arch is not None:
+        dhcp += bytes([93, 2]) + struct.pack("!H", arch)
+    dhcp += bytes([255])
+    udp = struct.pack("!HHHH", 68, 67, 8 + len(dhcp), 0) + dhcp
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0,
+                     bytes(4), b"\xff\xff\xff\xff")
+    ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
+    frame = b"\xff" * 6 + mac + b"\x08\x00" + ip + udp
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+    sock.bind(("gvnb1", 0))
+    sock.settimeout(5)
+    sock.send(frame)
+    while True:
+        reply = sock.recv(2048)[14:]
+        ihl = (reply[0] & 0x0F) * 4
+        if reply[9] != 17 or struct.unpack("!H", reply[ihl + 2:ihl + 4])[0] != 68:
+            continue
+        reply = reply[ihl + 8:]
+        if reply[0] == 2 and reply[4:8] == xid:
+            sock.close()
+            yiaddr = socket.inet_ntoa(reply[16:20])
+            siaddr = socket.inet_ntoa(reply[20:24])
+            file = reply[108:236].rstrip(b"\0").decode()
+            return yiaddr, siaddr, file
+
+def in_range(address):
+    parts = address.split(".")
+    return parts[:3] == ["10", "99", "0"] and 50 <= int(parts[3]) <= 60
+
+for arch in (7, 9):
+    yiaddr, siaddr, file = discover(arch)
+    assert in_range(yiaddr), f"client-arch {arch} was offered {yiaddr}"
+    assert file == "EFI/BOOT/BOOTX64.EFI", f"client-arch {arch} was offered the file {file!r}"
+    assert siaddr == "10.99.0.1", f"client-arch {arch} was sent to {siaddr} for the file"
+for arch in (None, 0):
+    yiaddr, siaddr, file = discover(arch)
+    assert in_range(yiaddr), f"a client with arch {arch} was offered {yiaddr}"
+    assert file == "", f"a client with arch {arch} was offered the file {file!r}"
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(5)
+sock.sendto(b"\0\x01EFI/BOOT/BOOTX64.EFI\0octet\0", ("10.99.0.1", 69))
+got = b""
+while True:
+    data, peer = sock.recvfrom(1024)
+    opcode, block = struct.unpack("!HH", data[:4])
+    assert opcode == 3, f"TFTP answered {data[:64]!r}"
+    got += data[4:]
+    sock.sendto(struct.pack("!HH", 4, block), peer)
+    if len(data) < 516:
+        break
+with open(sys.argv[1], "rb") as f:
+    assert got == f.read(), f"TFTP served {len(got)} bytes that aren't the file"
+print("deploy-check: dnsmasq offers 10.99.0.x and the boot file to UEFI x86-64 clients, no file to others, and serves it over TFTP")
+PY
+    kill "$dnsmasq_pid"
+    wait "$dnsmasq_pid" || true
+    dnsmasq_pid=
+    ip link del gvnb0
+fi
 
 echo "deploy-check: PASS"
