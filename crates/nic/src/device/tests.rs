@@ -454,6 +454,31 @@ fn a_plain_frame_in_a_former_context_slot_is_one_descriptor() {
 }
 
 #[test]
+fn launch_room_means_two_descriptors_free() {
+    let (mut nic, device) = up(true);
+    device.0.borrow_mut().hold_tx = true;
+    let mut cx = noop();
+    // One slot always stays empty, so TX_COUNT - 3 frames leave two free.
+    for _ in 0..TX_COUNT - 3 {
+        nic.transmit_with(60, false, |_| ()).unwrap();
+    }
+    let waiting = nic.check(&mut cx);
+    assert!(waiting.room && waiting.launch_room);
+    nic.transmit_with(60, false, |_| ()).unwrap();
+    let waiting = nic.check(&mut cx);
+    assert!(waiting.room);
+    assert!(
+        !waiting.launch_room,
+        "one free descriptor can't take a launch"
+    );
+    device.0.borrow_mut().now_ns = 1_000_000_000;
+    assert_eq!(
+        nic.transmit_at(60, 1_100_000_000, |_| ()),
+        Err(SendProblem::Full)
+    );
+}
+
+#[test]
 fn launches_too_soon_or_too_far_are_refused() {
     let (mut nic, device) = up(true);
     device.0.borrow_mut().now_ns = 1_000_000_000;

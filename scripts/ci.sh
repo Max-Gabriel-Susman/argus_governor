@@ -97,7 +97,8 @@
 #      and the network driver (scripts/nic-check.sh) on two of QEMU's igb
 #      devices: both ports found on PCI Express and brought up with MSI,
 #      frames echoed in order, PTP Syncs answered with receive and
-#      transmit timestamps, and each port's counts on COM1. It needs QEMU
+#      transmit timestamps, launches refused for want of LaunchTime, and
+#      each port's counts on COM1. It needs QEMU
 #      8.0 or later; with an older one it says SKIP and passes, unless
 #      NIC_CHECK_STRICT is 1, as in the workflow's ubuntu:24.04 job, which
 #      runs only this check;

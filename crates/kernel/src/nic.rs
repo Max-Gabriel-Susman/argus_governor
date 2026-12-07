@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use core::task::Poll;
 
 use embassy_time::{Instant, Timer};
-use governor_nic::reflector::{self, Seen};
+use governor_nic::reflector::{self, LaunchPlan, Refusal, Seen};
 use governor_nic::{Clock, Memory, Model, Nic, Registers, Unsupported, Variant, WakerSlot};
 use governor_platform::idt::{self, Frame};
 use governor_platform::pci::{self, Bdf, Config, Kind};
@@ -183,6 +183,7 @@ struct Stats {
     link: AtomicU16,
     echoed: AtomicU32,
     synced: AtomicU32,
+    launched: AtomicU32,
     dropped: AtomicU32,
     stopped: AtomicBool,
 }
@@ -192,6 +193,7 @@ static STATS: [Stats; MAX_PORTS] = [const {
         link: AtomicU16::new(0),
         echoed: AtomicU32::new(0),
         synced: AtomicU32::new(0),
+        launched: AtomicU32::new(0),
         dropped: AtomicU32::new(0),
         stopped: AtomicBool::new(false),
     }
@@ -209,6 +211,18 @@ pub fn done() -> bool {
 async fn room(port: &mut Port) {
     poll_fn(|cx| {
         if port.check(cx).room {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Waits for room for a launched frame and its context descriptor.
+async fn launch_room(port: &mut Port) {
+    poll_fn(|cx| {
+        if port.check(cx).launch_room {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -292,6 +306,45 @@ pub async fn reflect(mut port: Port, index: usize) {
                     }
                     sequence = sequence.wrapping_add(1);
                 }
+                Seen::Launch {
+                    count,
+                    interval_us,
+                    from,
+                } => {
+                    let plan = if port.variant().launch_time() {
+                        LaunchPlan::new(port.now_ns(), count, interval_us)
+                    } else {
+                        Err(Refusal::NoLaunchTime)
+                    };
+                    let refused = match plan {
+                        Err(why) => Some(why),
+                        Ok(plan) => {
+                            let mut late = None;
+                            for k in 0..plan.count {
+                                launch_room(&mut port).await;
+                                let at = plan.at(k);
+                                match port.transmit_at(reflector::LAUNCHED_LENGTH, at, |out| {
+                                    reflector::write_launched(out, from, mac, k, at)
+                                }) {
+                                    Ok(()) => {
+                                        stats.launched.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(_) => {
+                                        late = Some(Refusal::Late);
+                                        break;
+                                    }
+                                }
+                            }
+                            late
+                        }
+                    };
+                    if let Some(why) = refused {
+                        room(&mut port).await;
+                        let _ = port.transmit_with(reflector::REFUSED_LENGTH, false, |out| {
+                            reflector::write_refusal(out, from, mac, why)
+                        });
+                    }
+                }
                 Seen::Stop => {
                     stats.dropped.store(port.dropped(), Ordering::Relaxed);
                     stats.stopped.store(true, Ordering::Release);
@@ -326,10 +379,11 @@ pub async fn report(mut com1: Uart16550<PortIo>, count: usize) {
                 said[index] = true;
                 let _ = writeln!(
                     SerialWriter(&mut com1),
-                    "Port {index} stopped: echoed {} frames, answered {} PTP Syncs with both timestamps, dropped {}",
+                    "Port {index} stopped: echoed {} frames, answered {} PTP Syncs with both timestamps, dropped {}, launched {}",
                     stats.echoed.load(Ordering::Relaxed),
                     stats.synced.load(Ordering::Relaxed),
                     stats.dropped.load(Ordering::Relaxed),
+                    stats.launched.load(Ordering::Relaxed),
                 );
             }
         }

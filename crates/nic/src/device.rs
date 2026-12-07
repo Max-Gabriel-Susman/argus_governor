@@ -141,6 +141,8 @@ pub struct Waiting {
     pub frame: bool,
     /// A frame can be sent.
     pub room: bool,
+    /// A launched frame, which takes two descriptors, can be sent.
+    pub launch_room: bool,
     /// The link is up.
     pub link: bool,
 }
@@ -528,6 +530,7 @@ impl<R: Registers, V: Variant> Nic<R, V> {
         Waiting {
             frame: self.rx.ready(),
             room: self.tx.ring.free() >= 1,
+            launch_room: self.tx.ring.free() >= 2,
             link: self.link_up(),
         }
     }

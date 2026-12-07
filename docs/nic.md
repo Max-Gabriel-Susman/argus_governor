@@ -109,7 +109,11 @@ and runs a task per port that answers (`reflector.rs`):
 - a PTP Sync (IEEE 1588, version 2, over Ethernet) to PTP's address, which
   the port timestamps as it arrives: a report to the sender with the Sync's
   sequence number and arrival time, then a two-step Sync of the port's own,
-  timestamped as it leaves, then that Sync's Follow_Up carrying the time.
+  timestamped as it leaves, then that Sync's Follow_Up carrying the time;
+- one whose payload starts `lnch`, with a count and an interval: that many
+  frames launched that far apart by LaunchTime, each carrying the SYSTIM
+  time it was set to leave at (below), or, from a part without LaunchTime
+  or for a request outside the limits, a refusal saying why.
 
 The node doesn't run while the check does. Once both ports have stopped, the
 run ends with the loader's success code.
@@ -126,8 +130,11 @@ TCP stream to `scripts/nic-check.py`. For each port the script checks:
   Follow_Up; arrival and departure times both rising, each departure later
   than its arrival, the Syncs' sequence numbers counting up, and the port's
   clock running between half and twice as fast as the host's;
+- a request for 10 frames launched 20 ms apart, which QEMU's `igb`, having
+  no LaunchTime, must refuse, saying so;
 - after the stop frame, COM1's count of 100 frames echoed, 5 Syncs answered
-  with both timestamps and none dropped, and the run's success.
+  with both timestamps, none dropped and none launched, and the run's
+  success.
 
 QEMU has had `igb` since 8.0. Ubuntu 22.04's QEMU is 6.2, so in the main CI
 job the check says SKIP, and the workflow runs it in a job of its own, in an
@@ -168,9 +175,23 @@ than half a second, which the field could take for one in the past; both
 rules are ours, with property tests on the field. The 82576 refuses every
 launch.
 
-QEMU's `igb` has no LaunchTime, so this has only run against the simulated
-device. It is the start of a TSN-style demo (a frame leaving at a set time,
-measured on the wire), which waits for the box.
+The port check asks for launches with its `lnch` frame: up to 10, from 1 to
+40 ms apart. The first is set 10 ms ahead of SYSTIM, rounded up to a whole
+millisecond, and the rest an interval apart, so the last is at most 370 ms
+ahead, inside the half second; a property test holds every plan the limits
+allow to the driver's rules. All of them go into the ring at once, two
+descriptors each, and each launched frame carries its launch time. Over a
+cable, `scripts/nic-check.py --interface` checks that the frames come back
+in order with launch times exactly the interval apart, and that they arrive
+the interval apart within this machine's own timing (1 ms either way).
+Frames sent as soon as they were queued would arrive microseconds apart, so
+that tells a launch from a send; how close to the nanosecond the I210 is
+takes a second timestamping port or a scope (hardware check 4).
+
+QEMU's `igb` has no LaunchTime, so in QEMU the check sees only the refusal,
+and the launches have run only against the simulated device. This is the
+start of a TSN-style demo (a frame leaving at a set time, measured on the
+wire), which waits for the box.
 
 ## The KVM option
 
@@ -227,15 +248,19 @@ These need the box, and are in the checkoff list with commands:
 2. The same check over a cable: `sudo scripts/nic-check.py --interface
    IFACE` on the workstation sends the frames through a raw socket on
    IFACE, cabled to one of the box's ports, learns the port's station
-   address from its first report, and checks the Syncs, the echoes and,
-   after the stop frame, nothing more: COM1 is the box's, read on the
-   console. This mode has run here against QEMU's `igb` on a tap device,
-   not over a cable.
-3. Timestamps against a second clock: the workstation's own I210 or an
-   82576 running `ptp4l` as a master, and the port check's reports compared
-   with it.
-4. LaunchTime on the wire: frames launched at set times, seen on a scope or
-   timestamped by a second port, against what was asked.
+   address from its first report, and checks the Syncs, the echoes and the
+   launches; after the stop frame it checks nothing more, since COM1 is the
+   box's, read on the console. This mode has run here against QEMU's `igb`
+   on a tap device, with `--no-launch-time`, not over a cable.
+3. Timestamps against a second clock: check 2's Syncs and the port's
+   Follow_Ups captured by the workstation's own port with hardware
+   timestamps (`ethtool -T` lists them), so the box's arrival and departure
+   times can be set against the workstation's clock, and the two clocks'
+   rate read from them rather than from the host's software clock.
+4. LaunchTime on the wire: check 2's launches, with their arrivals
+   timestamped by the workstation's own port if it can (`ethtool -T`
+   lists hardware receive), or seen on a scope, against the launch times
+   the frames carry.
 5. VFIO in the KVM option: the group check above, then the guest finding the
    I210 behind its root port.
 

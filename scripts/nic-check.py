@@ -3,13 +3,15 @@
 streams, and the kernel's port check on COM1 (docs/nic.md).
 
     nic-check.py <esp dir>
-    sudo nic-check.py --interface IFACE
+    sudo nic-check.py --interface IFACE [--no-launch-time]
 
 With --interface it checks a real port instead, the box's, over a cable from
-IFACE through a raw socket (so it needs root, or CAP_NET_RAW): steps 3, 2
-and 4 below, in that order, since the port's station address is learned
-from its first report. COM1 is the box's, so it isn't read; the port's last
-line there should count 100 frames echoed and 5 Syncs answered.
+IFACE through a raw socket (so it needs root, or CAP_NET_RAW): steps 3, 2,
+4 and 5 below, in that order, since the port's station address is learned
+from its first report. Step 4 then expects the I210's launches, unless
+--no-launch-time says the port is an 82576 or QEMU's igb. COM1 is the
+box's, so it isn't read; the port's last line there should count 100
+frames echoed, 5 Syncs answered and 10 frames launched.
 
 It listens on two localhost TCP ports, starts the QEMU image under TCG with
 two igb devices whose networks connect to them, and then, for each port:
@@ -23,7 +25,13 @@ two igb devices whose networks connect to them, and then, for each port:
      Follow_Up with that Sync's departure time. Arrival times and departure
      times both rise, each departure is after its arrival, and the guest's
      clock runs at between half and twice the host's;
-  4. sends the stop frame and checks the port's last line on COM1;
+  4. asks for 10 frames launched 20 ms apart. QEMU's igb has no
+     LaunchTime, so in QEMU the port must refuse, saying so. Over a cable
+     to an I210, the 10 frames must come back in order, each carrying its
+     launch time, those times exactly 20 ms apart, and their arrivals here
+     20 ms apart within this machine's own timing (1 ms either way), which
+     frames sent as soon as they were queued would be nowhere near;
+  5. sends the stop frame and checks the port's last line on COM1;
 
 and that the run ends with the loader's success code.
 
@@ -53,6 +61,10 @@ WINDOW = 8
 SYNCS = 5
 SYNC_GAP_S = 0.2
 WAIT_S = 20.0
+LAUNCHES = 10
+LAUNCH_INTERVAL_US = 20_000
+LAUNCH_SLACK_NS = 1_000_000
+NO_LAUNCH_TIME = 1
 
 
 def mac(text):
@@ -146,7 +158,8 @@ class Wire:
         try:
             while True:
                 (length,) = struct.unpack(">I", self._exact(4))
-                self.frames.put(self._exact(length))
+                frame = self._exact(length)
+                self.frames.put((frame, time.monotonic_ns()))
         except (EOFError, OSError):
             self.frames.put(None)
 
@@ -156,20 +169,25 @@ class Wire:
     def next(self, want, what, timeout=WAIT_S):
         """The next frame `want` accepts, leaving out the ones it doesn't
         (the guest sends nothing else, but a check shouldn't hang on it)."""
+        return self.next_timed(want, what, timeout)[0]
+
+    def next_timed(self, want, what, timeout=WAIT_S):
+        """As next(), with when the frame arrived here, in monotonic ns."""
         deadline = time.monotonic() + timeout
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise Fail(f"port {self.index}: no {what} within {timeout:.0f} s")
             try:
-                frame = self.frames.get(timeout=left)
+                item = self.frames.get(timeout=left)
             except queue.Empty:
                 continue
-            if frame is None:
+            if item is None:
                 raise Fail(f"port {self.index}: the network closed while waiting for {what}")
+            frame, arrived = item
             got = want(frame)
             if got is not None:
-                return got
+                return got, arrived
 
 
 class RawWire(Wire):
@@ -197,7 +215,7 @@ class RawWire(Wire):
                     continue
                 if frame[6:12] == self.ours:
                     continue
-                self.frames.put(frame)
+                self.frames.put((frame, time.monotonic_ns()))
         except OSError:
             self.frames.put(None)
 
@@ -328,11 +346,56 @@ def ptp_check(wire):
           f"its clock ran at {rate:.2f} times the host's")
 
 
+def launch_check(wire, launch_time):
+    """Step 4: launches from an I210, or a refusal from a part without
+    LaunchTime."""
+    i = wire.index
+    request = (wire.theirs + wire.ours + struct.pack(">H", ETHERTYPE) + b"lnch"
+               + struct.pack(">BI", LAUNCHES, LAUNCH_INTERVAL_US))
+    request += bytes(max(0, 60 - len(request)))
+
+    def answer(frame):
+        if frame[12:14] != struct.pack(">H", ETHERTYPE) or frame[0:6] != wire.ours:
+            return None
+        if frame[14:18] == b"lnno":
+            return ("refused", frame[18])
+        if frame[14:18] == b"lnat":
+            return ("launched", frame[18], struct.unpack(">Q", frame[19:27])[0])
+        return None
+
+    wire.send(request)
+    if not launch_time:
+        got = wire.next(answer, "the answer to a launch request")
+        if got != ("refused", NO_LAUNCH_TIME):
+            raise Fail(f"port {i}: a part without LaunchTime answered a launch request with {got}, "
+                       f"not a refusal saying it has none")
+        print(f"nic-check: port {i}: refused launches, having no LaunchTime")
+        return
+    launched = []
+    for n in range(LAUNCHES):
+        got, arrived = wire.next_timed(answer, f"launched frame {n}")
+        if got[0] == "refused":
+            raise Fail(f"port {i}: launches refused with reason {got[1]}")
+        if got[1] != n:
+            raise Fail(f"port {i}: launched frame {got[1]} came where {n} should")
+        launched.append((got[2], arrived))
+    interval_ns = LAUNCH_INTERVAL_US * 1000
+    for (at_a, seen_a), (at_b, seen_b) in zip(launched, launched[1:]):
+        if at_b - at_a != interval_ns:
+            raise Fail(f"port {i}: launches set {at_b - at_a} ns apart, not {interval_ns}")
+        if abs((seen_b - seen_a) - interval_ns) > LAUNCH_SLACK_NS:
+            raise Fail(f"port {i}: launched frames arrived {seen_b - seen_a} ns apart, "
+                       f"not {interval_ns} within {LAUNCH_SLACK_NS}")
+    gaps = [b[1] - a[1] for a, b in zip(launched, launched[1:])]
+    print(f"nic-check: port {i}: {LAUNCHES} frames launched {LAUNCH_INTERVAL_US // 1000} ms apart; "
+          f"arrival gaps here from {min(gaps)} to {max(gaps)} ns")
+
+
 def stop_frame(wire):
     return wire.theirs + wire.ours + struct.pack(">H", ETHERTYPE) + b"stop" + bytes(42)
 
 
-def over_cable(interface):
+def over_cable(interface, launch_time):
     try:
         wire = RawWire(interface)
     except (OSError, PermissionError) as problem:
@@ -341,20 +404,26 @@ def over_cable(interface):
     try:
         ptp_check(wire)
         echo_check(wire)
+        launch_check(wire, launch_time)
         wire.send(stop_frame(wire))
     except Fail as problem:
         print(f"nic-check: FAIL: {problem}", file=sys.stderr)
         return 1
+    launched = LAUNCHES if launch_time else 0
     print("nic-check: PASS over the cable; COM1's last line for the port should count "
-          f"{ECHOES} frames echoed and {SYNCS} Syncs answered")
+          f"{ECHOES} frames echoed, {SYNCS} Syncs answered and {launched} launched")
     return 0
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--interface":
-        return over_cable(sys.argv[2])
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--interface":
+        if len(sys.argv) == 4 and sys.argv[3] != "--no-launch-time":
+            print(f"nic-check: {sys.argv[3]}: the only option after the interface is --no-launch-time",
+                  file=sys.stderr)
+            return 2
+        return over_cable(sys.argv[2], launch_time=len(sys.argv) == 3)
     if len(sys.argv) != 2 or sys.argv[1].startswith("--"):
-        print("usage: nic-check.py <esp dir> | --interface IFACE", file=sys.stderr)
+        print("usage: nic-check.py <esp dir> | --interface IFACE [--no-launch-time]", file=sys.stderr)
         return 2
     esp = sys.argv[1]
     here = os.path.dirname(os.path.abspath(__file__))
@@ -398,15 +467,16 @@ def main():
         for wire in wires:
             echo_check(wire)
             ptp_check(wire)
+            launch_check(wire, launch_time=False)
         for wire in wires:
             i = wire.index
             wire.send(stop_frame(wire))
             m = com1.wait(
-                rf"^Port {i} stopped: echoed (\d+) frames, answered (\d+) PTP Syncs with both timestamps, dropped (\d+)",
+                rf"^Port {i} stopped: echoed (\d+) frames, answered (\d+) PTP Syncs with both timestamps, dropped (\d+), launched (\d+)",
                 f"port {i} stopped")
             counts = tuple(int(g) for g in m.groups())
-            if counts != (ECHOES, SYNCS, 0):
-                raise Fail(f"port {i}'s last line counts {counts}, not ({ECHOES}, {SYNCS}, 0)")
+            if counts != (ECHOES, SYNCS, 0, 0):
+                raise Fail(f"port {i}'s last line counts {counts}, not ({ECHOES}, {SYNCS}, 0, 0)")
         status = qemu.wait(timeout=WAIT_S * 3)
         if status != 0:
             raise Fail(f"qemu-run.sh ended with status {status}")
