@@ -1,6 +1,6 @@
 # Failure modes
 
-What can go wrong between the site and the primary host, how the gateway notices, what it does, and what shows it works. "Drill" means `scripts/outage-drill.sh`; tests are named with their crate.
+What can go wrong at the site and between it and the primary host, how the gateway or the node notices, what it does, and what shows it works. "Drill" means `scripts/outage-drill.sh`; tests are named with their crate.
 
 Everything here protects the site's two promises:
 

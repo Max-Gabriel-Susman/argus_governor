@@ -54,7 +54,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Model predictive dispatch | The stand-in host planning each site's real power over a horizon of steps, each lease one step's validity window and the site's own clamps the plan's constraints | Built, checked in CI's container, not run against the node in QEMU or on the box: `governor_upstream --dispatch mpc` ([below](#model-predictive-dispatch)), a quadratic program solved by ADMM with the node's own limits as its constraints, unit and property tests, a closed loop against the core's leases and dispatch, and `scripts/mpc-check.sh`, the host leasing the gateway over JSON lines. The core's lease and clamp logic also runs in the battery simulator, through Python bindings (`crates/core-py`), so the simulated node there and the node share one implementation ([below](#the-core-in-python)) |
 | DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Built, checked in CI's container, not run against a real master or on the box: `governor_dnp3` ([docs/dnp3.md](docs/dnp3.md)), written by hand from public descriptions of IEEE 1815 since the dependency policy bans the `dnp3` crate, `no_std` with no I/O and property-tested; the gateway's `--uplink dnp3` over TCP, dialing out or on a loopback listener, or a serial port; and `scripts/dnp3-check.sh` in `scripts/ci.sh`, against opendnp3's master over all three. Telemetry only: no lease comes over DNP3, so the node holds the battery at 0 W |
 
-Next: the node on the box: COM2's RS-485 check, RTU's timing on the real lines and the watchdog's reset through JWD1. Then milestone 6, the node's updates.
+Next: the node on the box. Everything above that says "not run on the box" has its hardware check written out, and the order is RS-485 on COM2 and RTU's timing on the real lines, the watchdog's reset through JWD1, the PXE boot and the node's updates, Secure Boot after the BIOS 2.0 update, the TPM's quote, and then the I210s and the field network on real cables.
 
 ## Target hardware
 
@@ -648,7 +648,7 @@ CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container,
 
 ## State machines
 
-Each is written out as a table: the built ones beside the code they describe, and checked against it, and the planned ones in their specifications, for the code to follow:
+Each is written out as a table beside the code it describes, and checked against it:
 
 - [The lease](#the-leases-states): `NeverHeld`, `Valid` and `Lapsed`, in `governor_core::lease`.
 - [The link to the primary host](#the-links-states): connecting, sending the birth, streaming and backing off, in `governor_core::link`, with no I/O, so the node can run it too. The gateway's JSON-lines link (`crates/gateway/src/link.rs`) runs it whole, and its Sparkplug uplink for when to connect, send and report health, with the Sparkplug session deciding the birth.
@@ -1599,11 +1599,11 @@ The firmware started its built-in UEFI shell instead of the stick. Type `map -r`
 
 ## Later
 
-[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7. The boot work before them is built (the [Status](#status) table's rows from "Boot before milestone 5" to "Netboot"), and so is milestone 5, the node's control. What's left, in short:
+[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7 as built. All three, and the boot work before them, are built and checked in QEMU, and none has run on the box. What's left:
 
-- Milestone 5, built and checked in QEMU: its runs on the box (RS-485 on COM2, RTU's timing on real wires, and the Super I/O's watchdog through JWD1).
-- Milestone 6: a signature on the kernel with A/B fallback, the node's updates over netboot, Secure Boot with keys of our own, and the TPM's measurements.
-- Milestone 7: the I210 driver is built and checked against QEMU's `igb` device ([docs/nic.md](docs/nic.md)); its runs on the box, and embassy-net and Modbus TCP from the node over it, are left.
+- The hardware checks: each milestone's runs on the box, listed in the roadmap with links to the documents that give their steps.
+- The gateway's link to the node on the first I210 instead of COM3 ([docs/nic.md](docs/nic.md#what-comes-next)).
+- IEEE 1588 and LaunchTime on the field network, which the driver offers and the field doesn't use yet.
 - The TPM, an SLB9665 TPM 2.0, only with ECC keys: its firmware has the ROCA flaw in RSA key generation.
 
 ## Provenance
