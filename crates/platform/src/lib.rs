@@ -10,6 +10,10 @@
 
 pub mod acpi;
 pub mod cpuid;
+pub mod fault;
+pub mod fw_cfg;
+pub mod gdt;
+pub mod idt;
 pub mod inventory;
 pub mod pci;
 pub mod phys;

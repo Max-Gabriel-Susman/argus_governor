@@ -2,8 +2,8 @@
 //!
 //! The run script adds QEMU's isa-debug-exit device at I/O port 0xF4. When the
 //! guest writes `value` there, QEMU exits with status `(value << 1) | 1`, so
-//! the two codes below become exit statuses 33 and 35. The script turns 33
-//! into 0 and everything else into a failure.
+//! the three codes below become exit statuses 33, 35 and 37. The script
+//! turns 33 into 0 and everything else into a failure.
 //!
 //! Built only with the `qemu` feature. The real box has no such device, so
 //! the hardware image halts instead.
@@ -21,6 +21,9 @@ pub enum ExitCode {
     Success = 0x10,
     /// QEMU exits with 35.
     Failure = 0x11,
+    /// QEMU exits with 37: the guest took a CPU exception, or an interrupt
+    /// nothing handles.
+    Fault = 0x12,
 }
 
 /// Ends the QEMU run with `code`.
@@ -32,4 +35,11 @@ pub fn exit(code: ExitCode) {
     // xtask turns on only for QEMU, where the run script puts isa-debug-exit
     // on this port.
     unsafe { port::outl(ISA_DEBUG_EXIT, code as u32) };
+}
+
+/// What a fault does in the QEMU image, after its line: the fault's exit
+/// code, or, without isa-debug-exit, a halt.
+pub fn fault_exit() -> ! {
+    exit(ExitCode::Fault);
+    governor_platform::fault::halt()
 }

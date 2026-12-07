@@ -1,7 +1,8 @@
 //! x86 I/O port access.
 //!
-//! Port I/O is how a PC reaches its legacy devices: COM1 at 0x3F8 and QEMU's
-//! isa-debug-exit at 0xF4. Each function is one `in` or `out` instruction.
+//! Port I/O is how a PC reaches its legacy devices: COM1 at 0x3F8, QEMU's
+//! isa-debug-exit at 0xF4 and its fw_cfg at 0x510. Each function is one
+//! `in` or `out` instruction.
 
 use core::arch::asm;
 
@@ -30,6 +31,18 @@ pub unsafe fn outb(port: u16, value: u8) {
     // SAFETY: the caller owns the device; `out` touches no memory.
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Writes 16 bits to `port`.
+///
+/// # Safety
+///
+/// As for [`outb`].
+pub unsafe fn outw(port: u16, value: u16) {
+    // SAFETY: the caller owns the device; `out` touches no memory.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
     }
 }
 

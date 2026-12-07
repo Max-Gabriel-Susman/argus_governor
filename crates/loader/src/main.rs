@@ -6,6 +6,8 @@
 //! directly, and end the QEMU run through isa-debug-exit.
 //! Milestone 3: hand COM1 to an Embassy task on a raw executor, which greets
 //! once more before the run ends.
+//! Before milestone 5: right after ExitBootServices, load our own GDT, TSS
+//! and IDT, so a fault prints its vector, error code, RIP and CR2 on COM1.
 //! Hardware inventory: before the Embassy task, print what CPUID, the memory
 //! map, the ACPI tables, the legacy COM ports and a PCI scan say about the
 //! machine, to compare QEMU with the box.
@@ -17,6 +19,8 @@
 #![no_main]
 
 mod boot_info;
+#[cfg(feature = "qemu")]
+mod drill;
 mod executor;
 mod firmware_serial;
 mod halt;
@@ -29,10 +33,10 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use governor_platform::cpuid::{CpuInfo, ThisCpu};
-use governor_platform::inventory;
 use governor_platform::phys::IdentityMapped;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
+use governor_platform::{gdt, idt, inventory};
 use governor_proto::BootInfo;
 use uefi::prelude::*;
 
@@ -73,6 +77,18 @@ fn main() -> Status {
     // SAFETY: clearing IF only blocks maskable interrupts.
     unsafe { asm!("cli", options(nomem, nostack)) };
 
+    // Our own GDT, TSS and IDT, in the loader's image, before anything can
+    // fault. From here a fault prints its line on COM1 and ends the run: in
+    // the QEMU image with the fault's own exit code, on the box by halting.
+    //
+    // SAFETY: once, on the boot CPU, with interrupts masked, the GDT first.
+    unsafe {
+        gdt::load();
+        idt::load();
+    }
+    #[cfg(feature = "qemu")]
+    governor_platform::fault::on_fault(qemu::fault_exit);
+
     // 4. COM1, driven directly: a 16550 at I/O port 0x3F8, 115200 8N1.
     //    Uart16550::new programs every register it relies on, so the state the
     //    firmware's serial console redirection left behind doesn't matter.
@@ -86,6 +102,16 @@ fn main() -> Status {
         SerialWriter(&mut com1),
         "Hello from bare metal: boot services exited"
     );
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Our own GDT, TSS and IDT are loaded, with double faults on their own stack"
+    );
+
+    // A fault drill, if the QEMU run asked for one.
+    #[cfg(feature = "qemu")]
+    if let Some(fault) = drill::requested("loader") {
+        fault.raise();
+    }
 
     // 5. The hardware inventory, for comparing QEMU with the box line by line.
     let info = BootInfo {

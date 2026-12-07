@@ -8,8 +8,8 @@
 #   2. lints, with warnings as errors (clippy): the host crates and their
 #      tests, with every feature and the MQTT client without its I/O
 #      features too, the loader for UEFI with and without its qemu feature,
-#      and the kernel, the core, the decoder input's filter and the Modbus
-#      codec for bare metal;
+#      and the kernel, the platform crate, the core, the decoder input's
+#      filter and the Modbus codec for bare metal;
 #   3. the tests, on the host, with every feature: unit tests, the property
 #      tests for the core, the gateway's store and its register maps'
 #      scaling, the stand-in host's setpoint stepping, the decoder input's
@@ -52,9 +52,11 @@
 #      guard can't see Cargo config files; this check doesn't need to;
 #   8. both images booted under TCG, which checks every instruction executed
 #      against the Goldmont model: the QEMU image must report success, and
-#      the hardware image must reach its Embassy task and halt; and the QEMU
-#      image booted once more with two PCIe root ports and a device behind
-#      each, its inventory checked for the ACPI tables and the PCI scan;
+#      the hardware image must reach its Embassy task and halt; the QEMU
+#      image's fault drills (#UD, #GP and #BP), each ending in its line from
+#      our own IDT; and the QEMU image booted once more with two PCIe root
+#      ports and a device behind each, its inventory checked for the ACPI
+#      tables and the PCI scan;
 #   9. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  10. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -179,6 +181,7 @@ cargo clippy --package governor_mqtt --all-targets -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi --features qemu -- -D warnings
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_platform --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
@@ -246,6 +249,26 @@ fi
 
 step "QEMU image under TCG"
 cargo xtask run --tcg
+
+step "Fault drills under TCG"
+# The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault
+# asks for one. Each must print its line from our own IDT and end the run
+# with the fault's status (3 from qemu-run.sh), not reset the machine or
+# report success.
+for drill in "ud:6 (#UD, invalid opcode)" "gp:13 (#GP, general protection)" "bp:3 (#BP, breakpoint)"; do
+    name="${drill%%:*}"
+    expect="fault: vector ${drill#*:}, error code 0x0, rip 0x"
+    log="$target/fault-loader-$name.log"
+    status=0
+    scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
+        -fw_cfg "name=opt/governor/fault,string=loader:$name" >"$log" 2>&1 || status=$?
+    if [[ "$status" -ne 3 ]] || ! tr -d '\r' <"$log" | grep -qF "$expect"; then
+        cat "$log"
+        echo "ci: the loader's $name drill didn't end in its fault line (status $status)" >&2
+        exit 1
+    fi
+    echo "ci: the loader's $name drill printed: $(tr -d '\r' <"$log" | grep -F "fault: vector")"
+done
 
 step "PCI scan behind root ports, under TCG"
 # Two PCIe root ports, as the box's I210s sit behind, with a virtio RNG (a

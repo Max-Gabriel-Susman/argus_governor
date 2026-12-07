@@ -113,12 +113,14 @@ qemu_args=(
 )
 
 # ---- Run and report ---------------------------------------------------------
-# The loader writes 0x10 (success) or 0x11 (panic) to isa-debug-exit, and QEMU
-# exits with (value << 1) | 1:
+# The loader writes 0x10 (success), 0x11 (panic) or 0x12 (a CPU exception,
+# or an interrupt nothing handles) to isa-debug-exit, and QEMU exits with
+# (value << 1) | 1:
 #
 #   QEMU status  meaning                                  script status
 #   33           the loader reported success              0
 #   35           the loader panicked                      1
+#   37           the guest faulted (its line says how)    3
 #   0            the guest stopped without reporting:     2
 #                power-off, reset, or a triple fault
 #                (which -no-reboot turns into an exit)
@@ -130,6 +132,7 @@ timeout --foreground "$timeout_s" qemu-system-x86_64 "${qemu_args[@]}" "$@" || s
 case "$status" in
     33) echo "qemu-run: PASS" >&2; exit 0 ;;
     35) echo "qemu-run: FAIL, the loader panicked" >&2; exit 1 ;;
+    37) echo "qemu-run: FAIL, the guest took a fault (the line above says which)" >&2; exit 3 ;;
     0) echo "qemu-run: FAIL, the guest stopped without reporting (power-off, reset or triple fault)" >&2; exit 2 ;;
     124) echo "qemu-run: FAIL, no result after ${timeout_s} s (QEMU_TIMEOUT=0 waits forever)" >&2; exit 124 ;;
     *) echo "qemu-run: FAIL, QEMU exited with status $status" >&2; exit "$status" ;;
