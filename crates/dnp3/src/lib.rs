@@ -8,8 +8,9 @@
 //! writes responses. [`outstation`] is the application layer's behavior:
 //! what each request gets, unsolicited responses, and the event buffer
 //! ([`events`]) that keeps every event until the master confirms it, for
-//! the points [`points`] describes. It's `no_std` and needs no allocator,
-//! so the same rules can run in the gateway and on the node.
+//! the points [`points`] describes. [`channel`] puts the layers together
+//! over a stream of octets, for one connection. It's `no_std` and needs no
+//! allocator, so the same rules can run in the gateway and on the node.
 //!
 //! The sources are listed in `docs/references.md`. Malformed input is
 //! dropped or answered as the protocol says, never a panic.
@@ -21,6 +22,7 @@
 extern crate std;
 
 pub mod app;
+pub mod channel;
 pub mod crc;
 pub mod events;
 pub mod link;
