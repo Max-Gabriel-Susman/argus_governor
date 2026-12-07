@@ -30,7 +30,8 @@
 #                     the client's session, with no I/O, and behind features,
 #                     the task that runs it over a stream, and TLS
 #   crates/dnp3       a DNP3 outstation's rules, with no I/O: the link
-#                     layer's frames, CRCs and secondary station
+#                     layer's frames and CRCs, transport, the application
+#                     layer, and the event buffer until the master confirms
 #   crates/node       the node's rules for its serial links, with no I/O: the
 #                     battery's register map from a device profile, and
 #                     both ends of the link between the gateway and the node
