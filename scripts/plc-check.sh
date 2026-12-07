@@ -221,5 +221,22 @@ echo "plc-check: built with g++ $(g++ -dumpfullversion) against STruC++ $strucpp
 
 echo "plc-check: the state table on the compiled program"
 "$python" -I plc/check_trip.py --compiled "$build/libtrip.so"
+
+# The missing-pulse output, off as shipped: a copy of the project with it
+# turned on, compiled and built the same way, through the same scenarios
+# and the pulse's own.
+echo "plc-check: the state table again, with the missing-pulse output on"
+pulsed="$work/pulsed"
+rm -rf "$pulsed" "$work/pulsed-build"
+cp -r plc/governor_plc "$pulsed"
+sed -i 's/^    pulse_enabled : BOOL := FALSE;/    pulse_enabled : BOOL := TRUE;/' "$pulsed/pous/programs/trip.st"
+if ! grep -q '^    pulse_enabled : BOOL := TRUE;' "$pulsed/pous/programs/trip.st"; then
+    echo "plc-check: couldn't turn the pulse on in the copy: pulse_enabled's declaration has changed" >&2
+    exit 1
+fi
+"$node" plc/compile.mjs --modules "$modules" --project "$pulsed" --out "$work/pulsed-build" >/dev/null
+g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$work/pulsed-build" -o "$work/pulsed-build/libtrip.so" \
+    plc/harness.cpp "$work/pulsed-build"/*.cpp
+"$python" -I plc/check_trip.py --compiled "$work/pulsed-build/libtrip.so" --pulse
 echo "plc-check: the PLC stand-in on the compiled program"
 "$python" -I plc/check_standin.py --compiled "$build/libtrip.so"

@@ -58,3 +58,11 @@ mmcli -L                                                                        
 ```
 
 And in the bootloader (a double press of the Opta's reset button puts it there, or the editor does during an upload): `lsusb -d 2341:0364` names the bus and device, and `getfacl /dev/bus/usb/BUS/DEVICE` shows a `user:prometheus:rw-` line. **Not run on the workstation yet.**
+
+## The missing-pulse output
+
+An optional sign of life for something outside the Opta to watch: with it turned on, relay 4 (the Opta's O4) changes every 10 s for as long as the program scans, whatever the trip's state. A missing-pulse relay on O4, one that drops out when its input stops changing for longer than its setting, then tells a running program from a stopped or stuck one, which the trip can't report about itself. A program stuck in a loop shows why that matters: it leaves the relays as they were.
+
+It's off as shipped, and relay 4 is held off with the other unused outputs. To turn it on, set `pulse_enabled` to `TRUE` in the trip program's declarations (`pulse_enabled : BOOL := TRUE;`), then build and upload. The output changes on the scan after its 10 s timer runs out, and the timer restarts on the scan after that, so the period is 10 s and a scan or two (10.02 s at the 10 ms scan), never shorter. A missing-pulse relay set to 15 to 25 s rides over one late change and drops out after one missed. Nothing reads the pulse back over Modbus; a write to relay 4's coil lasts one scan, as for the other outputs.
+
+`scripts/plc-check.sh` compiles a copy of the project with the pulse on and runs every scenario of `plc/check_trip.py` against it, with the pulse's two: relay 4 changes every 10 s to within two scans, starting 10 s after power-up, through TRIPPED, RUNNING and TRIPPED again, going on, off, on; and a write to it between scans lasts a scan. Without the pulse, one scenario holds relay 4 off for longer than the period, tripped and running.

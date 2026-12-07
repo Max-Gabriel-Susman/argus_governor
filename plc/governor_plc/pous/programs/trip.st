@@ -21,6 +21,11 @@
    the board firmware may serve every output as a coil, and this way a
    Modbus write to one lasts a scan at most.
 
+   The one exception is the missing-pulse output, off as shipped: with
+   pulse_enabled set TRUE, relay 4 changes every 10 s for as long as the
+   program scans, whatever the state, so an external missing-pulse relay
+   can tell a running program from a stuck one (docs/opta.md).
+
    The state is an INT, 0 to 3, so the number can go out in a register as
    it is:
      0 TRIPPED   relay 1 open,   relay 2 open   (the state at power-up)
@@ -39,7 +44,7 @@ PROGRAM trip
     relay1 : BOOL AT %QX0.0; (* relay 1, the contactor *)
     relay2 : BOOL AT %QX0.1; (* relay 2, the enable *)
     relay3 : BOOL AT %QX0.2; (* relay 3, unused: held off *)
-    relay4 : BOOL AT %QX0.3; (* relay 4, unused: held off *)
+    relay4 : BOOL AT %QX0.3; (* relay 4: the missing-pulse output when pulse_enabled, otherwise held off *)
     led1 : BOOL AT %QX0.4; (* LED 1, unused: held off *)
     led2 : BOOL AT %QX0.5; (* LED 2, unused: held off *)
     led3 : BOOL AT %QX0.6; (* LED 3, unused: held off *)
@@ -69,6 +74,9 @@ PROGRAM trip
     start_limit : TON; (* STARTING for 1 s in all *)
     feedback_lost : TON; (* RUNNING, the feedback open for 100 ms *)
     stop_limit : TON; (* STOPPING for 2 s *)
+    pulse_enabled : BOOL := FALSE; (* TRUE turns the missing-pulse output on: relay 4 changes every 10 s *)
+    pulse : BOOL := FALSE; (* the missing-pulse output's level *)
+    pulse_timer : TON; (* 10 s between the pulse's changes *)
   END_VAR
 
 (* The inputs. The Opta's USER button reads TRUE at rest and FALSE while
@@ -108,6 +116,15 @@ start_limit(IN := state = 1, PT := T#1s);
 feedback_lost(IN := state = 2 AND NOT feedback, PT := T#100ms);
 stop_limit(IN := state = 3, PT := T#2s);
 
+(* The missing-pulse output's timer, which has nothing to do with the
+   state: it runs while the pulse is on, its Q lasts one scan and
+   restarts it on the next, and each Q changes the level, so the output
+   changes every 10 s and a scan or so. *)
+pulse_timer(IN := pulse_enabled AND NOT pulse_timer.Q, PT := T#10s);
+IF pulse_timer.Q THEN
+  pulse := NOT pulse;
+END_IF;
+
 CASE state OF
   0: (* TRIPPED, latched *)
     IF reset_edge AND heartbeat_healthy AND NOT feedback THEN
@@ -139,9 +156,11 @@ IF relay1 THEN relay1_out := 1; ELSE relay1_out := 0; END_IF;
 IF relay2 THEN relay2_out := 1; ELSE relay2_out := 0; END_IF;
 IF feedback THEN feedback_out := 1; ELSE feedback_out := 0; END_IF;
 
+(* The missing-pulse output, off unless pulse_enabled. *)
+relay4 := pulse_enabled AND pulse;
+
 (* The outputs nothing here uses, held off every scan. *)
 relay3 := FALSE;
-relay4 := FALSE;
 led1 := FALSE;
 led2 := FALSE;
 led3 := FALSE;

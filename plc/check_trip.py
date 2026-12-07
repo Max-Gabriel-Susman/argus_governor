@@ -27,6 +27,13 @@ included; left as the power-up leaves it, FALSE, it would read held.
 Timings are checked in a window, from the nominal value to two scans
 after it.
 
+With --pulse, the library is built from a copy of the project with the
+missing-pulse output turned on (pulse_enabled TRUE), and relay 4, %QX0.3,
+is the pulse rather than held off: every scenario runs as before, and the
+pulse's own scenarios check that it changes every 10 s whatever the state.
+Without it, the pulse's scenarios are skipped and one checks that relay 4
+stays off for longer than the pulse's period.
+
 Needs Python 3.10 or later. Exits 0 when every scenario passes.
 """
 
@@ -53,6 +60,9 @@ OUTPUT_RELAYS = ("%QX0.0", "%QX0.1")
 # The board's outputs the trip doesn't use, which it holds off every scan.
 OUTPUTS_HELD = {"%QX0.2": "relay 3", "%QX0.3": "relay 4", "%QX0.4": "LED 1",
                 "%QX0.5": "LED 2", "%QX0.6": "LED 3", "%QX0.7": "LED 4"}
+# Relay 4, the missing-pulse output when it's turned on, and its period.
+PULSE_OUTPUT = "%QX0.3"
+PULSE_MS = 10000
 
 # The Opta's USER button, %IX0.0, reads TRUE at rest and FALSE while held
 # (checked on the board in the editor's debugger), and the program inverts
@@ -97,7 +107,10 @@ class Compiled:
     early_ms = 0
     late_ms = 20
 
-    def __init__(self, path):
+    def __init__(self, path, pulse=False):
+        self.pulse = pulse
+        self.held = {a: n for a, n in OUTPUTS_HELD.items() if not (pulse and a == PULSE_OUTPUT)}
+        self.pulse_changes = []
         self.lib = ctypes.CDLL(os.path.abspath(path))
         self.lib.trip_interval_ms.restype = ctypes.c_ulong
         self.lib.trip_located_count.restype = ctypes.c_uint
@@ -152,8 +165,10 @@ class Compiled:
     def read(self):
         w = [self.get(a) for a in OUTPUT_WORDS]
         r = [self.get(a) for a in OUTPUT_RELAYS]
-        on = tuple(name for a, name in OUTPUTS_HELD.items() if self.get(a))
-        return Outputs(w[0], w[1], w[2], w[3], r[0], r[1], on)
+        on = tuple(name for a, name in self.held.items() if self.get(a))
+        out = Outputs(w[0], w[1], w[2], w[3], r[0], r[1], on)
+        out.pulse = self.get(PULSE_OUTPUT)
+        return out
 
     def force(self, address):
         """Turns an output on between scans, as a Modbus write to its coil
@@ -261,6 +276,10 @@ class Run:
             raise Failure(f"the relays aren't {NAMES[out.state]}'s pattern: {out}")
         if out.held:
             raise Failure(f"{', '.join(out.held)} on after a scan, in {NAMES[out.state]}")
+        if self.plc.pulse:
+            changes = self.plc.pulse_changes
+            if out.pulse != (changes[-1][1] if changes else 0):
+                changes.append((self.plc.now_ms(), out.pulse))
         return out
 
     def wait(self, ms):
@@ -324,9 +343,12 @@ class Run:
 SCENARIOS = []
 
 
-def scenario():
+def scenario(mode=None):
+    """Registers a scenario: for every build, or, with mode "pulse" or
+    "plain", only with the missing-pulse output on or only with it off."""
+
     def register(fn):
-        SCENARIOS.append((fn.__name__, fn))
+        SCENARIOS.append((fn.__name__, fn, mode))
         return fn
 
     return register
@@ -570,13 +592,61 @@ def a_write_to_any_output_lasts_no_more_than_a_scan(run):
     # Every read already checks that the unused outputs are off; here each
     # output is turned on between scans, as a Modbus write to its coil
     # would, and the next scan has to put it back, tripped and running.
-    for address in list(OUTPUTS_HELD) + list(OUTPUT_RELAYS):
+    for address in list(run.plc.held) + list(OUTPUT_RELAYS):
         run.plc.force(address)
         run.expect(TRIPPED, f"{address} turned on between scans while tripped")
     run.running()
-    for address in OUTPUTS_HELD:
+    for address in run.plc.held:
         run.plc.force(address)
         run.expect(RUNNING, f"{address} turned on between scans while running")
+
+
+def check_pulse(changes, since, what):
+    """The pulse changed every PULSE_MS, within the window, starting
+    PULSE_MS after since, and went 1, 0, 1 and so on."""
+    late = PULSE_MS + 2 * SCAN_MS
+    if not changes:
+        raise Failure(f"{what}: relay 4 never changed")
+    previous = since
+    for n, (at, value) in enumerate(changes):
+        gap = at - previous
+        if not PULSE_MS <= gap <= late:
+            raise Failure(f"{what}: relay 4's change {n + 1} came {gap:.0f} ms after the last, outside {PULSE_MS} to {late} ms")
+        if value != (1 if n % 2 == 0 else 0):
+            raise Failure(f"{what}: relay 4's change {n + 1} went to {value}")
+        previous = at
+
+
+@scenario("pulse")
+def the_pulse_changes_relay_4_every_10_s_whatever_the_state(run):
+    run.holds(TRIPPED, 3 * PULSE_MS + 500, "tripped, with the pulse on")
+    run.running()
+    run.holds(RUNNING, 2 * PULSE_MS + 500, "running, with the pulse on")
+    run.stop_beating()
+    run.wait(3500)  # stopping, then tripped on STOPPING's 2 s
+    run.holds(TRIPPED, 2 * PULSE_MS, "tripped again, with the pulse on")
+    if len(run.plc.pulse_changes) < 7:
+        raise Failure(f"relay 4 changed {len(run.plc.pulse_changes)} times in {run.plc.now_ms():.0f} ms")
+    check_pulse(run.plc.pulse_changes, 0, "from power-up")
+
+
+@scenario("pulse")
+def a_write_to_relay_4_with_the_pulse_on_lasts_a_scan(run):
+    run.wait(PULSE_MS // 2)
+    run.plc.force(PULSE_OUTPUT)
+    out = run.expect(TRIPPED, "relay 4 turned on between scans, the pulse off")
+    if out.pulse:
+        raise Failure("relay 4 still on a scan after a write, with the pulse's level off")
+    run.wait(PULSE_MS)
+    check_pulse(run.plc.pulse_changes, 0, "after the write")
+
+
+@scenario("plain")
+def relay_4_stays_off_past_the_pulses_period_with_the_pulse_off(run):
+    # Every read checks it's off; this lasts longer than the period.
+    run.holds(TRIPPED, PULSE_MS + 500, "tripped, the pulse off")
+    run.running()
+    run.holds(RUNNING, PULSE_MS + 500, "running, the pulse off")
 
 
 def main():
@@ -587,21 +657,25 @@ def main():
     parser.add_argument("--compiled", metavar="LIB", help="the shared library scripts/plc-check.sh builds")
     parser.add_argument("-k", metavar="WORDS", help="run only scenarios whose names contain WORDS")
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
+    parser.add_argument("--pulse", action="store_true",
+                        help="the library was built with the missing-pulse output on: relay 4 is the pulse")
     args = parser.parse_args()
 
-    chosen = [s for s in SCENARIOS if not args.k or args.k in s[0]]
+    mode = "pulse" if args.pulse else "plain"
+    chosen = [(name, fn) for name, fn, only in SCENARIOS if only in (None, mode) and (not args.k or args.k in name)]
     if args.list:
         for name, _ in chosen:
             print(name)
         return 0
     if not args.compiled:
         parser.error("say --compiled LIB")
-    plc = Compiled(args.compiled)
+    plc = Compiled(args.compiled, pulse=args.pulse)
 
     failed = []
     try:
         for name, fn in chosen:
             plc.power_up()
+            plc.pulse_changes = []
             try:
                 fn(Run(plc))
             except Failure as e:
