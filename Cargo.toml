@@ -118,6 +118,10 @@ embassy-time-queue-utils = "=0.3.2"
 # The trait a network stack drives an Ethernet device through, for the
 # igb driver. It has no dependencies of its own.
 embassy-net-driver = "=0.2.0"
+# The kernel's TCP/IP stack, over that driver, for Modbus TCP on the field
+# network: IPv4 and TCP only, no DHCP, DNS or UDP. It runs on smoltcp, whose
+# license deny.toml allows for it alone.
+embassy-net = { version = "=0.9.1", default-features = false, features = ["tcp", "proto-ipv4", "medium-ethernet"] }
 # For the core's property tests. Without the default features, which add
 # process forking and timeouts that the tests don't use.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

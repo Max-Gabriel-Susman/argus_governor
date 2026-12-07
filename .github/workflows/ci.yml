@@ -94,9 +94,10 @@ jobs:
         run: scripts/ci.sh
 
   nic:
-    # The network driver's check (scripts/nic-check.sh) needs QEMU's igb
-    # device, which came in QEMU 8.0: Ubuntu 22.04 has 6.2, so the checks
-    # job says SKIP for it, and this job runs it in Ubuntu 24.04 (QEMU 8.2).
+    # The network driver's check (scripts/nic-check.sh) and the field
+    # network's (scripts/field-net-check.sh) need QEMU's igb device, which
+    # came in QEMU 8.0: Ubuntu 22.04 has 6.2, so the checks job says SKIP
+    # for them, and this job runs them in Ubuntu 24.04 (QEMU 8.2).
     runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
@@ -111,7 +112,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-            ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf python3
+            ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf python3 python3-venv
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -130,3 +131,11 @@ jobs:
 
       - name: The network driver on QEMU's igb, under TCG
         run: scripts/nic-check.sh
+
+      - name: The battery simulator's venv
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
+
+      - name: The field network over Modbus TCP, under TCG
+        run: scripts/field-net-check.sh

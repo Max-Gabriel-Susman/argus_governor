@@ -29,9 +29,15 @@ confidence-threshold = 0.93
 # with one more permission, about code compiled into binaries. It runs only
 # while building and isn't in the extension. That license is allowed for
 # that crate alone, the same way.
+# The kernel's TCP/IP stack, embassy-net, runs on smoltcp, and smoltcp on
+# its own helper crate, managed. Both are under 0BSD, which asks less than
+# MIT: no notice to keep. It's allowed for those two crates alone, so
+# nothing else under it gets in unnoticed.
 exceptions = [
     { allow = ["BSD-3-Clause"], crate = "subtle" },
     { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+    { allow = ["0BSD"], crate = "smoltcp" },
+    { allow = ["0BSD"], crate = "managed" },
 ]
 
 [bans]

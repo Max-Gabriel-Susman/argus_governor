@@ -111,10 +111,13 @@
 #      devices: both ports found on PCI Express and brought up with MSI,
 #      frames echoed in order, PTP Syncs answered with receive and
 #      transmit timestamps, launches refused for want of LaunchTime, and
-#      each port's counts on COM1. It needs QEMU
-#      8.0 or later; with an older one it says SKIP and passes, unless
-#      NIC_CHECK_STRICT is 1, as in the workflow's ubuntu:24.04 job, which
-#      runs only this check;
+#      each port's counts on COM1; and the node's field network
+#      (scripts/field-net-check.sh): Modbus TCP from the core on the second
+#      igb device to a simulated battery and PLC, both read fresh, the
+#      battery stopped and read silent, then started and connected to
+#      again. Both need QEMU 8.0 or later; with an older one they say SKIP
+#      and pass, unless NIC_CHECK_STRICT is 1, as in the workflow's
+#      ubuntu:24.04 job, which runs only these two checks;
 #  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -572,6 +575,9 @@ scripts/attest-check.sh
 
 step "The network driver on QEMU's igb, under TCG"
 scripts/nic-check.sh
+
+step "The field network over Modbus TCP, under TCG"
+scripts/field-net-check.sh
 
 step "Dependency policy"
 cargo deny check

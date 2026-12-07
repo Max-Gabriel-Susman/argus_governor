@@ -2,7 +2,8 @@
 //!
 //! - COM3 is the link to the gateway, with the node as the Modbus RTU
 //!   slave; COM2, when the configuration has a field bus, is the field bus,
-//!   with the node as its master. Each is a 16550 driven by its interrupt:
+//!   with the node as its master. A field on the field network instead runs
+//!   over the second Ethernet port, Modbus TCP (src/node/net.rs). Each is a 16550 driven by its interrupt:
 //!   the handler reads what the FIFO holds into the line's RTU receiver,
 //!   stamped with the clock in nanoseconds, feeds the transmitter, and wakes
 //!   the line's task.
@@ -52,6 +53,8 @@ use crate::interrupts;
 use crate::time;
 use crate::watchdog::{self, Watchdog};
 
+pub mod net;
+
 /// The node's state, shared by the tasks and the interrupt handlers.
 static NODE: Masked<Option<Node>> = Masked::new(None);
 
@@ -59,6 +62,8 @@ struct Node {
     runtime: Runtime,
     link: Line,
     field: Option<Line>,
+    /// The field network, with the field there.
+    net: Option<net::Net>,
     watchdog: Option<Watched>,
     /// The FADT's reset register, for a restart the gateway asks for.
     reset: Option<ResetRegister>,
@@ -158,9 +163,6 @@ pub enum Problem {
     NoRoute(&'static str, u8),
     /// No RDRAND, or it gave nothing, so no boot nonce.
     NoRandom,
-    /// The configuration puts the field on the field network, which this
-    /// kernel doesn't run.
-    NoNetwork,
 }
 
 impl core::fmt::Display for Problem {
@@ -172,9 +174,6 @@ impl core::fmt::Display for Problem {
             Self::Line(name, problem) => write!(f, "{name}: {problem}"),
             Self::NoRoute(name, irq) => write!(f, "{name}'s IRQ {irq} reaches no I/O APIC input"),
             Self::NoRandom => f.write_str("RDRAND gave no random number for the boot nonce"),
-            Self::NoNetwork => {
-                f.write_str("the field is on the field network, which this kernel doesn't run")
-            }
         }
     }
 }
@@ -213,12 +212,42 @@ impl core::fmt::Display for Started {
                 direction_words(serial.direction),
                 PlcWords(field.plc),
             )?,
+            (Some(field), None) if let Some(network) = field.network() => {
+                let [a, b, c, d] = network.address;
+                write!(
+                    f,
+                    "; the field on the field network, Modbus TCP, the node at {a}.{b}.{c}.{d}/{}",
+                    network.prefix
+                )?;
+                if let Some(at) = network.plc {
+                    let [a, b, c, d] = at.address;
+                    write!(
+                        f,
+                        ", {} at {a}.{b}.{c}.{d}:{}",
+                        PlcWords(field.plc),
+                        at.port
+                    )?;
+                } else {
+                    f.write_str(", no PLC")?;
+                }
+            }
             _ => f.write_str("; no field bus")?,
         }
         match self.config.battery {
             config::Battery::Simulated => f.write_str("; the battery simulated"),
             config::Battery::Field { unit, .. } => {
-                write!(f, "; the battery at unit {unit} on the field bus")
+                write!(f, "; the battery at unit {unit} on the field bus")?;
+                if let Some(at) = self
+                    .config
+                    .field
+                    .as_ref()
+                    .and_then(config::Field::network)
+                    .and_then(|n| n.battery)
+                {
+                    let [a, b, c, d] = at.address;
+                    write!(f, ", at {a}.{b}.{c}.{d}:{}", at.port)?;
+                }
+                Ok(())
             }
         }
     }
@@ -316,20 +345,18 @@ pub fn start(
         Runtime::new(&config, boot_nonce, boot, instant(now)).map_err(Problem::Runtime)?;
     runtime.attest(attestation);
     let (link_port, link) = open("COM3", ports[2], &config.link)?;
-    let field = match &config.field {
-        Some(f) => Some(open(
-            "COM2",
-            ports[1],
-            f.serial().ok_or(Problem::NoNetwork)?,
-        )?),
+    let field = match config.field.as_ref().and_then(config::Field::serial) {
+        Some(serial) => Some(open("COM2", ports[1], serial)?),
         None => None,
     };
+    let on_network = config.field.as_ref().is_some_and(|f| f.network().is_some());
     let field_port = field.as_ref().map(|(p, _)| *p);
     NODE.with(|node| {
         *node = Some(Node {
             runtime,
             link,
             field: field.map(|(_, line)| line),
+            net: on_network.then(net::Net::new),
             watchdog: None,
             reset: devices.reset,
         })
@@ -655,7 +682,7 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
         next = next.saturating_add(1_000_000_000);
         until(next).await;
         let now = time::now_ns();
-        let (t, beat, fed_ms, failed) = with_node(|n| {
+        let (t, beat, fed_ms, failed, links) = with_node(|n| {
             let (fed_ms, failed) = match &mut n.watchdog {
                 Some(w) => {
                     w.feeder.tasks_ran(instant(now));
@@ -672,6 +699,7 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
                 n.runtime.beat(),
                 fed_ms,
                 failed,
+                n.net.as_ref().map(net::Net::counts),
             )
         });
         let (lease, setpoint, ms) = match t.lease {
@@ -707,6 +735,15 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
             t.field_dropped,
             watchdog::nmis(),
         );
+        // On the field network: its connections up, made in all, and the
+        // requests dropped while their slave's was down.
+        if let Some((up, made, dropped)) = links {
+            let _ = writeln!(
+                SerialWriter(&mut com1),
+                "node field_net links_up={up} connects={made} dropped={dropped} strays={}",
+                with_node(|n| n.runtime.field().map_or(0, |f| f.strays())),
+            );
+        }
     }
 }
 

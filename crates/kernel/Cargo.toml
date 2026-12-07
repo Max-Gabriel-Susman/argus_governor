@@ -19,6 +19,7 @@ qemu = []
 
 [dependencies]
 embassy-executor = { workspace = true }
+embassy-net = { workspace = true }
 embassy-time = { workspace = true }
 embassy-time-driver = { workspace = true }
 embassy-time-queue-utils = { workspace = true }

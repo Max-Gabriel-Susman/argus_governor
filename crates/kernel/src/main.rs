@@ -10,9 +10,9 @@
 //!
 //! With a configuration for the node (milestone 5), from fw_cfg under QEMU
 //! or embedded in the hardware image, the kernel also starts the node
-//! (src/node.rs): the RTU slave on COM3, the field bus's master on COM2,
-//! the control step and the hardware watchdog (src/watchdog.rs), and then
-//! runs for good.
+//! (src/node.rs): the RTU slave on COM3, the field's master on COM2 or on
+//! the second Ethernet port (src/node/net.rs), the control step and the
+//! hardware watchdog (src/watchdog.rs), and then runs for good.
 //!
 //! With the port check asked for instead (fw_cfg under QEMU, GOVERNOR_NIC
 //! in a bench build), the kernel brings up the igb devices it finds and runs
@@ -338,6 +338,59 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         }
     }
 
+    // The field network, if the node's field is there: the second igb
+    // function the scan finds, with embassy-net's stack on it.
+    let field_net = node
+        .as_ref()
+        .and_then(|s| s.config.field.as_ref())
+        .and_then(|f| f.network())
+        .copied();
+    let net = field_net.map(|network| {
+        let Some(ecam) = devices.ecam else {
+            panic!("the field network needs PCI configuration space, and there's no MCFG");
+        };
+        let config = EcamConfig::new(&physical, ecam);
+        let mut found = [None; nic::MAX_PORTS];
+        nic::find(&config, &mut found);
+        let Some(f) = found[1] else {
+            panic!(
+                "the field network is on the second Ethernet port, and there's no second igb device"
+            );
+        };
+        let model = match f.model {
+            Ok(model) => model,
+            Err(unsupported) => panic!(
+                "the field network's port at {} isn't driven: it's {}",
+                f.at, unsupported.why
+            ),
+        };
+        let port = match nic::start(&config, f.at, model, 1, setup.apic_id as u8) {
+            Ok(port) => port,
+            Err(problem) => panic!(
+                "the field network's port at {} didn't come up: {problem}",
+                f.at
+            ),
+        };
+        let _ = writeln!(
+            SerialWriter(&mut com1),
+            "{}",
+            nic::Started {
+                index: 1,
+                at: f.at,
+                port: &port,
+            }
+        );
+        // The stack's seed picks its TCP ports and sequence numbers.
+        // SAFETY: RDRAND is used only when CPUID says the CPU has it.
+        let seed = cpu
+            .has(&cpuid::RDRAND)
+            .then(|| unsafe { random::rdrand() })
+            .flatten()
+            .unwrap_or_else(|| panic!("RDRAND gave no seed for the field network's stack"));
+        let (stack, runner) = node::net::stack(port, &network, seed);
+        (stack, runner, network)
+    });
+
     if let Some(started) = &node {
         let _ = writeln!(SerialWriter(&mut com1), "{started}");
         time::control_every(governor_node::site::PERIOD);
@@ -385,6 +438,17 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
                 spawner.spawn(node::link().unwrap());
                 if node::has_field_bus() {
                     spawner.spawn(node::field().unwrap());
+                }
+                if let Some((stack, runner, network)) = net {
+                    use governor_node::field::Who;
+                    spawner.spawn(node::net::runner(runner).unwrap());
+                    // A pool of two, one for each slave.
+                    for (who, at) in [(Who::Plc, network.plc), (Who::Battery, network.battery)] {
+                        if let Some(at) = at {
+                            spawner.spawn(node::net::connection(stack, who, at).unwrap());
+                        }
+                    }
+                    spawner.spawn(node::net::field().unwrap());
                 }
                 if let Some(stall) = stall {
                     spawner.spawn(node::stall(stall).unwrap());
