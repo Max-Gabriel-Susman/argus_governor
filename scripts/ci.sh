@@ -51,8 +51,10 @@
 #      Atom x5-E3940 lacks, whatever flags built it. The xtask's target-cpu
 #      guard can't see Cargo config files; this check doesn't need to;
 #   8. both images booted under TCG, which checks every instruction executed
-#      against the Goldmont model: the QEMU image must report success, and
-#      the hardware image must reach its Embassy task and halt; the QEMU
+#      against the Goldmont model: the QEMU image must report success, with
+#      its Embassy task's 100 ms timer run out on the HPET clock and woken by
+#      the APIC timer, once more on the TSC clock, and refuse an unknown time
+#      option; the hardware image must reach its Embassy task and halt; the QEMU
 #      image's fault drills (#UD, #GP, #BP, a page fault at page 0 and a
 #      double fault off the end of the loader's stack), each ending in its
 #      line from our own IDT; and the QEMU image booted once more with two PCIe root
@@ -260,13 +262,58 @@ if ! cargo xtask run --tcg >"$log" 2>&1; then
     echo "ci: the QEMU image didn't report success" >&2
     exit 1
 fi
-tr -d '\r' <"$log" | grep -E "^(The kernel is loaded|Handing over|Hello from)" || true
+tr -d '\r' <"$log" | grep -E "^(The kernel is loaded|Handing over|Hello from|Time:)" || true
 if ! grep -Eq "^The kernel is loaded: .*, [1-9][0-9]* relocations applied" <(tr -d '\r' <"$log") ||
     ! grep -q "^Hello from an Embassy task" <(tr -d '\r' <"$log"); then
     cat "$log"
     echo "ci: the kernel wasn't relocated, or its Embassy task didn't run" >&2
     exit 1
 fi
+check_timer() { # <log> <what the Time line must say>
+    local time took
+    time="$(tr -d '\r' <"$1" | grep "^Time: " || true)"
+    if ! grep -Fq "$2" <<<"$time"; then
+        cat "$1"
+        echo "ci: the time base isn't what it should be: $2" >&2
+        exit 1
+    fi
+    # The task's 100 ms timer: at least 100 ms by the kernel's clock and
+    # well under a second, with the CPU halted at least once while it
+    # waited, so the APIC timer's interrupt is what woke it.
+    took="$(tr -d '\r' <"$1" | sed -nE "s/^Hello from an Embassy task, after a 100 ms timer that took ([0-9]+) us by the kernel's clock, with the CPU halted (once|[1-9][0-9]* times) while it waited$/\1/p")"
+    if [[ -z "$took" ]] || ((took < 100000 || took >= 1000000)); then
+        cat "$1"
+        echo "ci: the task's 100 ms timer took ${took:-no} microseconds, or the CPU never halted" >&2
+        exit 1
+    fi
+}
+# QEMU under TCG: no CPUID leaf 0x15, no invariant TSC, no TSC-deadline mode.
+check_timer "$log" "The clock is the HPET at 100.000 MHz; wake-ups come from the local APIC timer in one-shot mode at"
+
+step "Time base paths under TCG"
+# opt/governor/time turns paths off in the QEMU image, and tsc-clock treats
+# TCG's TSC as invariant, so the TSC clock (measured against the HPET) runs
+# here too. TSC-deadline mode and x2APIC need KVM (the checkoff list). An
+# unknown word must end the run rather than check the default path.
+log="$target/time-tsc.log"
+if ! scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
+    -fw_cfg "name=opt/governor/time,string=tsc-clock" >"$log" 2>&1; then
+    cat "$log"
+    echo "ci: the QEMU image with tsc-clock didn't report success" >&2
+    exit 1
+fi
+check_timer "$log" ". The clock is the TSC at "
+tr -d '\r' <"$log" | grep "^Time: "
+log="$target/time-unknown.log"
+status=0
+scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
+    -fw_cfg "name=opt/governor/time,string=tsc-clock oneshot" >"$log" 2>&1 || status=$?
+if [[ "$status" -ne 1 ]] || ! grep -q "^opt/governor/time has an unknown word: oneshot" <(tr -d '\r' <"$log"); then
+    cat "$log"
+    echo "ci: an unknown time option didn't end the run (status $status)" >&2
+    exit 1
+fi
+echo "ci: an unknown time option ends the run, as it should"
 
 step "Fault drills under TCG"
 # The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault

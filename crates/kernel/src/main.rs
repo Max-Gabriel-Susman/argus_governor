@@ -4,8 +4,9 @@
 //! pages and relocates it before ExitBootServices (step 4.2), then jumps to
 //! [`_start`] with a [`Handoff`] (step 4.3), on the loader's stack and page
 //! tables. The kernel loads its own GDT, TSS and IDT, so it no longer needs
-//! anything from the loader's image, reports what it was handed, and runs
-//! the Embassy executor with its task (step 4.4).
+//! anything from the loader's image, reports what it was handed, sets up the
+//! interrupt controllers and the time base, and runs the Embassy executor
+//! with its task (step 4.4), halting the CPU whenever there's nothing to do.
 //!
 //! With the `qemu` feature the run ends through isa-debug-exit; without it,
 //! as on the real box, the kernel halts.
@@ -19,11 +20,14 @@ mod interrupts;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
+mod time;
 
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use embassy_time::{Instant, Timer};
+use governor_platform::clock;
 use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
 use governor_platform::frames::Kept;
@@ -97,7 +101,12 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
     let physical = unsafe { IdentityMapped::new(cpu.physical_address_bits()) };
     let rsdp = (handoff.rsdp != 0).then_some(handoff.rsdp);
     let devices = Devices::discover(&physical, rsdp);
-    let setup = match interrupts::init(&devices, cpu.has(&cpuid::X2APIC)) {
+    #[cfg(feature = "qemu")]
+    let limits = qemu::time_limits();
+    #[cfg(not(feature = "qemu"))]
+    let limits = governor_platform::clock::Limits::default();
+    let x2apic = cpu.has(&cpuid::X2APIC) && !limits.xapic;
+    let setup = match interrupts::init(&devices, x2apic) {
         Ok(setup) => setup,
         Err(problem) => panic!("no interrupts: {problem}"),
     };
@@ -119,7 +128,30 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
             None => write!(SerialWriter(&mut com1), " IRQ {irq} nowhere,"),
         };
     }
-    let _ = writeln!(SerialWriter(&mut com1), " the rest masked");
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        " the rest masked{}",
+        if limits.xapic && cpu.has(&cpuid::X2APIC) {
+            "; xAPIC by the xapic test option"
+        } else {
+            ""
+        }
+    );
+
+    // The time base, measured with interrupts still masked.
+    let time = match time::init(&devices, &cpu, &limits) {
+        Ok(time) => time,
+        Err(problem) => panic!("no time base: {problem}"),
+    };
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "{}",
+        clock::Report {
+            facts: &time.facts,
+            limits: &limits,
+            plan: &time.plan,
+        }
+    );
     governor_platform::idt::set_handler(interrupts::ISA_BASE + 4, com1_interrupt);
     com1.request_interrupt();
     // SAFETY: every vector that can arrive now has a handler or reaches the
@@ -164,10 +196,33 @@ fn com1_interrupt(_frame: &Frame) {
 /// Set by `hello` once it has printed.
 static HELLO_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Says hello once a 100 ms timer has run out, with how long it took by the
+/// kernel's clock and how often the CPU halted meanwhile: the timer's
+/// interrupt is the only thing that can wake it while the task waits.
 #[embassy_executor::task]
 async fn hello(mut com1: Uart16550<PortIo>) {
-    let _ = writeln!(SerialWriter(&mut com1), "Hello from an Embassy task");
+    let halts = executor::halts();
+    let start = Instant::now();
+    Timer::after_millis(100).await;
+    let took = start.elapsed().as_micros();
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Hello from an Embassy task, after a 100 ms timer that took {took} us by the kernel's clock, with the CPU halted {} while it waited",
+        Times(executor::halts() - halts),
+    );
     HELLO_DONE.store(true, Ordering::Release);
+}
+
+/// A count of times, as "once" or "3 times".
+struct Times(u64);
+
+impl core::fmt::Display for Times {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            1 => f.write_str("once"),
+            n => write!(f, "{n} times"),
+        }
+    }
 }
 
 /// Ends a successful run under QEMU: the success code goes to isa-debug-exit,

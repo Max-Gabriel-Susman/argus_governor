@@ -31,3 +31,31 @@ pub fn drill() -> Option<governor_platform::drill::Drill> {
     let registers = unsafe { governor_platform::fw_cfg::PortIo::new() };
     governor_platform::drill::requested(registers, "kernel")
 }
+
+/// fw_cfg's file of time base limits, words separated by spaces or commas.
+const TIME_FILE: &str = "opt/governor/time";
+
+/// The time base limits the run asks for: none unless fw_cfg's
+/// `opt/governor/time` names some. An unknown word ends the run, so a typo
+/// in a test can't quietly check the default path instead.
+pub fn time_limits() -> governor_platform::clock::Limits {
+    use governor_platform::clock::Limits;
+    use governor_platform::fw_cfg::FwCfg;
+
+    // SAFETY: as in drill().
+    let registers = unsafe { governor_platform::fw_cfg::PortIo::new() };
+    let mut text = [0u8; 64];
+    let length = FwCfg::probe(registers)
+        .and_then(|mut fw_cfg| fw_cfg.read_file(TIME_FILE, &mut text))
+        .unwrap_or(0);
+    let Some(text) = text
+        .get(..length)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+    else {
+        panic!("{TIME_FILE} is longer than 64 bytes or isn't UTF-8");
+    };
+    match Limits::parse(text) {
+        Ok(limits) => limits,
+        Err(word) => panic!("{TIME_FILE} has an unknown word: {word}"),
+    }
+}

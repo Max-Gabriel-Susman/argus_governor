@@ -160,6 +160,21 @@ impl<R: Registers> LocalApic<R> {
         self.regs.read(CURRENT_COUNT)
     }
 
+    /// Starts the timer counting down from `u32::MAX` at its full clock,
+    /// masked, so its rate can be measured against another counter with
+    /// [`counted`](Self::counted). [`mask_timer`](Self::mask_timer) stops
+    /// it.
+    pub fn free_run(&mut self) {
+        self.regs.write(LVT_TIMER, MASKED);
+        self.regs.write(DIVIDE, DIVIDE_BY_1);
+        self.regs.write(INITIAL_COUNT, u32::MAX);
+    }
+
+    /// How far the timer has counted since [`free_run`](Self::free_run).
+    pub fn counted(&mut self) -> u32 {
+        u32::MAX - self.remaining()
+    }
+
     /// Masks the timer.
     pub fn mask_timer(&mut self) {
         self.regs.write(INITIAL_COUNT, 0);
@@ -286,5 +301,26 @@ mod tests {
                 (INITIAL_COUNT, 1000)
             ]
         );
+    }
+
+    #[test]
+    fn free_running_is_masked_and_counts_up_from_the_full_count() {
+        let mut apic = LocalApic::new(
+            Fake {
+                values: vec![(CURRENT_COUNT, u32::MAX - 500)],
+                ..Fake::default()
+            },
+            false,
+        );
+        apic.free_run();
+        assert_eq!(
+            apic.regs.writes,
+            [
+                (LVT_TIMER, MASKED),
+                (DIVIDE, DIVIDE_BY_1),
+                (INITIAL_COUNT, u32::MAX)
+            ]
+        );
+        assert_eq!(apic.counted(), 500);
     }
 }

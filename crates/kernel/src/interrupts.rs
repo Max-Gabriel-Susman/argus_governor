@@ -1,7 +1,8 @@
 //! The interrupt controllers: both 8259s masked, the boot CPU's local APIC
 //! on, and the I/O APIC routing the COM ports' IRQs.
 //!
-//! Vectors: ISA IRQ n arrives at 0x20 + n through the I/O APIC, the 8259s' spurious interrupts (if a masked one still
+//! Vectors: ISA IRQ n arrives at 0x20 + n through the I/O APIC, the local
+//! APIC timer at 0x40, the 8259s' spurious interrupts (if a masked one still
 //! raises one) at 0xE7 and 0xEF, and the APIC's own spurious interrupt at
 //! 0xFF. Any other vector reaches the IDT's default, which reports it as an
 //! interrupt with no handler and ends the run.
@@ -18,6 +19,8 @@ use governor_platform::pic;
 pub const ISA_BASE: u8 = 0x20;
 /// Where the 8259s' vectors move to before they're masked.
 pub const PIC_BASE: u8 = 0xE0;
+/// The local APIC timer's vector, for the time driver's wake-ups.
+pub const TIMER_VECTOR: u8 = 0x40;
 
 /// The COM ports' ISA IRQs: COM1's, COM2's, and the one COM3 and COM4 share
 /// on the box.

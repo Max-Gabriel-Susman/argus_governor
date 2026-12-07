@@ -10,6 +10,7 @@
 
 pub mod acpi;
 pub mod apic;
+pub mod clock;
 pub mod cpuid;
 pub mod devices;
 pub mod drill;
@@ -18,6 +19,7 @@ pub mod fault;
 pub mod frames;
 pub mod fw_cfg;
 pub mod gdt;
+pub mod hpet;
 pub mod idt;
 pub mod inventory;
 pub mod ioapic;

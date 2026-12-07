@@ -28,12 +28,14 @@ exceptions = [{ allow = ["BSD-3-Clause"], crate = "subtle" }]
 
 [bans]
 # Two versions of one crate is a warning. syn 2 is expected: darling, under
-# embassy-executor's macros, hasn't moved to syn 3 yet, and getrandom 0.2 is
-# what ring 0.17, under rustls, still uses.
+# embassy-executor's macros, hasn't moved to syn 3 yet; getrandom 0.2 is what
+# ring 0.17, under rustls, still uses; and embassy-time implements both
+# embedded-hal 0.2's and 1.0's delay traits.
 multiple-versions = "warn"
 skip = [
     { crate = "syn@2", reason = "darling still uses syn 2" },
     { crate = "getrandom@0.2", reason = "ring 0.17 still uses getrandom 0.2" },
+    { crate = "embedded-hal@0.2", reason = "embassy-time implements embedded-hal 0.2 and 1.0" },
 ]
 # A dependency without a version requirement can change under us. The
 # workspace's own crates are path dependencies and never published, so they
