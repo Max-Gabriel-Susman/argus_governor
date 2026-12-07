@@ -56,7 +56,7 @@ The node clamps every setpoint to the limits built into its image, exactly as th
 
 That's verified kernel loading, and it's rooted in Secure Boot only once the box has keys of our own enrolled. Until then, anyone who can write the boot medium can replace the loader that does the checking, and this document doesn't claim otherwise. [docs/ota.md](ota.md) decides the image path (netboot from the gateway's host, which serves the slot to try and falls back if the node doesn't report healthy over the serial link in time) and leaves how the loader is authenticated open.
 
-The TPM measures the image only alongside something that checks the measurement: a key sealed to expected PCR values, or a remote attestation quote. A measurement nothing checks proves nothing.
+The TPM measures the image only alongside something that checks the measurement: a key sealed to expected PCR values, or a remote attestation quote. A measurement nothing checks proves nothing. Built as a quote: the loader measures the kernel into PCR 12 and has the TPM quote PCRs 7 and 12 over a nonce the gateway left, and the gateway checks it and can withhold leases from a start that fails ([docs/attestation.md](attestation.md)), checked in QEMU with swtpm and not run on the box.
 
 **What exists for it.** The kernel is split from the loader (above), and `cargo xtask netboot` stages the image for a PXE boot, with the bench's dnsmasq in `deploy/netboot/` ([docs/netboot.md](netboot.md)). The signature, the A/B fallback and Secure Boot are what's left.
 

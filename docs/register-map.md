@@ -116,7 +116,7 @@ Each point goes in a request of its own, with function code 16 for writes and 03
 
 From milestone 5 the node runs the controller, and the gateway reaches it over a serial link: the node's COM3, Modbus RTU, with the node as the slave at unit 1 and the gateway as the only master. The gateway keeps the uplink, the store and the host's session. It relays the host's leases to the node and reads back what the node reports; it never issues a lease, and nothing it writes changes the node's limits, which come with the node's image. The rules for both ends are in `crates/node/src/link.rs`, with no I/O, and host tests check them; the node's I/O around them and the gateway's master come with the rest of milestone 5.
 
-Four blocks of holding registers, apart so a write to one can't touch another. Every 32-bit value is two registers, high word first, and the boot nonce four.
+Five blocks of holding registers, apart so a write to one can't touch another. Every 32-bit value is two registers, high word first, and the boot nonce four.
 
 | Address | Direction | What |
 | --- | --- | --- |
@@ -153,6 +153,12 @@ Four blocks of holding registers, apart so a write to one can't touch another. E
 | holding 211 to 226 | | the kernel's version, 32 bytes of text padded with zeros, high byte of each register first |
 | holding 300 to 303 | written by the gateway | a restart request: the node's boot nonce, a u64 |
 | holding 304 | | 0x5253, so a write that only happens to land here asks for nothing |
+| holding 400 | read by the gateway | the attestation block's first part: its version, 1 |
+| holding 401 to 404 | | the node's boot nonce, a u64 |
+| holding 405 to 503 | | words 0 to 98 of the attestation, below |
+| holding 504 | | the second part: its version, 1 |
+| holding 505 to 508 | | the boot nonce again, the same as 401 to 404 |
+| holding 509 to 607 | | words 99 to 197 of the attestation |
 
 The counts in 133 to 135 wrap at 65536. The boot block says how the node started, from the loader's handoff ([signed-boot.md](signed-boot.md)); the simulated node inside the gateway reports the built-in kernel with the version `simulated`. It carries the boot nonce as the telemetry does, so a record read across a restart is never taken for the new start's: the gateway reads the block once for each nonce it sees, and keeps the record only if it names the nonce it asked about. A block of another version, or with a value its register can't hold (a lease state of 3, a state of charge of 1001, a PLC state block the PLC's own map doesn't allow), is refused whole by the gateway rather than read as a guess.
 
@@ -160,6 +166,22 @@ The counts in 133 to 135 wrap at 65536. The boot block says how the node started
 - **The telemetry is read with function code 03**, all 36 registers or any part of them; anything outside 100 to 135, the lease block included, gets exception 02. Function code 06 gets exception 01: nothing on the node is written one register at a time.
 - **The boot block is read with function code 03**, all 27 registers or any part, and a write to it gets exception 02.
 - **A restart is one function code 16 write of all 5 registers at 300.** If the nonce is the node's current one and 304 holds 0x5253, the node answers with the normal response and then resets: through the reset register the firmware's FADT gives, if it's in I/O space, then the reset control port (0xCF9, 2 then 6), then the keyboard controller's reset (0xFE to port 0x64). Another start's nonce, or another word in 304, gets exception 03 and changes nothing; a write of part of the block gets exception 02. Asking with the nonce means a request made before a restart can't cause a second one. The gateway takes a request from the file `--node-restart` names, which the updater writes ([ota.md](ota.md)), and sends it only if the nonce is the one the node reports now.
+- **The attestation block is read in two parts with function code 03**, 104 registers each, since one read can't be longer than 125; any part of it can be read, and a write gets exception 02. Each part carries the boot nonce, so two parts read across a restart are never put together: the gateway drops them, and reads both again for the new start. Its 198 words, split between the parts:
+
+  | Word | What |
+  | --- | --- |
+  | 0 | the outcome: 0 quoted, 1 no TPM, 2 no nonce on the medium, 3 a step failed ([attestation.md](attestation.md#when-it-fails)) |
+  | 1 | the step that failed, 1 to 5, or 0 |
+  | 2, 3 | the failure's code, a u32, or 0 |
+  | 4 | the quote's length in bytes, at most 192, and 0 unless quoted |
+  | 5 to 20 | PCR 7, 32 bytes |
+  | 21 to 36 | PCR 12, 32 bytes |
+  | 37 to 68 | the attestation key's point, x then y, 64 bytes |
+  | 69 to 100 | the quote's signature, r then s, 64 bytes |
+  | 101 to 196 | the quote, as the TPM signed it, padded with zeros |
+  | 197 | 0 |
+
+  Bytes go two to a register, the first in the high byte. The PCRs are reported whatever the outcome, once the kernel was measured; the key, the signature and the quote only when it was quoted. The gateway refuses the block whole if a part has another version, the parts name different starts, a code or step comes without a failure, the length is over 192, or anything past the quote, or word 197, isn't zero. The node inside the gateway reports no TPM; a node from before the block answers exception 02, which the gateway logs once and doesn't ask again.
 - **Broadcasts and other units get no reply** and change nothing. A lease counts only when it's addressed to the node, so the gateway always hears whether it took.
 - **Duration from receipt, at the node.** The node counts a lease's duration from its frame's last byte, as the line timed it, not from the end of the silence after it. The gateway relays a lease with the time it held it taken off the duration, rounded down to the millisecond, and doesn't relay one with nothing left, so the relay never stretches a lease ([leases.md](leases.md#how-long-it-holds)).
 

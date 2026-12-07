@@ -18,6 +18,9 @@
 //! hasn't confirmed boots on trial, with the watchdog armed for it.
 //! Secure Boot: the loader prints whether the firmware checked its own
 //! signature (docs/secure-boot.md).
+//! The TPM: the loader measures the kernel into PCR 12 and has the TPM
+//! quote PCRs 7 and 12 over the gateway's nonce, for the gateway to check
+//! (docs/attestation.md).
 //! Then hand over to the kernel, which runs the Embassy executor (milestone
 //! 3's task moved there) and ends the run.
 //!
@@ -39,6 +42,7 @@ mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
 mod secure_boot;
+mod tpm;
 mod watchdog;
 
 use core::arch::asm;
@@ -52,7 +56,8 @@ use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use governor_platform::{gdt, idt, inventory, paging};
 use governor_proto::{
-    BootInfo, HANDOFF_MAGIC, HANDOFF_VERSION, Handoff, MemoryRegion, MemorySummary, boot_source,
+    Attestation, BootInfo, HANDOFF_MAGIC, HANDOFF_VERSION, Handoff, MemoryRegion, MemorySummary,
+    boot_source,
 };
 use uefi::prelude::*;
 
@@ -101,6 +106,11 @@ fn main() -> Status {
     };
     let mut medium = medium::open();
     let (chosen, report) = kernel::choose(&mut medium, floor);
+    // The gateway's nonce for this start's quote (docs/attestation.md).
+    let mut nonce = [0_u8; 72];
+    let nonce = medium
+        .read_small(tpm::NONCE_PATH, &mut nonce)
+        .and_then(|n| tpm::nonce(&nonce[..n]));
     // The protocols close here, while boot services still exist to close
     // them.
     drop(medium);
@@ -126,6 +136,9 @@ fn main() -> Status {
     } else {
         floor
     };
+    // The kernel's measurement into PCR 12, and the TPM's quote of it, while
+    // the firmware's TCG2 protocol is still there.
+    let attestation = tpm::attest(chosen.elf(), nonce);
 
     // SAFETY: no protocol is open, nothing allocates, and nothing below uses
     // boot services. In particular, no more uefi::println!.
@@ -241,6 +254,7 @@ fn main() -> Status {
         kernel.loaded.relocations,
         kernel.loaded.entry,
     );
+    let _ = write!(SerialWriter(&mut com1), "{}", tpm::Lines(&attestation));
     // A kernel on trial gets the watchdog armed for it, through our own
     // tables, which map the WDAT's memory registers (Devices::ranges).
     if chosen.on_trial() {
@@ -269,6 +283,7 @@ fn main() -> Status {
             security_version: chosen.manifest.security_version,
             floor: floor_now,
         },
+        attestation,
     };
     // SAFETY: the stack is loader data, mapped by the new tables, 16-byte
     // aligned at its top, and nothing else uses it. `state` stays where it
@@ -296,6 +311,7 @@ struct State {
     /// The page tables' root, and whether they use NX.
     tables: (u64, bool),
     record: Record,
+    attestation: Attestation,
 }
 
 /// Which kernel boots and why, for the Handoff.
@@ -319,6 +335,7 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         kernel,
         tables,
         record,
+        attestation,
     } = unsafe { core::ptr::read(state as *const State) };
     let _ = writeln!(
         SerialWriter(&mut com1),
@@ -368,6 +385,7 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         kernel_version: record.kernel_version,
         security_version: record.security_version,
         floor: record.floor,
+        attestation,
     };
     let _ = writeln!(
         SerialWriter(&mut com1),

@@ -28,6 +28,9 @@
 //!
 //! After each new nonce the boot record is read once, ahead of the next
 //! periodic read, and passed on as an event: which kernel that start runs.
+//! With [`Config::attest`], the attestation follows each boot record, read
+//! in its two parts, each tied to the start by its nonce, and is passed on
+//! whole as an event (docs/attestation.md).
 //! A restart the gateway asks for ([`Master::restart`]) goes out after any
 //! lease waiting, named by the nonce the gateway means, and its answer is
 //! an event: taken, refused (the node's nonce is another, so that start has
@@ -44,8 +47,9 @@ use governor_modbus::rtu::{self, MAX_ADU};
 use governor_modbus::{ExceptionCode, Registers, Request, Response};
 
 use super::{
-    BOOT, BOOT_LEN, BootRecord, LEASE, LEASE_LEN, RESTART, RESTART_LEN, TELEMETRY, TELEMETRY_LEN,
-    Telemetry, UNIT, encode_lease, encode_restart, relayed,
+    ATTEST, ATTEST_LEN, ATTEST_PART, Attestation, BOOT, BOOT_LEN, BootRecord, LEASE, LEASE_LEN,
+    RESTART, RESTART_LEN, TELEMETRY, TELEMETRY_LEN, Telemetry, UNIT, encode_lease, encode_restart,
+    relayed,
 };
 use crate::Odd;
 use crate::field::Action;
@@ -62,6 +66,8 @@ pub struct Config {
     /// How long the node has to answer, from the request's last byte to the
     /// end of the reply.
     pub timeout: Duration,
+    /// Whether each start's attestation is read after its boot record.
+    pub attest: bool,
 }
 
 impl Config {
@@ -74,6 +80,7 @@ impl Config {
             format,
             period: Duration::from_millis(200),
             timeout: Duration::from_millis(250),
+            attest: false,
         }
     }
 }
@@ -110,6 +117,11 @@ pub enum Restart {
 }
 
 /// What the master has to tell the gateway.
+///
+/// The attestation, about 450 bytes, makes every event that size. Events
+/// pass through a short queue, and this crate has no allocator to box it
+/// in, so the size difference costs a few kilobytes at most.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// The telemetry block, read just now.
@@ -149,6 +161,11 @@ pub enum Event {
         nonce: BootNonce,
         outcome: Restart,
     },
+    /// The attestation of the start with this nonce, read just now.
+    Attestation {
+        nonce: BootNonce,
+        attestation: Attestation,
+    },
     Fault(Fault),
 }
 
@@ -177,6 +194,11 @@ enum Sent {
     Read,
     /// The boot record of the start with this nonce.
     Boot(BootNonce),
+    /// A part of the attestation of the start with this nonce.
+    Attest {
+        nonce: BootNonce,
+        part: usize,
+    },
     Restart {
         nonce: BootNonce,
         /// Which try this is, from 1.
@@ -199,6 +221,10 @@ impl Sent {
             Self::Boot(_) => Request::ReadHoldingRegisters {
                 address: BOOT,
                 quantity: BOOT_LEN as u16,
+            },
+            Self::Attest { part, .. } => Request::ReadHoldingRegisters {
+                address: ATTEST + (part * ATTEST_PART) as u16,
+                quantity: ATTEST_PART as u16,
             },
             Self::Restart { words, .. } => Request::WriteMultipleRegisters {
                 address: RESTART,
@@ -227,6 +253,11 @@ pub struct Master {
     nonce: Option<BootNonce>,
     /// A start whose boot record hasn't been read yet.
     boot: Option<BootNonce>,
+    /// A start whose attestation is still to read, and the registers of
+    /// its parts read so far.
+    attest: Option<BootNonce>,
+    attest_words: [u16; ATTEST_LEN],
+    attest_parts: usize,
     /// A restart to ask for, and the tries already made.
     restart: Option<(BootNonce, u8)>,
     events: [Option<Event>; EVENTS],
@@ -250,6 +281,9 @@ impl Master {
             next_read: now,
             nonce: None,
             boot: None,
+            attest: None,
+            attest_words: [0; ATTEST_LEN],
+            attest_parts: 0,
             restart: None,
             events: [None; EVENTS],
             timeouts: 0,
@@ -332,6 +366,7 @@ impl Master {
                 }
                 // Asked again ahead of the next periodic read.
                 Sent::Boot(nonce) => self.boot = self.boot.or(Some(nonce)),
+                Sent::Attest { nonce, .. } => self.attest = self.attest.or(Some(nonce)),
                 Sent::Restart { nonce, tries, .. } => self.unanswered(nonce, tries),
                 Sent::Read => {}
             }
@@ -357,6 +392,10 @@ impl Master {
         }
         if let Some(nonce) = self.boot.take() {
             return self.send(Sent::Boot(nonce), now, out);
+        }
+        if let Some(nonce) = self.attest.take() {
+            let part = self.attest_parts;
+            return self.send(Sent::Attest { nonce, part }, now, out);
         }
         if let Some((nonce, tries)) = self.restart.take() {
             let sent = Sent::Restart {
@@ -408,7 +447,7 @@ impl Master {
                         self.confirm = Some(Confirm::Unanswered(sequence));
                     }
                     Sent::Restart { nonce, tries, .. } => self.unanswered(nonce, tries),
-                    Sent::Read | Sent::Boot(_) => {}
+                    Sent::Read | Sent::Boot(_) | Sent::Attest { .. } => {}
                 }
                 return;
             }
@@ -434,7 +473,7 @@ impl Master {
                     Err(e) => self.push(Event::Fault(Fault::Protocol(e))),
                 }
             }
-            (Sent::Read | Sent::Boot(_), Response::Exception(e)) => {
+            (Sent::Read | Sent::Boot(_) | Sent::Attest { .. }, Response::Exception(e)) => {
                 self.push(Event::Fault(Fault::Exception(e.code)));
             }
             (Sent::Boot(nonce), Response::ReadHoldingRegisters { values }) => {
@@ -445,6 +484,37 @@ impl Master {
                     // its telemetry shows the new nonce.
                     Ok(Ok((of, record))) if of == nonce && self.nonce == Some(nonce) => {
                         self.push(Event::Boot { nonce, record });
+                        if self.config.attest {
+                            self.attest = Some(nonce);
+                            self.attest_parts = 0;
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(odd)) => self.push(Event::Fault(Fault::Odd(odd))),
+                    Err(e) => self.push(Event::Fault(Fault::Protocol(e))),
+                }
+            }
+            (Sent::Attest { nonce, part }, Response::ReadHoldingRegisters { values }) => {
+                let mut words = [0_u16; ATTEST_PART];
+                let copied = values.copy_to(&mut words).map(|_| ());
+                match copied.map(|()| Attestation::part_nonce(&words, part)) {
+                    // Only a part of the start it was asked for, and of the
+                    // start the telemetry still shows.
+                    Ok(Ok(of)) if of == nonce && self.nonce == Some(nonce) => {
+                        self.attest_words[part * ATTEST_PART..][..ATTEST_PART]
+                            .copy_from_slice(&words);
+                        self.attest_parts = part + 1;
+                        if self.attest_parts * ATTEST_PART < ATTEST_LEN {
+                            self.attest = Some(nonce);
+                        } else {
+                            self.attest_parts = 0;
+                            match Attestation::decode(&self.attest_words) {
+                                Ok((_, attestation)) => {
+                                    self.push(Event::Attestation { nonce, attestation });
+                                }
+                                Err(odd) => self.push(Event::Fault(Fault::Odd(odd))),
+                            }
+                        }
                     }
                     Ok(Ok(_)) => {}
                     Ok(Err(odd)) => self.push(Event::Fault(Fault::Odd(odd))),
@@ -482,6 +552,8 @@ impl Master {
             Some(was) if was != t.boot_nonce => {
                 self.nonce = Some(t.boot_nonce);
                 self.boot = Some(t.boot_nonce);
+                self.attest = None;
+                self.attest_parts = 0;
                 // A lease waiting on this block was sent to the node that
                 // stopped; the new one has never seen it.
                 if let Some(Confirm::Unanswered(sequence) | Confirm::Refused(sequence)) =

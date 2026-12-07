@@ -18,6 +18,7 @@
 //! Under systemd (deploy/governor-gateway.service) it speaks the notify
 //! protocol, and SIGTERM stops it the way Ctrl-C does.
 
+mod attest;
 mod clock;
 mod health;
 mod link;
@@ -74,7 +75,9 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
                         [--capacity SAMPLES]
                         [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
                         [--node-parity E|O|N] [--health PATH]
-                        [--node-restart PATH]
+                        [--node-restart PATH] [--attest DIR]
+                        [--attest-key FILE] [--attest-pcr7 HEX]
+                        [--attest-require]
        governor_gateway --store-layouts
   --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
               (the default), or json, JSON lines over TCP to the host
@@ -111,6 +114,21 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
               (removes it) within a second, and asks the node only if the
               nonce is the node's current one, so a request made before a
               restart can't cause a second
+  --attest    the directory the node boots from (the netboot root's governor
+              directory, with the slots a and b): the gateway leaves a fresh
+              nonce there for each start of the node, reads the TPM quote the
+              loader took over it, and checks it (docs/attestation.md); the
+              result goes in the log and the health file
+  --attest-key
+              with --attest, a file holding the node's attestation key, 128
+              hex digits (x then y), as the health file reports it: a quote
+              signed by any other key is refused
+  --attest-pcr7
+              with --attest, PCR 7 as the box's Secure Boot state leaves it,
+              64 hex digits: a quote with any other value is refused
+  --attest-require
+              with --attest, --attest-key and --attest-pcr7, relays no lease
+              to a start of the node whose quote wasn't verified
   --store-layouts
               prints the telemetry store layouts this build reads and the one
               it writes, as JSON, and exits (the bundle's bundle.json says the
@@ -125,6 +143,16 @@ struct Options {
     node: Wire,
     health: Option<PathBuf>,
     node_restart: Option<PathBuf>,
+    attest: Option<AttestOptions>,
+}
+
+/// What `--attest` and the options with it ask for.
+#[derive(Debug, PartialEq, Eq)]
+struct AttestOptions {
+    root: PathBuf,
+    key: Option<PathBuf>,
+    pcr7: Option<[u8; 32]>,
+    require: bool,
 }
 
 /// Which way the site reaches the primary host.
@@ -196,6 +224,18 @@ async fn main() -> ExitCode {
             }
         }
     };
+    // The attestation's pins are read, and a nonce left for the node's next
+    // start, before anything else: a wrong path stops the gateway at once.
+    let gate = match &options.attest {
+        None => None,
+        Some(a) => match attest::Gate::open(&a.root, a.key.as_deref(), a.pcr7, a.require) {
+            Ok(gate) => Some(gate),
+            Err(e) => {
+                eprintln!("governor_gateway: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let (boot_nonce, new_stream) = match draw() {
         Ok(drawn) => drawn,
         Err(e) => {
@@ -252,9 +292,11 @@ async fn main() -> ExitCode {
     let (to_node, node_leases) = mpsc::channel(16);
     let (node_tx, mut node_rx) = mpsc::channel(16);
     let (restart_tx, node_restarts) = mpsc::channel(4);
+    let mut node_config = node::config(&options.node);
+    node_config.attest = gate.is_some();
     tokio::spawn(node::run(
         port,
-        node::config(&options.node),
+        node_config,
         clock,
         node_leases,
         node_restarts,
@@ -264,6 +306,9 @@ async fn main() -> ExitCode {
     // restart asked of it: both for the health file.
     let mut node_boot: Option<(BootNonce, BootRecord)> = None;
     let mut last_restart: Option<service::RestartRecord> = None;
+    // What the gateway made of the node's attestation: the start it was
+    // for, the report, and whether it was verified.
+    let mut node_attest: Option<(BootNonce, attest::Report, bool)> = None;
 
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -293,6 +338,9 @@ async fn main() -> ExitCode {
                 Some((Event::Boot { nonce, record }, _)) => {
                     info!(nonce = nonce.0, source = %record.source, fallback = record.fallback, version = %record.version(), "the node's start");
                     node_boot = Some((nonce, record));
+                }
+                Some((Event::Attestation { nonce, attestation }, _)) => {
+                    node_attest = attested(gate.as_ref(), nonce, &attestation);
                 }
                 Some((event, _)) => warn!(?event, "the node, before its first telemetry"),
                 None => {
@@ -409,6 +457,9 @@ async fn main() -> ExitCode {
     };
     // The leases relayed and not yet settled, for the log and the health.
     let mut relaying: Vec<Received> = Vec::new();
+    // When a withheld lease was last logged, so a start that stays
+    // unverified logs one line every few seconds, not one a lease.
+    let mut withheld: Option<Instant> = None;
     info!(
         boot_nonce = boot_nonce.0,
         systemd = notify.enabled(),
@@ -418,6 +469,19 @@ async fn main() -> ExitCode {
     loop {
         tokio::select! {
             Some(received) = lease_rx.recv() => {
+                let verified = node_attest
+                    .as_ref()
+                    .is_some_and(|(nonce, _, verified)| *nonce == boot_nonce && *verified);
+                if gate.as_ref().is_some_and(|g| g.require) && !verified {
+                    // The fail-safe behavior: a start that isn't known to
+                    // run one of our kernels under our Secure Boot state is
+                    // given no lease, so its own limits hold it.
+                    let now = clock.now();
+                    if withheld.is_none_or(|t| now.saturating_duration_since(t) >= WAITING) {
+                        warn!(sequence = received.lease.sequence, "lease withheld: the node's start isn't verified");
+                        withheld = Some(now);
+                    }
+                } else {
                 relaying.retain(|r| r.lease.sequence != received.lease.sequence);
                 relaying.push(Received { lease: received.lease, at: received.at });
                 if relaying.len() > 16 {
@@ -425,6 +489,7 @@ async fn main() -> ExitCode {
                 }
                 if to_node.try_send(received).is_err() {
                     warn!("the node's link is behind: a lease was dropped");
+                }
                 }
             }
             Some((event, at)) = node_rx.recv() => {
@@ -510,6 +575,9 @@ async fn main() -> ExitCode {
                             outcome,
                         });
                     }
+                    Event::Attestation { nonce, attestation } => {
+                        node_attest = attested(gate.as_ref(), nonce, &attestation);
+                    }
                     Event::Fault(fault) => warn!(?fault, "the node's reply"),
                 }
             }
@@ -556,6 +624,10 @@ async fn main() -> ExitCode {
                             .map(|(_, record)| service::NodeBoot::of(record)),
                         telemetry_age_ms: clock.now().saturating_duration_since(at).as_millis() as u64,
                         restart: last_restart.clone(),
+                        attestation: node_attest
+                            .as_ref()
+                            .filter(|(nonce, _, _)| *nonce == t.boot_nonce)
+                            .map(|(_, report, _)| report.clone()),
                     });
                     if let Err(e) = service::HealthFile::now(status, time_ms, node).write(path) {
                         warn!(path = %path.display(), "can't write the health file: {e}");
@@ -735,6 +807,45 @@ const BAUDS: [u32; 8] = [1200, 2400, 4800, 9600, 19_200, 38_400, 57_600, 115_200
 
 /// Where `--node` says the node is. A serial device's format is set once
 /// every option is read.
+/// Checks a start's attestation and logs the verdict: the report and
+/// whether it was verified, for the health file and the lease gate.
+fn attested(
+    gate: Option<&attest::Gate>,
+    nonce: BootNonce,
+    attestation: &node_link::Attestation,
+) -> Option<(BootNonce, attest::Report, bool)> {
+    let Some(gate) = gate else {
+        warn!(
+            nonce = nonce.0,
+            "an attestation the gateway didn't ask for: ignored"
+        );
+        return None;
+    };
+    let (verdict, rotated) = gate.check(nonce, attestation);
+    match &verdict {
+        attest::Verdict::Verified { slots } => {
+            info!(nonce = nonce.0, slots = %slots, "the node's start is verified")
+        }
+        attest::Verdict::Unpinned { slots, missing } => warn!(
+            nonce = nonce.0,
+            slots = %slots,
+            "the node's quote holds, but isn't verified: {missing} not pinned"
+        ),
+        attest::Verdict::Refused(why) => {
+            warn!(nonce = nonce.0, "the node's attestation is refused: {why}")
+        }
+    }
+    if let Err(e) = rotated {
+        warn!("can't leave a fresh nonce for the node's next start: {e}");
+    }
+    let verified = verdict.verified();
+    Some((
+        nonce,
+        attest::Report::of(nonce, attestation, &verdict),
+        verified,
+    ))
+}
+
 fn parse_node(text: &str) -> Result<Wire, String> {
     if text == "internal" {
         return Ok(Wire::Internal);
@@ -768,7 +879,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         node: Wire::Internal,
         health: None,
         node_restart: None,
+        attest: None,
     };
+    let mut attest_root = None;
+    let mut attest_key = None;
+    let mut attest_pcr7 = None;
+    let mut attest_require = false;
     let mut node_baud = None;
     let mut node_parity = None;
     // Sparkplug unless `--uplink json` says otherwise. `--upstream` alone
@@ -838,6 +954,16 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--health" => options.health = Some(PathBuf::from(value()?)),
             "--node-restart" => options.node_restart = Some(PathBuf::from(value()?)),
+            "--attest" => attest_root = Some(PathBuf::from(value()?)),
+            "--attest-key" => attest_key = Some(PathBuf::from(value()?)),
+            "--attest-pcr7" => {
+                let text = value()?;
+                attest_pcr7 = Some(
+                    attest::unhex::<32>(&text)
+                        .ok_or(format!("--attest-pcr7: {text}: 64 hex digits"))?,
+                );
+            }
+            "--attest-require" => attest_require = true,
             "--store-layouts" => {
                 // Asked of a build, by the tool that packs it: nothing else runs.
                 println!(
@@ -871,6 +997,31 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             return Err("--node-baud and --node-parity go with a serial device for --node".into());
         }
         Wire::Internal | Wire::Tcp(_) => {}
+    }
+    match attest_root {
+        Some(root) => {
+            // Requiring a quote that pins neither the key nor PCR 7 would
+            // admit a quote any TPM signed, of any Secure Boot state: so the
+            // gate comes only with both pins.
+            if attest_require && (attest_key.is_none() || attest_pcr7.is_none()) {
+                return Err(
+                    "--attest-require needs --attest-key and --attest-pcr7: without them a quote proves only that some TPM signed it"
+                        .into(),
+                );
+            }
+            options.attest = Some(AttestOptions {
+                root,
+                key: attest_key,
+                pcr7: attest_pcr7,
+                require: attest_require,
+            });
+        }
+        None if attest_key.is_some() || attest_pcr7.is_some() || attest_require => {
+            return Err(
+                "--attest-key, --attest-pcr7 and --attest-require go with --attest DIR".into(),
+            );
+        }
+        None => {}
     }
     if sparkplug {
         if upstream.is_some() {
@@ -1217,5 +1368,70 @@ mod tests {
             let e = options(&["--uplink", "json", flag, value]).err().unwrap();
             assert!(e.contains("is gone") && e.contains("--node"), "{flag}: {e}");
         }
+    }
+
+    #[test]
+    fn the_attestation_options_go_together_and_the_gate_needs_both_pins() {
+        let pcr7 = "11".repeat(32);
+        let o = options(&["--uplink", "json"]).unwrap().unwrap();
+        assert_eq!(o.attest, None);
+        let o = options(&["--uplink", "json", "--attest", "/srv/tftp/governor"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            o.attest,
+            Some(AttestOptions {
+                root: "/srv/tftp/governor".into(),
+                key: None,
+                pcr7: None,
+                require: false,
+            })
+        );
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--attest-require",
+            "--attest",
+            "r",
+            "--attest-key",
+            "ak.hex",
+            "--attest-pcr7",
+            &pcr7,
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            o.attest,
+            Some(AttestOptions {
+                root: "r".into(),
+                key: Some("ak.hex".into()),
+                pcr7: Some([0x11; 32]),
+                require: true,
+            })
+        );
+        let refused = |args: &[&str], why: &str| {
+            let mut all = vec!["--uplink", "json"];
+            all.extend_from_slice(args);
+            let e = options(&all).err().unwrap();
+            assert!(e.contains(why), "{args:?}: {e}");
+        };
+        refused(&["--attest-key", "ak.hex"], "go with --attest DIR");
+        refused(&["--attest-pcr7", &pcr7], "go with --attest DIR");
+        refused(&["--attest-require"], "go with --attest DIR");
+        refused(&["--attest", "r", "--attest-pcr7", "11"], "64 hex digits");
+        refused(
+            &[
+                "--attest",
+                "r",
+                "--attest-require",
+                "--attest-key",
+                "ak.hex",
+            ],
+            "needs --attest-key and --attest-pcr7",
+        );
+        refused(
+            &["--attest", "r", "--attest-require", "--attest-pcr7", &pcr7],
+            "needs --attest-key and --attest-pcr7",
+        );
     }
 }

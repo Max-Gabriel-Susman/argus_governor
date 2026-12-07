@@ -188,7 +188,7 @@ pub const HANDOFF_MAGIC: u64 = u64::from_le_bytes(*b"govhandf");
 /// The layout of [`Handoff`] this code builds and reads. A change to the
 /// struct changes it, so a loader and a kernel built apart can't misread
 /// each other.
-pub const HANDOFF_VERSION: u32 = 2;
+pub const HANDOFF_VERSION: u32 = 3;
 
 /// What the loader hands the kernel when it jumps to it (step 4.3).
 ///
@@ -234,6 +234,79 @@ pub struct Handoff {
     pub security_version: u32,
     /// The security floor, after any rise this boot.
     pub floor: u32,
+    /// What the TPM said of this start (docs/attestation.md).
+    pub attestation: Attestation,
+}
+
+/// The length of a SHA-256 digest: a PCR's value in its SHA-256 bank.
+pub const PCR_DIGEST: usize = 32;
+
+/// The longest quote structure an [`Attestation`] holds.
+pub const QUOTE_MAX: usize = 192;
+
+/// What the loader's TPM did this start, for the kernel to report to the
+/// gateway (docs/attestation.md): whether the kernel was measured and
+/// quoted, and if so the quote, its signature, the attestation key that
+/// made it and the PCR values it covers. Fixed-size fields only, like the
+/// rest of the [`Handoff`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Attestation {
+    /// One of [`attestation`]'s outcomes.
+    pub outcome: u32,
+    /// For [`attestation::FAILED`], the step that failed (one of
+    /// [`attestation::step`]) and its code: the TPM's response code, or the
+    /// firmware's status with its top bit cleared.
+    pub step: u32,
+    pub code: u32,
+    /// How many bytes of `quote` are the quote.
+    pub quote_len: u32,
+    /// PCRs 7 and 12 as the TPM read them, SHA-256 bank.
+    pub pcr7: [u8; PCR_DIGEST],
+    pub pcr12: [u8; PCR_DIGEST],
+    /// The attestation key's public point, x then y.
+    pub key: [u8; 64],
+    /// The quote's ECDSA signature, r then s.
+    pub signature: [u8; 64],
+    /// The signed quote structure (TPMS_ATTEST).
+    pub quote: [u8; QUOTE_MAX],
+}
+
+impl Attestation {
+    /// Nothing measured: no TPM, or no loader that measures.
+    pub const NONE: Self = Self {
+        outcome: attestation::NO_TPM,
+        step: 0,
+        code: 0,
+        quote_len: 0,
+        pcr7: [0; PCR_DIGEST],
+        pcr12: [0; PCR_DIGEST],
+        key: [0; 64],
+        signature: [0; 64],
+        quote: [0; QUOTE_MAX],
+    };
+}
+
+/// [`Attestation::outcome`]'s values, and the steps a failure names.
+pub mod attestation {
+    /// Measured into PCR 12 and quoted.
+    pub const QUOTED: u32 = 0;
+    /// The firmware offers no TPM 2.0 (no EFI_TCG2 protocol, or no TPM
+    /// behind it): nothing measured.
+    pub const NO_TPM: u32 = 1;
+    /// Measured, but not quoted: the medium had no nonce from the gateway.
+    pub const NO_NONCE: u32 = 2;
+    /// A step failed: [`Attestation::step`](super::Attestation::step) says
+    /// which.
+    pub const FAILED: u32 = 3;
+
+    pub mod step {
+        pub const MEASURE: u32 = 1;
+        pub const CREATE_KEY: u32 = 2;
+        pub const READ_PCRS: u32 = 3;
+        pub const QUOTE: u32 = 4;
+        pub const FLUSH: u32 = 5;
+    }
 }
 
 /// [`Handoff::boot_source`]'s values.
@@ -343,15 +416,20 @@ mod tests {
             kernel_version: *b"0.2.0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
             security_version: 2,
             floor: 1,
+            attestation: Attestation::NONE,
         }
     }
 
     #[test]
     fn the_handoff_layout_is_fixed() {
-        // Ten 8-byte fields, six 4-byte ones and the 32-byte version, with
-        // no padding: what both programs agree on, whatever either is
-        // compiled for.
-        assert_eq!(size_of::<Handoff>(), 136);
+        // Ten 8-byte fields, six 4-byte ones, the 32-byte version and the
+        // attestation, with no padding: what both programs agree on,
+        // whatever either is compiled for.
+        assert_eq!(size_of::<Attestation>(), 16 + 32 + 32 + 64 + 64 + 192);
+        assert_eq!(size_of::<Handoff>(), 136 + 400);
+        assert_eq!(core::mem::offset_of!(Handoff, attestation), 136);
+        assert_eq!(core::mem::offset_of!(Attestation, key), 80);
+        assert_eq!(core::mem::offset_of!(Attestation, quote), 208);
         assert_eq!(core::mem::offset_of!(Handoff, version), 8);
         assert_eq!(core::mem::offset_of!(Handoff, size), 12);
         assert_eq!(core::mem::offset_of!(Handoff, regions), 24);

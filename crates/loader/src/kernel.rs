@@ -226,6 +226,11 @@ pub fn choose(medium: &mut Medium, floor: u32) -> (Option<Chosen>, Report) {
 }
 
 impl Chosen {
+    /// The kernel's bytes as signed: what the TPM measures.
+    pub fn elf(&self) -> &'static [u8] {
+        self.elf
+    }
+
     /// Whether it boots on trial (governor_boot::choice::on_trial).
     pub fn on_trial(&self) -> bool {
         choice::on_trial(&Checked {

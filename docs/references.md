@@ -83,6 +83,12 @@ The public specifications and documents this repository is written from. Nothing
 - clevis's manual pages, `clevis-luks-bind(1)` and `clevis-encrypt-tpm2(1)` (`pcr_ids`, `key`), and `systemd-cryptenroll(1)`, for the state disk's encryption in `docs/deployment.md`.
 - The documentation of the `uefi`, `embassy-executor`, `tokio`, `tokio-rustls`, `rusqlite`, `serde_json`, `tracing`, `tracing-appender`, `proptest`, `ring`, `tar`, `flate2` and `libc` crates.
 
+- TCG's TPM 2.0 Library specification, Part 1 (Architecture: names and qualified names, hierarchies and primary keys, restricted signing keys, PCRs and their banks), Part 2 (Structures: TPM_ST, TPM_ALG_ID, TPM_ECC_CURVE, TPMA_OBJECT, TPMT_PUBLIC, TPML_PCR_SELECTION, TPMS_ATTEST and TPMS_QUOTE_INFO, TPMT_SIGNATURE, TPM_GENERATED_VALUE and the response codes, TPM_RC_RETRY, TPM_RC_YIELDED and TPM_RC_TESTING among them) and Part 3 (Commands: TPM2_CreatePrimary, TPM2_PCR_Read, TPM2_Quote, TPM2_FlushContext, and the password session's command layout), for `crates/boot/src/tpm.rs` and the gateway's check in `crates/gateway/src/attest.rs`.
+- TCG's PC Client Platform Firmware Profile: the PCRs the firmware uses (0 to 7, PCR 7 for the Secure Boot state and keys), those left to the operating system's loader (8 to 15), and the EV_IPL event type, for `docs/attestation.md`.
+- TCG's EFI Protocol specification: EFI_TCG2_PROTOCOL, its GetCapability, HashLogExtendEvent and SubmitCommand, and EFI_TCG2_EVENT, which the loader uses through the `uefi` crate's `tcg::v2` module.
+- swtpm's documentation (`swtpm(8)`: `socket`, `--tpmstate`, `--ctrl type=unixio`, `--server`, `--flags startup-clear`) and QEMU's TPM documentation (the `emulator` backend and the `tpm-tis` device), for `scripts/attest-check.sh`; tpm2-tools' manual pages for `tpm2_createprimary` (`-C e`, `-G`, `-a`) and `tpm2_readpublic` (`-o`, `-q`, the qualified name).
+- SEC 1 (Standards for Efficient Cryptography: the uncompressed point form, 0x04 then x and y) and FIPS 186-5's ECDSA over P-256, with `ring`'s `ECDSA_P256_SHA256_FIXED`, for checking the quote's signature.
+
 ## For the planned work
 
 - Modbus over Serial Line V1.02's timing (the 1.5 and 3.5 character silences) and its bus rules, for milestone 5's serial links.

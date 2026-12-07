@@ -11,6 +11,7 @@ use proptest::test_runner::FileFailurePersistence;
 
 use super::*;
 use crate::config::{Battery as Wired, Config as NodeConfig, Serial};
+use crate::link::Outcome;
 use crate::runtime::Runtime;
 use crate::site;
 
@@ -590,7 +591,10 @@ proptest! {
                         prop_assert_eq!(nonce, NONCE);
                         prop_assert_eq!(record, BootRecord::SIMULATED);
                     }
-                    Event::Restarted { .. } | Event::Restart { .. } | Event::Fault(_) => {
+                    Event::Restarted { .. }
+                    | Event::Restart { .. }
+                    | Event::Attestation { .. }
+                    | Event::Fault(_) => {
                         prop_assert!(false, "unexpected {event:?}");
                     }
                     Event::Telemetry(t) => prop_assert_eq!(t.boot_nonce, NONCE),
@@ -605,4 +609,182 @@ proptest! {
             prop_assert!(times <= offers, "{sequence} settled {times} times for {offers} offers");
         }
     }
+}
+
+/// An attestation like a quoted start's.
+fn quoted() -> Attestation {
+    let mut a = Attestation {
+        outcome: Outcome::Quoted,
+        pcr7: [7; 32],
+        pcr12: [12; 32],
+        key: [0x4b; 64],
+        signature: [0x51; 64],
+        quote_len: 145,
+        ..Attestation::NONE
+    };
+    a.quote[..145].fill(0xa7);
+    a
+}
+
+fn attesting() -> Config {
+    Config {
+        attest: true,
+        ..config()
+    }
+}
+
+#[test]
+fn with_attest_the_attestation_follows_the_boot_record_in_two_reads() {
+    let mut node = node(at(0));
+    node.attest(quoted());
+    let mut master = Master::new(attesting(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    assert!(matches!(
+        exchange(&mut master, &mut node, at(10))[..],
+        [Event::Boot { nonce: NONCE, .. }]
+    ));
+    // The first part: no event yet.
+    let frame = next(&mut master, at(20)).unwrap();
+    assert_eq!(&frame.1[..5], &[3, 0x01, 0x90, 0, 104]);
+    let reply = answer(&mut node, &frame, at(20)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(events(&mut master), []);
+    // The second, at 504: the whole attestation.
+    let frame = next(&mut master, at(30)).unwrap();
+    assert_eq!(&frame.1[..5], &[3, 0x01, 0xf8, 0, 104]);
+    let reply = answer(&mut node, &frame, at(30)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(
+        events(&mut master),
+        [Event::Attestation {
+            nonce: NONCE,
+            attestation: quoted()
+        }]
+    );
+    // Then only the periodic reads.
+    assert_eq!(next(&mut master, at(40)), Err(at(200)));
+}
+
+#[test]
+fn without_attest_no_attestation_is_read() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    assert_eq!(next(&mut master, at(20)), Err(at(200)));
+}
+
+#[test]
+fn a_node_without_a_loader_attests_nothing() {
+    let mut node = node(at(0));
+    let mut master = Master::new(attesting(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    exchange(&mut master, &mut node, at(20));
+    assert_eq!(
+        exchange(&mut master, &mut node, at(30)),
+        [Event::Attestation {
+            nonce: NONCE,
+            attestation: Attestation::NONE
+        }]
+    );
+}
+
+#[test]
+fn an_unanswered_part_is_asked_again_and_parts_of_two_starts_never_meet() {
+    let mut node = node(at(0));
+    node.attest(quoted());
+    let mut master = Master::new(attesting(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    exchange(&mut master, &mut node, at(20));
+    // The second part goes unanswered and is asked for again.
+    let frame = next(&mut master, at(30)).unwrap();
+    assert!(next(&mut master, at(400)).is_ok_and(|f| f == frame));
+    // Answered by a node that started again: dropped, no event.
+    let wired = NodeConfig {
+        link: Serial::rtu(19_200),
+        field: None,
+        battery: Wired::Simulated,
+    };
+    let mut second = Runtime::new(&wired, BootNonce(7), BootRecord::SIMULATED, at(0)).unwrap();
+    second.attest(quoted());
+    let reply = answer(&mut second, &frame, at(400)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(events(&mut master), []);
+    // Its telemetry shows the new start, whose record and both parts are
+    // read afresh.
+    assert!(
+        exchange(&mut master, &mut second, at(600))
+            .iter()
+            .any(|e| matches!(e, Event::Restarted { .. }))
+    );
+    exchange(&mut master, &mut second, at(610));
+    let frame = next(&mut master, at(620)).unwrap();
+    assert_eq!(&frame.1[..3], &[3, 0x01, 0x90]);
+    let reply = answer(&mut second, &frame, at(620)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(
+        exchange(&mut master, &mut second, at(630)),
+        [Event::Attestation {
+            nonce: BootNonce(7),
+            attestation: quoted()
+        }]
+    );
+}
+
+#[test]
+fn a_node_with_no_attestation_block_is_a_fault_and_not_asked_again() {
+    // The node answers the first part with exception 2, as a node from
+    // before the block does.
+    let mut master = Master::new(attesting(), at(0));
+    let mut node = node(at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    next(&mut master, at(20)).unwrap();
+    master.received(UNIT, &[0x83, 0x02]);
+    assert_eq!(
+        events(&mut master),
+        [Event::Fault(Fault::Exception(
+            ExceptionCode::IllegalDataAddress
+        ))]
+    );
+    assert_eq!(next(&mut master, at(30)), Err(at(200)));
+}
+
+#[test]
+fn a_new_start_drops_what_was_left_to_read_of_the_old_ones_attestation() {
+    let mut node = node(at(0));
+    node.attest(quoted());
+    let mut master = Master::new(attesting(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    // The first part is read; the second waits behind a lease.
+    exchange(&mut master, &mut node, at(20));
+    master.offer(&lease(3, 2000, 6000), at(30));
+    let frame = next(&mut master, at(30)).unwrap();
+    assert_eq!(frame.1[0], WRITE_MULTIPLE_REGISTERS);
+    // The write goes unanswered, so the telemetry is read, from a node
+    // that started again.
+    let wired = NodeConfig {
+        link: Serial::rtu(19_200),
+        field: None,
+        battery: Wired::Simulated,
+    };
+    let mut second = Runtime::new(&wired, BootNonce(7), BootRecord::SIMULATED, at(0)).unwrap();
+    assert!(
+        exchange(&mut master, &mut second, at(400))
+            .iter()
+            .any(|e| matches!(e, Event::Restarted { .. }))
+    );
+    // Its boot record is refused, so nothing of the new start is read yet,
+    // and nothing of the old start is read again.
+    let frame = next(&mut master, at(410)).unwrap();
+    assert_eq!(&frame.1[..3], &[3, 0x00, 0xc8]);
+    master.received(UNIT, &[0x83, 0x02]);
+    events(&mut master);
+    assert!(
+        next(&mut master, at(420)).is_err(),
+        "the old start's second part was asked for"
+    );
 }

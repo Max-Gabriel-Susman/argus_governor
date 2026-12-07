@@ -24,6 +24,12 @@
 //!   (docs/signed-boot.md). It doesn't change until the node starts again,
 //!   and the nonce ties it to that start, so a record read across a
 //!   restart isn't taken for the start before it.
+//! - **The attestation**, holding 400 to 607, read with function code 03
+//!   in two parts of 104 registers, 400 and 504, each starting with the
+//!   block's version and the boot nonce: whether the loader had the TPM
+//!   measure and quote this start, and if so the quote, its signature, the
+//!   attestation key and PCRs 7 and 12 (docs/attestation.md). Like the boot
+//!   record, it doesn't change until the node starts again.
 //! - **The restart request**, holding 300 to 304, written whole with
 //!   function code 16: the boot nonce of the start it's meant for, then a
 //!   fixed word. The node answers and then resets the machine, but only if
@@ -74,6 +80,23 @@ pub const BOOT_LEN: usize = 27;
 
 /// The boot record block's version, its first register.
 pub const BOOT_VERSION: u16 = 1;
+
+/// The attestation's block, read in [`ATTEST_PARTS`] parts of
+/// [`ATTEST_PART`] registers: a read of all of it is longer than a Modbus
+/// read can be (125 registers).
+pub const ATTEST: u16 = 400;
+pub const ATTEST_PART: usize = 104;
+pub const ATTEST_PARTS: usize = 2;
+pub const ATTEST_LEN: usize = ATTEST_PART * ATTEST_PARTS;
+
+/// The attestation block's version, the first register of each part.
+pub const ATTEST_VERSION: u16 = 1;
+
+/// The registers of each part after its version and the boot nonce.
+const ATTEST_PAYLOAD: usize = ATTEST_PART - 5;
+
+/// The longest quote the block carries, in bytes.
+pub const QUOTE_MAX: usize = 192;
 
 /// The restart request's block: the boot nonce, high word first, then
 /// [`RESTART_WORD`].
@@ -363,6 +386,206 @@ impl BootRecord {
     }
 }
 
+/// What the loader's TPM did at this start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Measured into PCR 12 and quoted.
+    Quoted,
+    /// No TPM 2.0 through the firmware, or no loader that measures (the
+    /// node inside the gateway): nothing measured.
+    NoTpm,
+    /// Measured, but the medium had no nonce from the gateway: no quote.
+    NoNonce,
+    /// A step failed, with its code (docs/attestation.md lists both).
+    Failed { step: u16, code: u32 },
+}
+
+/// The attestation: what the TPM said of this start (docs/attestation.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attestation {
+    pub outcome: Outcome,
+    /// PCRs 7 and 12, SHA-256 bank, as the TPM read them: zero when
+    /// nothing was read.
+    pub pcr7: [u8; 32],
+    pub pcr12: [u8; 32],
+    /// The attestation key's public point, x then y.
+    pub key: [u8; 64],
+    /// The quote's ECDSA signature, r then s.
+    pub signature: [u8; 64],
+    /// The quote structure the TPM signed: `quote_len` bytes of it.
+    pub quote: [u8; QUOTE_MAX],
+    pub quote_len: u16,
+}
+
+impl Attestation {
+    /// Nothing measured.
+    pub const NONE: Self = Self {
+        outcome: Outcome::NoTpm,
+        pcr7: [0; 32],
+        pcr12: [0; 32],
+        key: [0; 64],
+        signature: [0; 64],
+        quote: [0; QUOTE_MAX],
+        quote_len: 0,
+    };
+
+    /// The signed quote structure.
+    pub fn quote(&self) -> &[u8] {
+        &self.quote[..usize::from(self.quote_len).min(QUOTE_MAX)]
+    }
+
+    /// The payload: the outcome, the step and the code, the quote's
+    /// length, then the PCRs, the key, the signature and the quote, two
+    /// bytes to a register, the first in the high byte.
+    fn payload(&self) -> [u16; ATTEST_PAYLOAD * ATTEST_PARTS] {
+        let mut w = [0; ATTEST_PAYLOAD * ATTEST_PARTS];
+        let (kind, step, code) = match self.outcome {
+            Outcome::Quoted => (0, 0, 0),
+            Outcome::NoTpm => (1, 0, 0),
+            Outcome::NoNonce => (2, 0, 0),
+            Outcome::Failed { step, code } => (3, step, code),
+        };
+        w[0] = kind;
+        w[1] = step;
+        w[2..4].copy_from_slice(&split(code));
+        w[4] = self.quote_len;
+        let mut at = 5;
+        for field in [
+            &self.pcr7[..],
+            &self.pcr12[..],
+            &self.key[..],
+            &self.signature[..],
+            &self.quote[..],
+        ] {
+            for pair in field.as_chunks::<2>().0 {
+                w[at] = u16::from_be_bytes(*pair);
+                at += 1;
+            }
+        }
+        w
+    }
+
+    /// The block's registers, from holding 400, for the start with
+    /// `nonce`: each part its version, the nonce, then its share of the
+    /// payload.
+    pub fn encode(&self, nonce: BootNonce) -> [u16; ATTEST_LEN] {
+        let payload = self.payload();
+        let mut w = [0; ATTEST_LEN];
+        let n = nonce.0;
+        for (part, share) in w
+            .as_chunks_mut::<ATTEST_PART>()
+            .0
+            .iter_mut()
+            .zip(payload.as_chunks::<ATTEST_PAYLOAD>().0)
+        {
+            part[0] = ATTEST_VERSION;
+            part[1..5].copy_from_slice(&[
+                (n >> 48) as u16,
+                (n >> 32) as u16,
+                (n >> 16) as u16,
+                n as u16,
+            ]);
+            part[5..].copy_from_slice(share);
+        }
+        w
+    }
+
+    /// The start's nonce from one part's registers, checking its version.
+    pub fn part_nonce(part: &[u16], index: usize) -> Result<BootNonce, Odd> {
+        let base = ATTEST + (index * ATTEST_PART) as u16;
+        if part.len() != ATTEST_PART {
+            return Err(Odd {
+                address: base,
+                value: part.len() as u16,
+            });
+        }
+        if part[0] != ATTEST_VERSION {
+            return Err(Odd {
+                address: base,
+                value: part[0],
+            });
+        }
+        Ok(BootNonce(
+            part[1..5]
+                .iter()
+                .fold(0_u64, |acc, &x| acc << 16 | u64::from(x)),
+        ))
+    }
+
+    /// The start's nonce and the attestation the whole block's registers
+    /// carry, refusing parts of two starts, or what the block can't mean,
+    /// with the register that holds it.
+    pub fn decode(w: &[u16]) -> Result<(BootNonce, Self), Odd> {
+        if w.len() != ATTEST_LEN {
+            return Err(Odd {
+                address: ATTEST,
+                value: w.len() as u16,
+            });
+        }
+        let nonce = Self::part_nonce(&w[..ATTEST_PART], 0)?;
+        let second = Self::part_nonce(&w[ATTEST_PART..], 1)?;
+        if second != nonce {
+            return Err(Odd {
+                address: ATTEST + ATTEST_PART as u16 + 4,
+                value: w[ATTEST_PART + 4],
+            });
+        }
+        let mut payload = [0_u16; ATTEST_PAYLOAD * ATTEST_PARTS];
+        payload[..ATTEST_PAYLOAD].copy_from_slice(&w[5..ATTEST_PART]);
+        payload[ATTEST_PAYLOAD..].copy_from_slice(&w[ATTEST_PART + 5..]);
+        // The register at payload offset `i`.
+        let odd = |i: usize| {
+            let (part, offset) = (i / ATTEST_PAYLOAD, i % ATTEST_PAYLOAD);
+            Odd {
+                address: ATTEST + (part * ATTEST_PART + 5 + offset) as u16,
+                value: payload[i],
+            }
+        };
+        let code = join(payload[2], payload[3]);
+        let outcome = match (payload[0], payload[1], code) {
+            (0, 0, 0) => Outcome::Quoted,
+            (1, 0, 0) => Outcome::NoTpm,
+            (2, 0, 0) => Outcome::NoNonce,
+            (3, step, code) => Outcome::Failed { step, code },
+            (0..=2, 0, _) => return Err(odd(if payload[2] != 0 { 2 } else { 3 })),
+            (0..=2, _, _) => return Err(odd(1)),
+            _ => return Err(odd(0)),
+        };
+        let quote_len = payload[4];
+        if usize::from(quote_len) > QUOTE_MAX || (outcome != Outcome::Quoted && quote_len != 0) {
+            return Err(odd(4));
+        }
+        let mut a = Self {
+            outcome,
+            quote_len,
+            ..Self::NONE
+        };
+        let mut at = 5;
+        for field in [
+            &mut a.pcr7[..],
+            &mut a.pcr12[..],
+            &mut a.key[..],
+            &mut a.signature[..],
+            &mut a.quote[..],
+        ] {
+            for pair in field.as_chunks_mut::<2>().0 {
+                *pair = payload[at].to_be_bytes();
+                at += 1;
+            }
+        }
+        // The spare register, and the quote's bytes past its length, are
+        // zero: anything else isn't this layout.
+        if let Some(i) = (at..payload.len()).find(|&i| payload[i] != 0) {
+            return Err(odd(i));
+        }
+        let quote_start = 5 + 16 + 16 + 32 + 32;
+        if let Some(i) = (usize::from(quote_len)..QUOTE_MAX).find(|&i| a.quote[i] != 0) {
+            return Err(odd(quote_start + i / 2));
+        }
+        Ok((nonce, a))
+    }
+}
+
 /// The restart request's registers, for the start with `nonce`.
 pub fn encode_restart(nonce: BootNonce) -> [u16; RESTART_LEN] {
     let n = nonce.0;
@@ -555,6 +778,10 @@ pub trait Node {
     fn telemetry(&self, now: Instant) -> Telemetry;
     /// The boot record.
     fn boot(&self) -> BootRecord;
+    /// The attestation: none unless the node's loader measured it.
+    fn attestation(&self) -> Attestation {
+        Attestation::NONE
+    }
     /// A restart request for the start with `nonce`: true if that is this
     /// start, and the node will reset once the reply has gone.
     fn restart(&mut self, nonce: BootNonce) -> bool;
@@ -589,7 +816,7 @@ impl Slave {
         }
         let exception =
             |function: u8, code: ExceptionCode| Response::Exception(Exception { function, code });
-        let words: [u16; TELEMETRY_LEN];
+        let words: [u16; ATTEST_LEN];
         let response = match Request::decode(pdu) {
             Err(e) => {
                 // Nothing to answer a frame so broken there's no function
@@ -638,7 +865,9 @@ impl Slave {
             Ok(Request::ReadHoldingRegisters { address, quantity }) => {
                 // The block the read starts in, and where in it; a read
                 // stays inside one block.
-                let (start, len) = if address >= BOOT {
+                let (start, len) = if address >= ATTEST {
+                    (usize::from(address - ATTEST), ATTEST_LEN)
+                } else if address >= BOOT {
                     (usize::from(address - BOOT), BOOT_LEN)
                 } else if address >= TELEMETRY {
                     (usize::from(address - TELEMETRY), TELEMETRY_LEN)
@@ -647,12 +876,12 @@ impl Slave {
                 };
                 let end = start.saturating_add(usize::from(quantity));
                 if end <= len {
-                    let mut all = [0; TELEMETRY_LEN];
-                    if len == BOOT_LEN {
-                        let nonce = node.telemetry(at).boot_nonce;
-                        all[..BOOT_LEN].copy_from_slice(&node.boot().encode(nonce));
-                    } else {
-                        all = node.telemetry(at).encode();
+                    let mut all = [0; ATTEST_LEN];
+                    let nonce = node.telemetry(at).boot_nonce;
+                    match len {
+                        ATTEST_LEN => all = node.attestation().encode(nonce),
+                        BOOT_LEN => all[..BOOT_LEN].copy_from_slice(&node.boot().encode(nonce)),
+                        _ => all[..TELEMETRY_LEN].copy_from_slice(&node.telemetry(at).encode()),
                     }
                     words = all;
                     Response::ReadHoldingRegisters {

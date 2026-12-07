@@ -35,7 +35,7 @@ use governor_modbus::rtu::MAX_ADU;
 use governor_modbus::rtu::line::{Arrival, Event, Receiver, Timing};
 use governor_node::config::{self, Config, Direction};
 use governor_node::field::Action;
-use governor_node::link::{Battery, BootRecord, Plc};
+use governor_node::link::{Attestation, Battery, BootRecord, Plc};
 use governor_node::runtime::Runtime;
 use governor_node::watchdog::{self as feeding, Decision, Feeder};
 use governor_platform::acpi::ResetRegister;
@@ -299,14 +299,16 @@ pub fn start(
     bytes: &[u8],
     random: Option<u64>,
     boot: BootRecord,
+    attestation: Attestation,
     devices: &Devices,
     ports: &[Option<comports::Port>; 4],
 ) -> Result<Started, Problem> {
     let config = Config::decode(bytes).map_err(Problem::Config)?;
     let boot_nonce = BootNonce::from_random(random.ok_or(Problem::NoRandom)?);
     let now = time::now_ns();
-    let runtime =
+    let mut runtime =
         Runtime::new(&config, boot_nonce, boot, instant(now)).map_err(Problem::Runtime)?;
+    runtime.attest(attestation);
     let (link_port, link) = open("COM3", ports[2], &config.link)?;
     let field = match &config.field {
         Some(f) => Some(open("COM2", ports[1], &f.serial)?),

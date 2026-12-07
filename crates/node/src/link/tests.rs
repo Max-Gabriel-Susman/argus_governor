@@ -236,6 +236,10 @@ impl Node for Bench {
         record()
     }
 
+    fn attestation(&self) -> Attestation {
+        attested()
+    }
+
     fn restart(&mut self, nonce: BootNonce) -> bool {
         self.restarts.push(nonce);
         nonce == self.controller.boot_nonce()
@@ -473,6 +477,134 @@ fn the_boot_record_is_read_whole_or_in_part_and_nothing_past_it() {
     assert_eq!(&reply, &[3, 2, 0, 2]);
     // Between the blocks, across the end of either, and the restart block.
     for (address, quantity) in [(136, 64), (199, 1), (199, 2), (226, 2), (227, 1), (300, 5)] {
+        let reply = ask(&mut bench, UNIT, &read(address, quantity), Instant::ZERO).unwrap();
+        assert_eq!(
+            exception_of(&reply),
+            Some(ExceptionCode::IllegalDataAddress),
+            "{quantity} from {address}"
+        );
+    }
+}
+
+/// The attestation the bench serves: a quoted start.
+fn attested() -> Attestation {
+    let mut a = Attestation {
+        outcome: Outcome::Quoted,
+        pcr7: core::array::from_fn(|i| i as u8),
+        pcr12: core::array::from_fn(|i| 0x80 | i as u8),
+        key: [0x4b; 64],
+        signature: [0x51; 64],
+        quote_len: 145,
+        ..Attestation::NONE
+    };
+    a.quote[..145].fill(0xa7);
+    a
+}
+
+#[test]
+fn the_attestation_goes_in_two_parts_each_tied_to_the_start() {
+    let words = attested().encode(NONCE);
+    assert_eq!(words.len(), 208);
+    for part in [&words[..104], &words[104..]] {
+        assert_eq!(&part[..5], &[1, 0x0012, 0x3456, 0x789A, 0xBCDE]);
+    }
+    // Quoted, no step, no code, 145 bytes of quote, then PCR 7 from its
+    // first byte.
+    assert_eq!(&words[5..12], &[0, 0, 0, 0, 145, 0x0001, 0x0203]);
+    // The quote starts at payload register 5 + 16 + 16 + 32 + 32 = 101, so
+    // its last byte, byte 144, is the high byte of payload register 173:
+    // in the second part, past its own 5.
+    assert_eq!(words[104 + 5 + 173 - 99], 0xa700);
+    assert_eq!(Attestation::decode(&words), Ok((NONCE, attested())));
+    assert_eq!(attested().quote().len(), 145);
+    for a in [
+        Attestation::NONE,
+        Attestation {
+            outcome: Outcome::NoNonce,
+            ..attested_unquoted()
+        },
+        Attestation {
+            outcome: Outcome::Failed {
+                step: 4,
+                code: 0x8000_0007,
+            },
+            ..attested_unquoted()
+        },
+    ] {
+        assert_eq!(
+            Attestation::decode(&a.encode(BootNonce(9))),
+            Ok((BootNonce(9), a))
+        );
+    }
+}
+
+fn attested_unquoted() -> Attestation {
+    Attestation {
+        quote: [0; QUOTE_MAX],
+        quote_len: 0,
+        ..attested()
+    }
+}
+
+#[test]
+fn an_attestation_that_cant_mean_anything_is_refused() {
+    let words = attested().encode(NONCE);
+    let with = |at: usize, value: u16| {
+        let mut w = words;
+        w[at] = value;
+        Attestation::decode(&w)
+    };
+    let odd = |at: usize, value: u16| {
+        Err(Odd {
+            address: ATTEST + at as u16,
+            value,
+        })
+    };
+    assert_eq!(with(0, 2), odd(0, 2), "another version");
+    assert_eq!(
+        with(104, 2),
+        odd(104, 2),
+        "another version in the second part"
+    );
+    assert_eq!(with(108, 0xBCDF), odd(108, 0xBCDF), "parts of two starts");
+    assert_eq!(with(5, 4), odd(5, 4), "an outcome past failed");
+    assert_eq!(with(6, 1), odd(6, 1), "a step without a failure");
+    assert_eq!(with(8, 1), odd(8, 1), "a code without a failure");
+    assert_eq!(with(9, 193), odd(9, 193), "a quote longer than the block");
+    assert_eq!(with(207, 1), odd(207, 1), "the spare register");
+    // A byte of quote past its length.
+    assert_eq!(with(9, 144), odd(104 + 5 + 173 - 99, 0xa700));
+    // A quote on a start that wasn't quoted.
+    let mut w = Attestation {
+        outcome: Outcome::NoNonce,
+        ..attested_unquoted()
+    }
+    .encode(NONCE);
+    w[9] = 1;
+    assert_eq!(Attestation::decode(&w), odd(9, 1));
+    assert_eq!(Attestation::decode(&words[..207]), odd(0, 207));
+}
+
+#[test]
+fn the_attestation_is_read_in_parts_and_nothing_past_it() {
+    let mut bench = Bench::new();
+    let read = |address, quantity| Request::ReadHoldingRegisters { address, quantity };
+    let mut words = [0; ATTEST_LEN];
+    for part in 0..ATTEST_PARTS {
+        let address = ATTEST + (part * ATTEST_PART) as u16;
+        let reply = ask(&mut bench, UNIT, &read(address, 104), Instant::ZERO).unwrap();
+        let Response::ReadHoldingRegisters { values } = Response::decode(&reply).unwrap() else {
+            panic!("a read");
+        };
+        values
+            .copy_to(&mut words[part * ATTEST_PART..][..ATTEST_PART])
+            .unwrap();
+    }
+    assert_eq!(Attestation::decode(&words), Ok((NONCE, attested())));
+    // The outcome alone.
+    let reply = ask(&mut bench, UNIT, &read(405, 1), Instant::ZERO).unwrap();
+    assert_eq!(&reply, &[3, 2, 0, 0]);
+    for (address, quantity) in [(399, 1), (500, 109), (600, 9), (608, 1), (700, 1)] {
         let reply = ask(&mut bench, UNIT, &read(address, quantity), Instant::ZERO).unwrap();
         assert_eq!(
             exception_of(&reply),
@@ -767,6 +899,38 @@ proptest! {
     ) {
         let r = BootRecord { source, fallback, version, security_version, floor };
         prop_assert_eq!(BootRecord::decode(&r.encode(BootNonce(nonce))), Ok((BootNonce(nonce), r)));
+    }
+
+    #[test]
+    fn any_attestation_reads_back_as_it_was_written(
+        kind in 0_u8..4,
+        step in any::<u16>(),
+        code in any::<u32>(),
+        pcr7 in any::<[u8; 32]>(),
+        key in any::<[u8; 32]>(),
+        len in 0_usize..=QUOTE_MAX,
+        fill in any::<u8>(),
+        nonce in any::<u64>(),
+    ) {
+        let outcome = match kind {
+            0 => Outcome::Quoted,
+            1 => Outcome::NoTpm,
+            2 => Outcome::NoNonce,
+            _ => Outcome::Failed { step, code },
+        };
+        let mut a = Attestation { outcome, pcr7, pcr12: key, ..Attestation::NONE };
+        a.key[..32].copy_from_slice(&key);
+        a.signature[32..].copy_from_slice(&pcr7);
+        if outcome == Outcome::Quoted {
+            a.quote[..len].fill(fill);
+            a.quote_len = len as u16;
+        }
+        prop_assert_eq!(Attestation::decode(&a.encode(BootNonce(nonce))), Ok((BootNonce(nonce), a)));
+    }
+
+    #[test]
+    fn no_block_decodes_into_a_panic(words in prop::collection::vec(any::<u16>(), 208)) {
+        let _ = Attestation::decode(&words);
     }
 
     /// A restart request is only ever the five registers that name a

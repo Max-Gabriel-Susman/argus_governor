@@ -103,6 +103,8 @@ pub struct NodeHealth {
     pub telemetry_age_ms: u64,
     /// What came of the last restart asked for.
     pub restart: Option<RestartRecord>,
+    /// What the gateway made of this start's attestation, with `--attest`.
+    pub attestation: Option<crate::attest::Report>,
 }
 
 /// The node's boot record, as the health file has it.
@@ -278,6 +280,7 @@ mod tests {
                 boot_nonce: nonce_text(BootNonce(0xAA)),
                 outcome: "taken",
             }),
+            attestation: None,
         };
         let json =
             serde_json::to_value(HealthFile::now(LinkStatus::default(), 1, Some(node))).unwrap();

@@ -26,6 +26,9 @@ env:
   # The Secure Boot check fails rather than skips without OVMF's Secure
   # Boot build, sbsigntool or efitools.
   SECURE_BOOT_CHECK_STRICT: "1"
+  # The attestation check fails rather than skips without swtpm and
+  # tpm2-tools.
+  ATTEST_CHECK_STRICT: "1"
   # The access drill fails rather than skips without root or OpenSSH, and
   # since the container can't make a mount namespace, it changes
   # /etc/passwd and its kin in place, which a throwaway container allows.

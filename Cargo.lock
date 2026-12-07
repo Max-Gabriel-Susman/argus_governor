@@ -431,6 +431,7 @@ name = "governor_gateway"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "governor_boot",
  "governor_core",
  "governor_modbus",
  "governor_mqtt",
@@ -439,6 +440,7 @@ dependencies = [
  "governor_uplink",
  "libc",
  "proptest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

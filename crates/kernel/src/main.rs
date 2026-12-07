@@ -256,7 +256,17 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
             security_version: handoff.security_version,
             floor: handoff.floor,
         };
-        match node::start(&config[..length], random, boot, &devices, &com_ports) {
+        // What the loader's TPM said of this start, for the node link's
+        // attestation block (docs/attestation.md).
+        let attestation = attestation(&handoff.attestation);
+        match node::start(
+            &config[..length],
+            random,
+            boot,
+            attestation,
+            &devices,
+            &com_ports,
+        ) {
             Ok(started) => started,
             Err(problem) => panic!("the node can't start: {problem}"),
         }
@@ -391,4 +401,39 @@ fn finish() -> ! {
 #[cfg(not(feature = "qemu"))]
 fn finish() -> ! {
     halt::forever()
+}
+
+/// The loader's attestation as the node link serves it. An outcome or a
+/// length the link doesn't know is served as a failure, so the gateway
+/// never takes it for a quote.
+fn attestation(a: &governor_proto::Attestation) -> governor_node::link::Attestation {
+    use governor_node::link::{Attestation, Outcome, QUOTE_MAX};
+    use governor_proto::attestation as raw;
+    let len = a.quote_len as usize;
+    let outcome = match a.outcome {
+        raw::QUOTED if len <= QUOTE_MAX => Outcome::Quoted,
+        raw::NO_TPM => Outcome::NoTpm,
+        raw::NO_NONCE => Outcome::NoNonce,
+        raw::FAILED => Outcome::Failed {
+            step: a.step as u16,
+            code: a.code,
+        },
+        other => Outcome::Failed {
+            step: 0,
+            code: other,
+        },
+    };
+    let mut out = Attestation {
+        outcome,
+        pcr7: a.pcr7,
+        pcr12: a.pcr12,
+        key: a.key,
+        signature: a.signature,
+        ..Attestation::NONE
+    };
+    if outcome == Outcome::Quoted {
+        out.quote[..len].copy_from_slice(&a.quote[..len]);
+        out.quote_len = len as u16;
+    }
+    out
 }

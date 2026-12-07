@@ -86,7 +86,14 @@
 #      altered and other-key loaders refused, and a second enrollment
 #      refused once setup mode is over. Without that build, sbsigntool or
 #      efitools it says SKIP and passes, unless SECURE_BOOT_CHECK_STRICT is
-#      1, as in CI;
+#      1, as in CI; and the node's attestation (scripts/attest-check.sh),
+#      netbooted with swtpm as its TPM: the loader's quote of PCRs 7 and 12
+#      over the gateway's nonce, the gateway's check unpinned, refused for
+#      another PCR 7, verified with both pins, verified again at the next
+#      start, refused for a nonce it didn't leave, and refused with no TPM,
+#      leases withheld from every start not verified, and the attestation
+#      key worked out apart with tpm2-tools. Without swtpm and tpm2-tools
+#      it says SKIP and passes, unless ATTEST_CHECK_STRICT is 1, as in CI;
 #  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -509,6 +516,9 @@ scripts/node-restart-check.sh
 
 step "Secure Boot with our own keys, under TCG"
 scripts/secure-boot-check.sh
+
+step "The node's attestation, under TCG"
+scripts/attest-check.sh
 
 step "Dependency policy"
 cargo deny check

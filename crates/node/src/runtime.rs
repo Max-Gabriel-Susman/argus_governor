@@ -24,7 +24,7 @@ use governor_modbus::rtu::MAX_ADU;
 
 use crate::config::{Battery as Wired, Config};
 use crate::field::{self, Action, Command, Master};
-use crate::link::{self, BootRecord, Slave, Telemetry};
+use crate::link::{self, Attestation, BootRecord, Slave, Telemetry};
 use crate::sim::SimBattery;
 use crate::site;
 
@@ -103,6 +103,8 @@ pub struct Runtime {
     link_dropped: u32,
     field_dropped: u32,
     boot: BootRecord,
+    /// What the loader's TPM said of this start.
+    attestation: Attestation,
     /// The gateway asked for a restart of this start, and was answered.
     restart: bool,
 }
@@ -148,6 +150,7 @@ impl Runtime {
             link_dropped: 0,
             field_dropped: 0,
             boot,
+            attestation: Attestation::NONE,
             restart: false,
         })
     }
@@ -155,6 +158,12 @@ impl Runtime {
     /// The boot record the link serves.
     pub fn boot(&self) -> BootRecord {
         self.boot
+    }
+
+    /// The attestation the link serves, as the loader handed it over: none
+    /// until this is called.
+    pub fn attest(&mut self, attestation: Attestation) {
+        self.attestation = attestation;
     }
 
     /// Whether the gateway has asked for this start to end. The caller
@@ -296,6 +305,10 @@ impl link::Node for View<'_> {
 
     fn boot(&self) -> BootRecord {
         self.0.boot
+    }
+
+    fn attestation(&self) -> Attestation {
+        self.0.attestation
     }
 
     fn restart(&mut self, nonce: BootNonce) -> bool {

@@ -16,6 +16,11 @@ governor_node = { workspace = true }
 # The Sparkplug B uplink, the default (given --certs DIR): its rules, and MQTT
 # over TLS.
 governor_sparkplug = { workspace = true }
+# The TPM quote's layout, for checking the node's attestation (--attest).
+governor_boot = { workspace = true }
+# ECDSA P-256 and SHA-256 for that check: ring, which the workspace has for
+# TLS already.
+ring = { workspace = true }
 governor_mqtt = { workspace = true, features = ["tls"] }
 rustls = { workspace = true }
 getrandom = { workspace = true }
