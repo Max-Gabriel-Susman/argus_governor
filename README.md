@@ -12,6 +12,45 @@ UEFI firmware → governor_loader (UEFI app, uefi crate) → Embassy application
 
 Development happens in QEMU first, on a q35 machine with OVMF firmware and a Goldmont CPU model like the box's, then on the box itself.
 
+![The DIN rail with the trip running: the Arduino Opta, a relay standing in for the contactor, and the green lamp lit for the battery controller's enable](docs/images/rail.jpg)
+
+## At a glance
+
+The site is laid out on the Purdue model, from fleet operations at the top down to the process at the bottom. Solid links run on the bench today. Dotted ones are milestone 5's, built and checked in QEMU but not yet run on the box: with them, site control moves onto the node and each level talks only to its neighbors. Until then the gateway runs site control itself and drives the simulated battery over Modbus TCP. [The bench](#the-bench) has the hardware.
+
+```mermaid
+flowchart TB
+  subgraph L45["Levels 4 and 5: fleet operations, stood in for on the dev box"]
+    adapter["Decoder adapter<br>the Argus decoder's four intents"]
+    host["Primary host<br>the stand-in now, Ignition later"]
+    broker["Mosquitto<br>the MQTT broker"]
+  end
+  subgraph L3["Level 3: site operations"]
+    gw["governor_gateway on Ubuntu<br>leases, SQLite store-and-forward,<br>a Sparkplug B edge node"]
+  end
+  subgraph L2["Level 2: site control"]
+    edgenode["The node, bare metal on the Atom box<br>boots on the box today, runs site control<br>in QEMU at milestone 5"]
+  end
+  subgraph L1["Level 1: basic control"]
+    plc["Arduino Opta<br>the trip, in Structured Text"]
+    bat["Battery controller<br>simulated"]
+  end
+  subgraph L0["Level 0: the process"]
+    contactor["Contactor<br>a 24 V relay on the bench"]
+    cells["Battery<br>simulated"]
+  end
+  adapter -->|step commands| host
+  host ---|leases down, telemetry up| broker
+  broker ---|Sparkplug B over TLS| gw
+  gw -.-|Modbus RTU over serial, milestone 5| edgenode
+  edgenode -.-|Modbus RTU over RS-485, milestone 5| plc
+  edgenode -.-|the same RS-485 bus| bat
+  gw ---|Modbus TCP until milestone 5| bat
+  plc ---|relay 1 and its feedback| contactor
+  plc -->|relay 2, the enable| bat
+  contactor --- cells
+```
+
 ## Scope
 
 This is a learning and portfolio project. The lease timeout and the local limits are protective limits: without a valid lease, the output ramps down to 0 W as fast as the limits allow. The PLC's trip is fail-safe behavior: it de-energizes, dropping the battery's enable and opening its contactor. None of them is a certified safety function, and nothing here has been evaluated against IEC 61508, UL 1741 or UL 9540. The battery and its controller are simulated.
@@ -36,7 +75,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Done: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime from the published schema, the site's metrics, the session as a state machine, the [host's side of it](#the-hosts-side-of-the-session), and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node), its session as a state machine, and the host's check that takes each of its steps once, with `governor_input --sparkplug` running that node, tested against the bench's broker, and the stand-in host taking its steps with `--input-node`, tested with the test playing the adapter through its session; and `governor_mqtt`, the [MQTT 3.1.1 client](#the-mqtt-client): the packets and the client's session with no I/O, with unit and property tests, and behind features, the task that runs a session over a stream, tested against a real mosquitto, and TLS 1.3 from our own authority with a client certificate, tested against a TLS server in the test and against the bench's broker; and the gateway's [Sparkplug uplink](#the-gateways-sparkplug-uplink), its default, which needs only `--certs DIR`, tested against the bench's broker with the test playing the host; and the stand-in host's [Sparkplug mode](#the-stand-in-hosts-sparkplug-mode), the sites' primary host over the broker, tested the same way with the test playing a site, and the two run together through the broker by `scripts/sparkplug-e2e.sh` in CI, and through the [outage drill over Sparkplug](#over-sparkplug), also in CI: the four outages, both promises, and from the host's side each birth heard before any data, a killed gateway's will, and replays flagged with their original times, and the link's [bytes per site per day](#bandwidth) over Sparkplug beside JSON lines'. With the drill passing over Sparkplug, it's the gateway's default uplink, and `--uplink json` asks for the JSON-lines link. [docs/sparkplug.md](docs/sparkplug.md) has the rules |
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to, and a project export written by hand (the tags, the Perspective view and the alarms for state of charge, the lease and the PLC's trip), checked against the repository but not yet imported. The gateway's Sparkplug uplink is in, but untried against Ignition |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
-| PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for the Arduino Opta under OpenPLC v4, checked compiled, and an earlier version built in the editor and uploaded to the Opta, where on the bench it started in TRIPPED, a reset with the heartbeat healthy took it to RUNNING through I1's feedback, and the register map matched (coil 0 and discrete input 0 answering, as the board's firmware has them); the timings, the soak and the current version's button and held-off outputs are still to be checked on the board: [`plc/governor_plc`](#the-plcs-trip), an editor project compiled with STruC++ the way OpenPLC Editor 4.4.0 does and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`; a PLC stand-in that runs that compiled program on the real clock behind Modbus TCP and RTU, and drill 2 in the outage drill, where the gateway dies and the stand-in trips on its own, over JSON lines and over Sparkplug, both run by `scripts/ci.sh`; and for the Opta, its RTU server beside TCP, the workstation's udev rules, an optional missing-pulse output, a hang test, and the acceptance test as steps with a soak script that passes against the stand-in ([docs/opta.md](docs/opta.md)). The acceptance test on the board (milestone 5b) comes next |
+| PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for the Arduino Opta under OpenPLC v4, checked compiled, and an earlier version built in the editor and uploaded to the Opta, where on the bench it started in TRIPPED, a reset with the heartbeat healthy took it to RUNNING through I1's feedback and lit the lamp (the photo at the top), and the register map matched (coil 0 and discrete input 0 answering, as the board's firmware has them); the timings, the soak and the current version's button and held-off outputs are still to be checked on the board: [`plc/governor_plc`](#the-plcs-trip), an editor project compiled with STruC++ the way OpenPLC Editor 4.4.0 does and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`; a PLC stand-in that runs that compiled program on the real clock behind Modbus TCP and RTU, and drill 2 in the outage drill, where the gateway dies and the stand-in trips on its own, over JSON lines and over Sparkplug, both run by `scripts/ci.sh`; and for the Opta, its RTU server beside TCP, the workstation's udev rules, an optional missing-pulse output, a hang test, and the acceptance test as steps with a soak script that passes against the stand-in ([docs/opta.md](docs/opta.md)). The acceptance test on the board (milestone 5b) comes next |
 | 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a report from the wrong site's certificate, a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's kernel goes through the same updater (milestone 6 below) |
 | 4d Remote access | Short SSH certificates for one site and one role, an outbound tunnel to a relay, the PLC only through a grant that names it, a reaper for sessions that outlive their grant, and revocation through the update channel, with the threat model | Built, checked in CI's container, not run on the box or a real relay: `governor_access` and `governor_reaper` ([docs/remote-access.md](docs/remote-access.md#as-built)), the gateway's sshd, the tunnel and the reaper's units in `deploy/`, and the access drill (`scripts/access-drill.sh`) through grants for the PLC and a shell, refused certificates, a grant running out mid-session, the relay going away and back, and a revocation carried by the updater |
 | Secure Boot | The loader checked by the firmware: UEFI Secure Boot with the project's own platform key, key exchange key and db, made offline, enrolled by an app of our own, and the loader signed with the db key | Built, checked in QEMU under TCG, not enrolled on the box: [docs/secure-boot.md](docs/secure-boot.md), `scripts/secure-boot-keys.sh` for the keys, `governor_enroll` for setup mode, `cargo xtask sign-loader`, and `scripts/secure-boot-check.sh` in `scripts/ci.sh`, which enrolls test keys into OVMF's Secure Boot build and shows a signed loader booting and unsigned, altered and other-key loaders refused. Enrolling on the box waits for its BIOS 2.0 update. [docs/ota.md](docs/ota.md#how-the-loader-is-authenticated) had left this open |
@@ -85,6 +124,31 @@ Here COM1 to COM4 name the ports by address, in the order the firmware setup and
 | COM4 | 0x2E8 | 7 | ttyS3 | COM1 |
 
 So the console is on the connector labeled COM4, and COM2's RS-485 should be on the one labeled COM3. The RS-485 check confirms which connector the setting reaches before milestone 5 relies on it.
+
+## The bench
+
+One DIN rail, in the photo at the top, carries Level 1 and the bench's stand-in for Level 0. The Arduino Opta runs the trip. Its relay 1 drives a 24 V relay standing in for the contactor, whose second pole comes back to input I1 as the contactor's feedback, and its relay 2 lights a green lamp standing in for the battery controller's enable, so a trip shows as the lamp going out, then the relay dropping out. The battery and its controller are simulated. In the photo an earlier build of the trip is in its RUNNING state, with the lamp lit. The rest of its acceptance test (milestone 5b) is in [docs/opta.md](docs/opta.md#the-acceptance-test).
+
+| Part | Its job |
+| --- | --- |
+| Arduino Opta RS485 (AFX00001) | The PLC: the trip in Structured Text, Modbus TCP on its Ethernet port and Modbus RTU on its RS-485 terminals. Its USER button is the trip's local reset |
+| A DPDT relay with a 24 V DC coil (VAMRONE YJ2N-LY) in a DIN socket, with a 1N4007 across the coil | The contactor's stand-in, on relay 1, with its second pole as the feedback contact to I1. The diode keeps the coil's turn-off spike from arcing the Opta's relay contact |
+| A green 22 mm pilot lamp | The battery controller's enable, on relay 2 |
+| A Mean Well GST60A24, 24 V at 2.5 A | The panel's supply. It goes into hiccup mode at 105 to 150% load, before a fuse would act |
+| Two fuse terminals with slow-blow fuses, 1 A and 2 A | Disconnects and branch protection: 1 A for the Opta, 2 A for the relays' loads |
+| Three jumpered terminal blocks | The 0 V bus, which nothing on the panel connects to earth |
+| A Waveshare USB TO RS485/422, isolated | The dev box on the RS-485 bus, at one end of it. Its isolation protects the dev box |
+| A DB9 breakout with screw terminals | The bus's other end, on the box's COM2 (the connector labeled COM3), where its terminator and bias go |
+
+Relay 1 switches +24 V to the relay's coil, and relay 2 switches it to the lamp. The relay's second pole takes +24 V on its common, so its normally open contact puts 24 V on I1 while the coil is energized. The RS-485 pair is wired by signal, not by letter, since the devices on it letter it differently: DATA+ is the Opta's B(+) and the Waveshare's TA. The 24 V supply feeds the two fuse terminals, whose supply sides are jumpered together: the 1 A fuse feeds the Opta's +, and the 2 A fuse feeds relay 1's A terminal, hopped to relay 2's. Everything returns to the 0 V bus.
+
+### How it's cabled
+
+- **The field network**: the dev box's second USB Ethernet adapter and the Opta's Ethernet port, through a 5-port switch. It has static addresses on a subnet of its own, with the Opta at 10.98.0.10, no DHCP, no default route, and no link to any other network. Anything on it can write the PLC's registers, so being cut off is what makes it trusted. The box's eno2 joins it at milestone 7.
+- **The console**: an FTDI USB to RS-232 adapter and a null modem to the connector labeled COM4, at 115200 8N1. Milestone 5's gateway link is a second adapter and null modem, on the connector labeled COM2.
+- **Netboot**, with the boot work before milestone 5: the dev box's first USB Ethernet adapter on a direct cable to eno1, with DHCP and TFTP bound to that adapter alone.
+- **The RS-485 bus**: from the breakout on the box's COM2 to the Opta's terminals and on to the Waveshare, so the Opta sits on the line rather than on a stub. It's terminated with 120 ohm at both ends and biased at COM2's end from one of the box's USB ports, as [the roadmap's RTU checklist](docs/roadmap.md#the-rtu-checklist) describes, so the box stays on whenever the bus is in use. COM2's RS-485 check on the box sets it up and measures it, and is still to come.
+- **Power**: the box on its own 12 V adapter, and the panel on the 24 V supply. The Opta's USB-C goes to the dev box only for uploads and the editor's debugger: with the console cable on the box, it makes a second ground path between the box and the Opta.
 
 ## Layout
 
@@ -366,6 +430,7 @@ argus_governor/
 │   ├── netboot.md              the node's image over PXE: the xtask command, QEMU, dnsmasq on the bench
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
+│   ├── images/                 the rail's photo, for this README
 │   ├── inventory/
 │   │   ├── box-linux.txt       what Linux reported on the box, from a live session
 │   │   ├── box.txt             the box's inventory, from its first boot
@@ -736,7 +801,7 @@ When a property fails, proptest shrinks the failing sequence to a short one, pri
 
 `plc/governor_plc` is the PLC's trip, an OpenPLC Editor 4.4.0 project for the Arduino Opta. Its program, `pous/programs/trip.st`, in IEC 61131-3 Structured Text, watches the node's heartbeat and the contactor's feedback, and on a stale heartbeat or a contactor that doesn't do what it's told it drops the battery controller's enable, then opens the contactor once the current has fallen or after 2 s, and stays tripped until a local reset on the Opta's USER button. That's fail-safe behavior, not a certified safety function. [docs/register-map.md](docs/register-map.md#the-plcs-trip) is its specification: the state table, the timings and the registers, with the reasons for each.
 
-The project's files are as the editor writes them, and the board, slot and I/O mapping entries are from a working Opta project. To build and upload it (done once, on Dec 4, before the program held the unused outputs off and inverted the button, with no errors at the build or the upload), with OpenPLC Editor 4.4.0 and its Arduino Opta package, com.openplc.arduino-industrial 2.2.0, installed:
+The project's files are as the editor writes them, and the board, slot and I/O mapping entries are from a working Opta project. To build and upload it (last done on Dec 6, before the program held the unused outputs off and inverted the button, with no errors at the build or the upload), with OpenPLC Editor 4.4.0 and its Arduino Opta package, com.openplc.arduino-industrial 2.2.0, installed:
 
 1. In the editor, **File > Open**, then the `plc/governor_plc` folder.
 2. Build it, and read the build's output for errors. The editor writes its build into `plc/governor_plc/build/`, which git ignores.
@@ -766,7 +831,7 @@ scripts/plc-check.sh bench --help
 
 `scripts/plc-check.sh soak` runs `plc/soak.py`, the acceptance test's soak: Modbus TCP on the field network and Modbus RTU through the RS-485 adapter at once, for 2.5 hours by default. It checks the map over each, puts a token in holding register 1, a word that keeps what is written until the program restarts, and checks it on every reading, so a pass means one boot. It writes the heartbeat over TCP, logs each transport's requests, answers, exceptions and silences every minute, with the RTU server's own counters if it keeps them, and fails on a map mismatch, a lost token, either transport silent for 5 s, or the trip leaving RUNNING. CI runs `plc/check_soak.py`: short soaks against the stand-in serving TCP and RTU at once, one that passes, one power-cycled and one with the feedback stuck open, and the soak's checks on fake clients.
 
-Each scenario prints `ok` or `FAIL` with what it expected and saw, and the last line counts them. Nothing here has run on the Opta: its acceptance test, milestone 5b, is in [docs/opta.md](docs/opta.md#the-acceptance-test), and measures the real timings on the board.
+Each scenario prints `ok` or `FAIL` with what it expected and saw, and the last line counts them. These scenarios run on the compiled program, not on the Opta: its acceptance test, milestone 5b, is in [docs/opta.md](docs/opta.md#the-acceptance-test), and measures the real timings on the board.
 
 ## Mutation testing
 
