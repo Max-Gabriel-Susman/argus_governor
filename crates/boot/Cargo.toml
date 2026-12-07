@@ -1,0 +1,28 @@
+[package]
+name = "governor_boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The command that makes the node release key and signs kernels with it,
+# for the build machine. The loader uses the rules without it.
+std = []
+
+[dependencies]
+# Ed25519 (RFC 8032) in plain Rust, with no allocator and no other crates:
+# the loader checks the kernel's signature with it before the network or a
+# clock exist. Without the default features, which add random key
+# generation, PEM and X25519.
+ed25519-compact = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+# Makes the node release key and signs kernels, on the build machine.
+# `cargo xtask` runs it; docs/signed-boot.md has the commands.
+[[bin]]
+name = "governor_sign"
+path = "src/bin/governor_sign.rs"
+required-features = ["std"]

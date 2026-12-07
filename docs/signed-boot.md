@@ -1,0 +1,40 @@
+# Signed kernels and the A/B choice
+
+**The rules are built and checked by host tests; the loader doesn't use them yet.** Milestone 6's loader checks an Ed25519 signature over the kernel before it jumps, and chooses between two slots of kernels with a fallback. This page says what a signed kernel is, which kernel boots, and how the security floor rises. The rules are in `crates/boot`, with no I/O, so the loader, the build machine's signing command and the updater share them.
+
+## A signed kernel
+
+A kernel comes with a detached signature, `kernel.sig`, 152 bytes: the magic `GOVKSIG1`, the format (1), the security version, the kernel's length, its version as up to 32 bytes of text, the public key that signed it, and the signature. The signature is Ed25519 (RFC 8032) by the node release key, over the first 88 bytes of the file followed by the whole kernel, so it covers the claim and every byte of the kernel: a signature can't be moved to another kernel, another version or another security version. The public key in the file only names the signer, so a refusal can say "another key" rather than "a bad signature"; the key that counts is the one built into the loader.
+
+The node release key is separate from the update metadata's keys ([docs/ota.md](ota.md#keys)), because the loader runs before any network or clock and can't check TUF metadata. Its secret half stays on the build machine. `governor_sign key DIR` makes a pair: `node-release.key`, the secret key's 32-byte seed as hex, mode 600, and `node-release.pub`, the public key as hex. It never overwrites a key. Tests make their own keys in temporary directories, and no key is in the repository.
+
+The signing is deterministic (RFC 8032's nonce comes from the key and the message), so signing one kernel twice gives the same file, and no two kernels share a nonce.
+
+## Which kernel boots
+
+A boot medium, the bench's TFTP root or a stick, can carry two slots:
+
+```text
+governor/try             "a" or "b": the slot to try first
+governor/a/kernel.elf    slot a's kernel
+governor/a/kernel.sig    its signature
+governor/a/confirmed     there once the updater has confirmed slot a
+governor/b/...           the same for slot b
+```
+
+The loader tries the slot `try` names, then the other slot, then the kernel built into the loader, and boots the first one that is signed by the node release key and at or above the security floor. A `try` file that holds anything but `a` or `b` (with or without a line ending) still leaves both slots to try, a first. A medium with no `try` boots the built-in kernel, under the same two checks, which is how QEMU's runs and a bring-up stick boot.
+
+## The security floor
+
+The floor is the lowest security version the node boots. It lives in a UEFI variable, `GovernorSecurityFloor` under this project's vendor GUID `2996c15f-c67d-4495-ab64-7606d0930020`, a 32-bit little-endian number, non-volatile and with boot-services access only: nothing that runs after the loader's handoff, the kernel or an OS booted another day, can read or change it.
+
+It only rises. When the loader boots a slot with `confirmed` beside it, it raises the floor to that kernel's security version, so nothing below a confirmed release boots again. The built-in kernel never raises it. A `confirmed` file can only raise the floor to a real release's security version, which can block a fallback but runs nothing unsigned.
+
+Two odd states:
+
+- **The variable has runtime access.** Something after a handoff made it: an OS on the box, before this loader ever ran there, since once the loader has made the variable nothing at runtime can make another of that name. The floor was 0 then, so the loader deletes it and starts again from 0.
+- **The variable holds something that isn't a floor** (another length, other attributes). Only code running before a handoff can write it, so this is a bug or a loader that isn't ours. Nothing boots until it's cleared by hand, because any floor the loader picked could be a downgrade.
+
+## How it's checked
+
+`cargo test -p governor_boot`: the signature against RFC 8032's first test vector, every refusal, a changed byte anywhere in the file or the kernel (a property test), the incremental check against a check of the whole message, the order of the candidates, the fallback, the floor's rise and the variable's odd states, and a property test that what boots is signed, at or above the floor and the first such, and that the floor never falls and rises only to a confirmed slot's version.

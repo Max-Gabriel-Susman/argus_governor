@@ -7,6 +7,8 @@
 #   crates/kernel     the Embassy application (x86_64-unknown-none), inside the loader
 #   crates/platform   hardware access, a library both of them use
 #   crates/proto      what the loader hands on: plain data the host side can use too
+#   crates/boot       the loader's rules before it jumps, with no I/O: the kernel's
+#                     signature, the A/B choice and the security floor
 #   xtask             the build tool, for the machine you build on
 #
 # The rest build for the machine you build on, and the core for bare metal too:
@@ -41,6 +43,7 @@
 resolver = "3"
 members = [
     "crates/access",
+    "crates/boot",
     "crates/core",
     "crates/gateway",
     "crates/input",
@@ -140,6 +143,10 @@ ring = "=0.17.14"
 # xattr feature, which bundles never carry.
 tar = { version = "=0.4.46", default-features = false }
 flate2 = "=1.1.11"
+# The node's kernel signature, checked by the loader with no allocator and
+# no clock. ed25519-compact is plain Rust under MIT, with no other crates
+# once its default features (random keys, PEM, X25519) are off.
+ed25519-compact = { version = "=2.6.1", default-features = false }
 # The workspace's own crates.
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
