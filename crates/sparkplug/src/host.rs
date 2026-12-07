@@ -718,6 +718,7 @@ mod tests {
             oldest_unacked_ms: Some(9000),
             replay_per_s: 0,
             thinning: 1,
+            plc: None,
         };
         assert_eq!(
             nodes.heard(

@@ -1,14 +1,15 @@
 //! The site's health, as the link reports it to the host: where the lease
 //! stands, how long since it was renewed, the backlog and the age of its
-//! oldest record, the replay rate and how thin the store is keeping new
-//! samples. The control loop says where the lease stands; the link reads the
-//! rest from the telemetry when it sends a report.
+//! oldest record, the replay rate, how thin the store is keeping new
+//! samples, and where the PLC's trip stands. The control loop says where the
+//! lease and the PLC stand; the link reads the rest from the telemetry when
+//! it sends a report.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_core::lease::LeaseStatus;
 use governor_core::time::Instant;
-use governor_uplink::{Health, LeaseState};
+use governor_uplink::{Health, LeaseState, PlcState};
 use tokio::sync::watch;
 
 use crate::clock::Clock;
@@ -20,16 +21,20 @@ use crate::telemetry::Telemetry;
 #[cfg(test)]
 pub const PERIOD: Duration = crate::link::CONFIG.health_period;
 
-/// Where the lease stands, from the control loop.
+/// What the control loop knows of the site's health: where the lease
+/// stands, and where the PLC's trip stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LeaseHealth {
+pub struct ControlHealth {
     pub state: LeaseState,
     /// When the controller last accepted a lease, by the control loop's
     /// clock: the time the link received it.
     pub renewed: Option<Instant>,
+    /// The PLC's trip, from a fresh reading; none with no PLC, or none read
+    /// lately.
+    pub plc: Option<PlcState>,
 }
 
-impl LeaseHealth {
+impl ControlHealth {
     /// The lease's state from the controller's status.
     pub fn state_of(status: &LeaseStatus) -> LeaseState {
         match status {
@@ -53,7 +58,7 @@ pub struct LinkStatus {
 
 /// What the link keeps to report the site's health.
 pub struct Meter {
-    lease: watch::Receiver<LeaseHealth>,
+    lease: watch::Receiver<ControlHealth>,
     clock: Clock,
     /// Replays sent since the last report, and when that was.
     replays: u32,
@@ -62,7 +67,7 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn new(lease: watch::Receiver<LeaseHealth>, clock: Clock) -> Self {
+    pub fn new(lease: watch::Receiver<ControlHealth>, clock: Clock) -> Self {
         let since = clock.now();
         Self {
             lease,
@@ -120,6 +125,7 @@ impl Meter {
                 .map(|taken| time_ms.saturating_sub(taken)),
             replay_per_s: per_second(self.replays, elapsed),
             thinning: telemetry.keep_one_in(),
+            plc: lease.plc,
         };
         self.replays = 0;
         self.since = now;
@@ -172,7 +178,7 @@ mod tests {
     #[test]
     fn the_lease_state_follows_the_controllers_status() {
         assert_eq!(
-            LeaseHealth::state_of(&LeaseStatus::NeverHeld),
+            ControlHealth::state_of(&LeaseStatus::NeverHeld),
             LeaseState::NeverHeld
         );
         let valid = LeaseStatus::Valid {
@@ -180,11 +186,11 @@ mod tests {
             reactive: Vars(2),
             remaining: Duration::from_secs(1),
         };
-        assert_eq!(LeaseHealth::state_of(&valid), LeaseState::Valid);
+        assert_eq!(ControlHealth::state_of(&valid), LeaseState::Valid);
         let lapsed = LeaseStatus::Lapsed {
             since: Duration::from_secs(1),
         };
-        assert_eq!(LeaseHealth::state_of(&lapsed), LeaseState::Lapsed);
+        assert_eq!(ControlHealth::state_of(&lapsed), LeaseState::Lapsed);
     }
 
     #[test]
@@ -200,7 +206,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_report_says_where_the_lease_and_the_backlog_stand() {
         let clock = Clock::tokio();
-        let (lease_tx, lease_rx) = watch::channel(LeaseHealth::default());
+        let (lease_tx, lease_rx) = watch::channel(ControlHealth::default());
         let mut meter = Meter::new(lease_rx, clock);
         let mut telemetry = telemetry(10);
 
@@ -209,10 +215,12 @@ mod tests {
         assert_eq!(first.since_renewal_ms, None);
         assert_eq!((first.backlog, first.oldest_unacked_ms), (0, None));
         assert_eq!((first.replay_per_s, first.thinning), (0, 1));
+        assert_eq!(first.plc, None);
 
-        lease_tx.send_replace(LeaseHealth {
+        lease_tx.send_replace(ControlHealth {
             state: LeaseState::Valid,
             renewed: Some(clock.now()),
+            plc: Some(PlcState::Stopping),
         });
         let taken = unix_ms() - 3000;
         telemetry.record(sample(taken));
@@ -228,6 +236,7 @@ mod tests {
         let age = report.oldest_unacked_ms.unwrap();
         assert!((3000..3000 + 1000).contains(&age), "{age}");
         assert_eq!(report.replay_per_s, 10);
+        assert_eq!(report.plc, Some(PlcState::Stopping));
         // The count starts over at each report.
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(meter.report(&mut telemetry).replay_per_s, 0);
@@ -235,7 +244,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_filling_store_reports_how_thin_it_keeps_new_samples() {
-        let (_lease_tx, lease_rx) = watch::channel(LeaseHealth::default());
+        let (_lease_tx, lease_rx) = watch::channel(ControlHealth::default());
         let mut meter = Meter::new(lease_rx, Clock::tokio());
         let mut telemetry = telemetry(10);
         for n in 0..9 {

@@ -139,7 +139,7 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "{e}"),
             Self::Protocol(e) => write!(f, "a response that isn't one: {e}"),
             Self::Exception(address, code) => {
-                write!(f, "the battery refused a request at {address}: {code:?}")
+                write!(f, "the device refused a request at {address}: {code:?}")
             }
             Self::TimedOut => write!(f, "no answer within {} ms", TIMEOUT.as_millis()),
             Self::Profile(e) => write!(f, "{e}"),
@@ -169,7 +169,7 @@ impl Context {
     /// write), all within the timeout. A response must carry the request's
     /// transaction and unit and answer it; an exception is an error naming
     /// the request's first register.
-    async fn call(&mut self, request: Request<'_>) -> Result<Vec<u16>, Error> {
+    pub async fn call(&mut self, request: Request<'_>) -> Result<Vec<u16>, Error> {
         match tokio::time::timeout(TIMEOUT, self.exchange(&request)).await {
             Err(_) => Err(Error::TimedOut),
             Ok(result) => result,
@@ -224,21 +224,29 @@ async fn read(ctx: &mut Context, r: Read) -> Result<Vec<u16>, Error> {
     .await
 }
 
+impl Context {
+    /// Connects to the device at `address`, within the timeout, to talk to
+    /// unit `unit` there.
+    pub async fn open(address: SocketAddr, unit: u8) -> Result<Self, Error> {
+        let stream = match tokio::time::timeout(TIMEOUT, TcpStream::connect(address)).await {
+            Err(_) => return Err(Error::TimedOut),
+            Ok(Err(e)) => return Err(Error::Connect(e)),
+            Ok(Ok(stream)) => stream,
+        };
+        // Each request is small and waited on, so it goes at once.
+        stream.set_nodelay(true).map_err(Error::Connect)?;
+        Ok(Self {
+            stream,
+            unit,
+            transaction: 0,
+            buf: [0; tcp::MAX_ADU],
+        })
+    }
+}
+
 /// Connects, reads the scale factors, and enables the battery.
 pub async fn connect(address: SocketAddr, profile: &Profile) -> Result<(Context, Map), Error> {
-    let stream = match tokio::time::timeout(TIMEOUT, TcpStream::connect(address)).await {
-        Err(_) => return Err(Error::TimedOut),
-        Ok(Err(e)) => return Err(Error::Connect(e)),
-        Ok(Ok(stream)) => stream,
-    };
-    // Each request is small and waited on, so it goes at once.
-    stream.set_nodelay(true).map_err(Error::Connect)?;
-    let mut ctx = Context {
-        stream,
-        unit: profile.unit_id,
-        transaction: 0,
-        buf: [0; tcp::MAX_ADU],
-    };
+    let mut ctx = Context::open(address, profile.unit_id).await?;
     let mut scales = Vec::new();
     for at in profile.scale_registers() {
         let words = read(
@@ -321,7 +329,7 @@ pub async fn run(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -335,25 +343,25 @@ mod tests {
 
     /// What a stand-in device holds and has been asked.
     #[derive(Default)]
-    struct State {
-        registers: BTreeMap<u16, u16>,
+    pub(crate) struct State {
+        pub(crate) registers: BTreeMap<u16, u16>,
         /// Every write, in order: its address and registers.
-        writes: Vec<(u16, Vec<u16>)>,
+        pub(crate) writes: Vec<(u16, Vec<u16>)>,
         /// The unit ID of each request.
-        units: Vec<u8>,
+        pub(crate) units: Vec<u8>,
         /// Answer the next write to this address with an illegal data value.
-        refuse: Option<u16>,
+        pub(crate) refuse: Option<u16>,
         /// How many connections it has accepted.
-        connections: usize,
+        pub(crate) connections: usize,
         /// Answer the next request under another transaction identifier.
-        stray: bool,
+        pub(crate) stray: bool,
     }
 
     /// A stand-in for a Modbus TCP device on a loopback port: function codes
     /// 3 and 16, over registers it holds. Reading or writing a register it
     /// doesn't hold is an illegal data address (exception 2). It takes one
     /// connection at a time, for as long as the test runs.
-    async fn device(state: Arc<Mutex<State>>) -> SocketAddr {
+    pub(crate) async fn device(state: Arc<Mutex<State>>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {

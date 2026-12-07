@@ -79,6 +79,7 @@ The NBIRTH declares each metric with an alias, and NDATA and the host's NCMDs ma
 | `Site Health/oldest_unacked_ms` | 33 | UInt64, null with nothing unacknowledged | no |
 | `Site Health/replay_per_s` | 34 | UInt32 | no |
 | `Site Health/thinning` | 35 | UInt32 | no |
+| `Site Health/plc_state` | 36 | UInt16: 0 TRIPPED, 1 STARTING, 2 RUNNING, 3 STOPPING; null with no PLC or none read lately | no |
 
 The same table heads `crates/sparkplug/src/metrics.rs`, where the aliases and datatypes are defined; its tests check that no two metrics share a name or an alias (`every_metric_has_its_own_name_and_alias`) and that the NBIRTH declares each with its own (`the_birth_declares_every_metric_with_its_alias_and_datatype`). `bdSeq` goes by name alone, in the NBIRTH and the NDEATH, since a host reads the NDEATH without the NBIRTH's aliases in mind.
 
@@ -90,15 +91,16 @@ Only the primary host issues leases, and the site never renews one itself. A hos
 
 ### Site health
 
-The six `Site Health/` metrics are a report on how the site stands, so a host can tell a site that's fine from one that's falling behind without working it out from the records. Each report is an NDATA of its own, sent right after each NBIRTH and then every 10 s while the site is born, in the same seq as the records (`health_goes_up_as_ndata_in_the_same_seq_as_records`). Its metric timestamps are when it was taken. It describes the site as it is now, so it's never stored, never replayed and never marked historical: a report that can't go out because the site isn't born is dropped (`health_is_dropped_while_the_node_isnt_born`), and the next birth brings a fresh one. The host reads a report only when all six metrics are in it, with values their datatypes hold, one timestamp and none marked historical (`read_health`), and tells it from a record by its metrics.
+The seven `Site Health/` metrics are a report on how the site stands, so a host can tell a site that's fine from one that's falling behind without working it out from the records. Each report is an NDATA of its own, sent right after each NBIRTH and then every 10 s while the site is born, in the same seq as the records (`health_goes_up_as_ndata_in_the_same_seq_as_records`). Its metric timestamps are when it was taken. It describes the site as it is now, so it's never stored, never replayed and never marked historical: a report that can't go out because the site isn't born is dropped (`health_is_dropped_while_the_node_isnt_born`), and the next birth brings a fresh one. The host reads a report only when all seven metrics are in it, with values their datatypes hold, one timestamp and none marked historical (`read_health`), and tells it from a record by its metrics.
 
 - `lease_state` is the controller's word on its lease: never held since this start, valid, or lapsed. A lapse shows sooner in the records, whose `lease_w` goes null within a second; the report says it in one place.
 - `since_renewal_ms` is how long ago the controller last accepted a lease, by the control loop's own clock, so a host can see renewals arriving late before the lease lapses.
 - `backlog` is how many records are stored and not yet acknowledged, and `oldest_unacked_ms` how old the oldest of them is, from the time its sample was taken.
 - `replay_per_s` is how many records went out again as replays per second since the last report on this connection: high after a reconnect, then 0.
 - `thinning` is the store's policy when full: 1 while it keeps every sample, and n while it keeps one sample in n ([the README](../README.md#store-and-forward)).
+- `plc_state` is where the PLC's trip stands, as the gateway last read it from the PLC's state register ([the register map](register-map.md#the-plcs-trip)), so a host can alarm on a trip: 0 TRIPPED, 1 STARTING, 2 RUNNING, 3 STOPPING. It's null when the gateway runs without `--plc`, or hasn't read the PLC in the last 500 ms. A trip shows in the next report, so within 10 s while the site is born. A trip caused by the gateway's own death shows in the first report after it starts again, which goes out with its birth.
 
-The JSON-lines link carries the same report as a `health` message (`governor_uplink::Health`). The gateway takes the lease's state from the control loop each second (`crates/gateway/src/health.rs`), and the store's figures at the moment it reports.
+The JSON-lines link carries the same report as a `health` message (`governor_uplink::Health`). The gateway takes the lease's and the PLC's state from the control loop each second (`crates/gateway/src/health.rs`), and the store's figures at the moment it reports.
 
 ### The acknowledgment
 

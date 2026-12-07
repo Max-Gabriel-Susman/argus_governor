@@ -7,7 +7,7 @@
 
 use governor_sparkplug::codec::{Metric, Payload, Value};
 use governor_sparkplug::metrics::{self, Birth, Command, Lease, Telemetry};
-use governor_uplink::{Health, LeaseState, Sample};
+use governor_uplink::{Health, LeaseState, PlcState, Sample};
 
 const VECTORS: &str = include_str!("../vectors/payloads.txt");
 const NOW: u64 = 1_764_500_000_000;
@@ -140,6 +140,7 @@ fn a_health_report_matches() {
         oldest_unacked_ms: None,
         replay_per_s: 3,
         thinning: 4,
+        plc: Some(PlcState::Tripped),
     };
     let payload = metrics::health(NOW, 1, &health);
     both_ways("health_seq_1_lapsed", &payload);

@@ -437,7 +437,7 @@ mod tests {
     use governor_uplink::{Health, LeaseState};
     use tokio::time::timeout;
 
-    use crate::health::LeaseHealth;
+    use crate::health::ControlHealth;
     use crate::store::Store;
     use crate::telemetry::{Backlog, Behind};
 
@@ -675,7 +675,7 @@ mod tests {
                 leases,
                 samples: samples_rx,
                 stop,
-                health: Meter::new(watch::channel(LeaseHealth::default()).1, clock),
+                health: Meter::new(watch::channel(ControlHealth::default()).1, clock),
             };
             let (backlog_tx, backlog) = watch::channel(Backlog::default());
             let mut telemetry = Telemetry::new(store, backlog_tx, Behind::default());

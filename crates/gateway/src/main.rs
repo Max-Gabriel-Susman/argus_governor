@@ -10,7 +10,7 @@
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
 //!         [--site NAME] [--store PATH] [--capacity SAMPLES]
 //!         [--battery internal|modbus] [--modbus ADDRESS] [--profile PATH]
-//!         [--health PATH]
+//!         [--plc ADDRESS] [--plc-unit ID] [--health PATH]
 //!     cargo run -p governor_gateway -- --store-layouts
 //!
 //! Under systemd (deploy/governor-gateway.service) it speaks the notify
@@ -21,6 +21,7 @@ mod clock;
 mod health;
 mod link;
 mod modbus;
+mod plc;
 mod profile;
 mod service;
 mod site;
@@ -45,7 +46,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::clock::Clock;
-use crate::health::{LeaseHealth, Meter};
+use crate::health::{ControlHealth, Meter};
 use crate::link::{Link, Received};
 use crate::site::{Report, Site};
 use crate::store::Store;
@@ -62,7 +63,8 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
                         [--broker ADDRESS] [--certs DIR] [--group ID]
                         [--primary-host ID] [--site NAME] [--store PATH]
                         [--capacity SAMPLES] [--battery internal|modbus]
-                        [--modbus ADDRESS] [--profile PATH] [--health PATH]
+                        [--modbus ADDRESS] [--profile PATH] [--plc ADDRESS]
+                        [--plc-unit ID] [--health PATH]
        governor_gateway --store-layouts
   --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
               (the default), or json, JSON lines over TCP to the host
@@ -86,6 +88,10 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
               (default 127.0.0.1:1502)
   --profile   with --battery modbus, its register map, a device profile
               (default profiles/sunspec.json)
+  --plc       the PLC's IP address and port, for Modbus TCP: the gateway writes
+              the heartbeat the PLC's trip watches, every control step, and
+              reads where the trip stands (none by default)
+  --plc-unit  with --plc, the PLC's unit ID (default 1)
   --health    a file to rewrite every second with the gateway's health, for
               the updater: its process ID, the time, whether the link is
               streaming and when records were last acknowledged
@@ -102,6 +108,8 @@ struct Options {
     capacity: usize,
     /// The battery over Modbus, or None for the one inside the gateway.
     modbus: Option<ModbusOptions>,
+    /// The PLC over Modbus TCP, or None for no PLC.
+    plc: Option<PlcOptions>,
     health: Option<PathBuf>,
 }
 
@@ -135,6 +143,12 @@ enum Uplink {
 struct ModbusOptions {
     address: SocketAddr,
     profile: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlcOptions {
+    address: SocketAddr,
+    unit: u8,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -240,10 +254,16 @@ async fn main() -> ExitCode {
             Site::with_modbus(boot_nonce, clock.now(), battery)
         }
     };
+    let mut plc = options.plc.map(|PlcOptions { address, unit }| {
+        info!(%address, unit, "writing the PLC's heartbeat over Modbus TCP");
+        let (plc, ends) = plc::Plc::new();
+        tokio::spawn(plc::run(address, unit, clock, PERIOD, ends));
+        plc
+    });
     let (lease_tx, mut lease_rx) = mpsc::channel(16);
     let (sequence_tx, sequence_rx) = watch::channel(None);
     // Where the lease stands, for the link's health reports.
-    let (lease_health_tx, lease_health_rx) = watch::channel(LeaseHealth::default());
+    let (lease_health_tx, lease_health_rx) = watch::channel(ControlHealth::default());
     let health = Meter::new(lease_health_rx, clock);
     let link_status = health.status();
     // A minute of samples. If the link falls further behind than that, the
@@ -360,6 +380,9 @@ async fn main() -> ExitCode {
                 let now = clock.now();
                 reporter.stepped(now);
                 site.step(now);
+                if let Some(plc) = &mut plc {
+                    plc.beat();
+                }
             }
             Some(Received { lease, at }) = lease_rx.recv() => {
                 // The lease counts from when the link received it.
@@ -373,14 +396,14 @@ async fn main() -> ExitCode {
                             expires.saturating_duration_since(clock.now()).as_secs_f32()
                         );
                         reporter.renewed = Some(at);
-                        reporter.lease_changed(&site, clock.now());
+                        reporter.lease_changed(&site, plc.as_ref(), clock.now());
                     }
                     Err(why) => warn!(sequence = lease.sequence, ?why, "lease rejected"),
                 }
                 sequence_tx.send_replace(site.last_lease_sequence());
             }
             _ = report.tick() => {
-                reporter.report(&site, clock.now());
+                reporter.report(&site, plc.as_ref(), clock.now());
                 // Both from the control loop, so a loop that has stopped
                 // stops them too.
                 let _ = notify.send("WATCHDOG=1");
@@ -426,7 +449,7 @@ struct Reporter {
     backlog: watch::Receiver<Backlog>,
     /// Where the lease stands, for the link's health reports, and when the
     /// controller last accepted one.
-    lease_health: watch::Sender<LeaseHealth>,
+    lease_health: watch::Sender<ControlHealth>,
     renewed: Option<Instant>,
     /// Whether the last sample didn't fit, so each streak is logged once.
     falling_behind: bool,
@@ -446,16 +469,19 @@ impl Reporter {
         self.last_step = Some(now);
     }
 
-    /// Tells the link where the lease stands now.
-    fn lease_changed(&self, site: &Site, now: Instant) {
-        self.lease_health.send_replace(LeaseHealth {
-            state: LeaseHealth::state_of(&site.lease_status(now)),
+    /// Tells the link where the lease and the PLC stand now.
+    fn lease_changed(&self, site: &Site, plc: Option<&plc::Plc>, now: Instant) {
+        self.lease_health.send_replace(ControlHealth {
+            state: ControlHealth::state_of(&site.lease_status(now)),
             renewed: self.renewed,
+            plc: plc
+                .and_then(|plc| plc.status(now))
+                .map(|status| status.state),
         });
     }
 
-    fn report(&mut self, site: &Site, now: Instant) {
-        self.lease_changed(site, now);
+    fn report(&mut self, site: &Site, plc: Option<&plc::Plc>, now: Instant) {
+        self.lease_changed(site, plc, now);
         let status = site.lease_status(now);
         let sample = Sample {
             time_ms: SystemTime::now()
@@ -514,13 +540,18 @@ impl Reporter {
             ),
             Report::Silent => ", the battery isn't answering".to_string(),
         };
+        let plc = match plc.map(|plc| plc.status(now)) {
+            None => String::new(),
+            Some(Some(status)) => format!(", the PLC's trip is {}", status.state),
+            Some(None) => ", the PLC isn't answering".to_string(),
+        };
         // Nothing to say about the steps until two have been taken.
         let steps = match self.widest_gap.take() {
             Some(gap) => format!(", steps at most {} ms apart", gap.as_millis()),
             None => String::new(),
         };
         info!(
-            "output {} W, {} var, {soc}{battery}, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
+            "output {} W, {} var, {soc}{battery}{plc}, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
             sample.output_w, sample.output_var
         );
     }
@@ -547,11 +578,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         store: PathBuf::from("telemetry.db"),
         capacity: CAPACITY,
         modbus: None,
+        plc: None,
         health: None,
     };
     let mut modbus = false;
     let mut address = None;
     let mut profile = None;
+    let mut plc = None;
+    let mut plc_unit = None;
     // Sparkplug unless `--uplink json` says otherwise. `--upstream` alone
     // doesn't choose JSON lines: it's refused, so a command line written
     // before Sparkplug was the default fails at once, saying what to add.
@@ -607,6 +641,22 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
                 )
             }
             "--profile" => profile = Some(PathBuf::from(value()?)),
+            "--plc" => {
+                let text = value()?;
+                plc = Some(
+                    text.parse::<SocketAddr>()
+                        .map_err(|e| format!("--plc: {text}: {e} (an IP address and port)"))?,
+                )
+            }
+            "--plc-unit" => {
+                let text = value()?;
+                plc_unit = Some(
+                    text.parse::<u8>()
+                        .ok()
+                        .filter(|unit| (1..=247).contains(unit))
+                        .ok_or(format!("--plc-unit: {text}: a unit ID from 1 to 247"))?,
+                )
+            }
             "--health" => options.health = Some(PathBuf::from(value()?)),
             "--store-layouts" => {
                 // Asked of a build, by the tool that packs it: nothing else runs.
@@ -634,6 +684,16 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         });
     } else if address.is_some() || profile.is_some() {
         return Err("--modbus and --profile go with --battery modbus".into());
+    }
+    match (plc, plc_unit) {
+        (Some(address), unit) => {
+            options.plc = Some(PlcOptions {
+                address,
+                unit: unit.unwrap_or(1),
+            })
+        }
+        (None, Some(_)) => return Err("--plc-unit goes with --plc".into()),
+        (None, None) => {}
     }
     if sparkplug {
         if upstream.is_some() {
@@ -867,5 +927,56 @@ mod tests {
         let e = options(&["--modbus", "127.0.0.1:1502"]).err().unwrap();
         assert!(e.contains("with --battery modbus"), "{e}");
         assert!(options(&["--profile", "p.json"]).is_err());
+    }
+
+    #[test]
+    fn the_plc_is_left_alone_unless_asked_for() {
+        let o = options(&["--uplink", "json"]).unwrap().unwrap();
+        assert_eq!(o.plc, None);
+        let o = options(&["--uplink", "json", "--plc", "10.0.0.20:502"]);
+        assert_eq!(
+            o.unwrap().unwrap().plc,
+            Some(PlcOptions {
+                address: "10.0.0.20:502".parse().unwrap(),
+                unit: 1,
+            })
+        );
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--plc-unit",
+            "7",
+            "--plc",
+            "127.0.0.1:1503",
+        ]);
+        assert_eq!(o.unwrap().unwrap().plc.map(|p| p.unit), Some(7));
+        // It goes with either battery.
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--battery",
+            "modbus",
+            "--plc",
+            "127.0.0.1:1503",
+        ]);
+        let o = o.unwrap().unwrap();
+        assert!(o.modbus.is_some() && o.plc.is_some());
+    }
+
+    #[test]
+    fn plc_options_that_dont_make_sense_are_refused() {
+        let refused = |args: &[&str], why: &str| {
+            let mut all = vec!["--uplink", "json"];
+            all.extend_from_slice(args);
+            let e = options(&all).err().unwrap();
+            assert!(e.contains(why), "{args:?}: {e}");
+        };
+        refused(&["--plc"], "needs a value");
+        refused(&["--plc", "localhost:502"], "an IP address and port");
+        refused(&["--plc", "10.0.0.20"], "an IP address and port");
+        refused(&["--plc-unit", "1"], "--plc-unit goes with --plc");
+        for bad in ["0", "248", "256", "-1", "one"] {
+            refused(&["--plc", "10.0.0.20:502", "--plc-unit", bad], "1 to 247");
+        }
     }
 }

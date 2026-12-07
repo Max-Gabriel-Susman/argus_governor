@@ -40,6 +40,7 @@
 //! | `Site Health/oldest_unacked_ms` | 33 | UInt64, null with nothing unacknowledged | no |
 //! | `Site Health/replay_per_s` | 34 | UInt32 | no |
 //! | `Site Health/thinning` | 35 | UInt32 | no |
+//! | `Site Health/plc_state` | 36 | UInt16: 0 TRIPPED, 1 STARTING, 2 RUNNING, 3 STOPPING; null with no PLC or none read lately | no |
 //!
 //! The `Site Health/` metrics go in an NDATA of their own, right after each
 //! birth and then every 10 s while the site is born. They describe the site
@@ -62,7 +63,7 @@
 //! NBIRTH declares `Telemetry/ack_stream` with the stream the site's store
 //! holds, and `Telemetry/Ack` with the last acknowledgment it took for it.
 
-use governor_uplink::{Health, LeaseState, Sample};
+use governor_uplink::{Health, LeaseState, PlcState, Sample};
 
 use crate::codec::{Metric, Payload, Value};
 
@@ -109,11 +110,12 @@ pub enum Name {
     HealthOldestUnacked,
     HealthReplayRate,
     HealthThinning,
+    HealthPlcState,
 }
 
 impl Name {
     /// Every metric, in the order the NBIRTH declares them.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::BdSeq,
         Self::Rebirth,
         Self::Ack,
@@ -140,16 +142,18 @@ impl Name {
         Self::HealthOldestUnacked,
         Self::HealthReplayRate,
         Self::HealthThinning,
+        Self::HealthPlcState,
     ];
 
-    /// The six in each health NDATA.
-    pub const HEALTH: [Self; 6] = [
+    /// The seven in each health NDATA.
+    pub const HEALTH: [Self; 7] = [
         Self::HealthLeaseState,
         Self::HealthSinceRenewal,
         Self::HealthBacklog,
         Self::HealthOldestUnacked,
         Self::HealthReplayRate,
         Self::HealthThinning,
+        Self::HealthPlcState,
     ];
 
     /// The six that make up a lease, in the JSON-lines lease's order.
@@ -205,6 +209,7 @@ impl Name {
             Self::HealthOldestUnacked => "Site Health/oldest_unacked_ms",
             Self::HealthReplayRate => "Site Health/replay_per_s",
             Self::HealthThinning => "Site Health/thinning",
+            Self::HealthPlcState => "Site Health/plc_state",
         }
     }
 
@@ -237,6 +242,7 @@ impl Name {
             Self::HealthOldestUnacked => 33,
             Self::HealthReplayRate => 34,
             Self::HealthThinning => 35,
+            Self::HealthPlcState => 36,
         })
     }
 
@@ -244,7 +250,10 @@ impl Name {
         match self {
             Self::BdSeq => DataType::Int64,
             Self::Rebirth => DataType::Boolean,
-            Self::LeaseIssuer | Self::SocPermille | Self::HealthLeaseState => DataType::UInt16,
+            Self::LeaseIssuer
+            | Self::SocPermille
+            | Self::HealthLeaseState
+            | Self::HealthPlcState => DataType::UInt16,
             Self::LastLeaseSequence
             | Self::LeaseSequence
             | Self::LeaseDurationMs
@@ -440,7 +449,7 @@ pub fn data(timestamp_ms: u64, seq: u8, record: &Telemetry) -> Payload {
     }
 }
 
-/// A health NDATA: the six `Site Health/` metrics by alias, stamped with
+/// A health NDATA: the seven `Site Health/` metrics by alias, stamped with
 /// the time the figures were read. Never historical: health is about now.
 pub fn health(timestamp_ms: u64, seq: u8, health: &Health) -> Payload {
     let values = [
@@ -450,6 +459,7 @@ pub fn health(timestamp_ms: u64, seq: u8, health: &Health) -> Payload {
         health.oldest_unacked_ms.map(Value::Long),
         Some(Value::Int(health.replay_per_s)),
         Some(Value::Int(health.thinning)),
+        health.plc.map(|state| uint16(state.code())),
     ];
     let metrics = Name::HEALTH
         .into_iter()
@@ -809,9 +819,9 @@ pub fn read_data(payload: &Payload) -> Option<Telemetry> {
 }
 
 /// Reads a health report back from its NDATA. For the stand-in host and
-/// the tests. None if any of the six is missing or malformed, if they
+/// the tests. None if any of the seven is missing or malformed, if they
 /// disagree on the time, if any is marked historical, or if the lease
-/// state's code is unknown.
+/// state's or the PLC state's code is unknown.
 pub fn read_health(payload: &Payload) -> Option<Health> {
     let find = |name: Name| payload.metrics.iter().find(|m| name.is(m));
     let int = |name: Name| match find(name)? {
@@ -836,6 +846,16 @@ pub fn read_health(payload: &Payload) -> Option<Health> {
             _ => None,
         }
     };
+    let plc = match find(Name::HealthPlcState)? {
+        m if m.is_null => match m.value {
+            None => None,
+            Some(_) => return None,
+        },
+        m => match m.value {
+            Some(Value::Int(code)) => Some(PlcState::from_code(u16::try_from(code).ok()?)?),
+            _ => return None,
+        },
+    };
     let first = find(Name::HealthLeaseState)?;
     for name in Name::HEALTH {
         let metric = find(name)?;
@@ -851,6 +871,7 @@ pub fn read_health(payload: &Payload) -> Option<Health> {
         oldest_unacked_ms: nullable(Name::HealthOldestUnacked)?,
         replay_per_s: int(Name::HealthReplayRate)?,
         thinning: int(Name::HealthThinning)?,
+        plc,
     })
 }
 
@@ -1593,6 +1614,7 @@ mod tests {
         oldest_unacked_ms: Some(98_765),
         replay_per_s: 50,
         thinning: 4,
+        plc: Some(PlcState::Running),
     };
 
     #[test]
@@ -1621,11 +1643,13 @@ mod tests {
             since_renewal_ms: None,
             oldest_unacked_ms: None,
             backlog: 0,
+            plc: None,
             ..HEALTH
         };
         let payload = health(SENT_MS, 0, &quiet);
         assert!(payload.metrics[1].is_null && payload.metrics[1].value.is_none());
         assert!(payload.metrics[3].is_null && payload.metrics[3].value.is_none());
+        assert!(payload.metrics[6].is_null && payload.metrics[6].value.is_none());
         assert_eq!(read_health(&payload), Some(quiet));
     }
 
@@ -1646,6 +1670,10 @@ mod tests {
         assert_eq!(spoil(0, &|m| m.value = Some(Value::Int(3))), None);
         assert_eq!(spoil(2, &|m| m.value = Some(Value::Int(3))), None);
         assert_eq!(spoil(4, &|m| m.value = Some(Value::Long(3))), None);
+        // An unknown PLC state, or one both null and holding a value.
+        assert_eq!(spoil(6, &|m| m.value = Some(Value::Int(4))), None);
+        assert_eq!(spoil(6, &|m| m.value = Some(Value::Long(2))), None);
+        assert_eq!(spoil(6, &|m| m.is_null = true), None);
         // A required figure null.
         assert_eq!(spoil(2, &|m| m.is_null = true), None);
     }

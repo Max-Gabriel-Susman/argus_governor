@@ -724,8 +724,12 @@ fn describe_health(health: &Health) -> String {
     let oldest = health
         .oldest_unacked_ms
         .map_or(String::from("none"), |ms| format!("{ms} ms old"));
+    // Only a site with a PLC says where its trip stands.
+    let plc = health
+        .plc
+        .map_or(String::new(), |state| format!(", the PLC's trip {state}"));
     format!(
-        "{lease}, {renewed}, {} unacknowledged (oldest {oldest}), {} replays a second, keeping 1 sample in {}",
+        "{lease}, {renewed}, {} unacknowledged (oldest {oldest}), {} replays a second, keeping 1 sample in {}{plc}",
         health.backlog, health.replay_per_s, health.thinning
     )
 }
@@ -956,6 +960,7 @@ fn parse_send(mut args: impl Iterator<Item = String>) -> Result<Invocation, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use governor_uplink::PlcState;
 
     #[test]
     fn the_summary_says_how_the_site_stands_from_its_latest_report() {
@@ -967,6 +972,7 @@ mod tests {
             oldest_unacked_ms: Some(2100),
             replay_per_s: 0,
             thinning: 1,
+            plc: None,
         };
         assert_eq!(
             describe_health(&health),
@@ -982,6 +988,12 @@ mod tests {
             "no lease yet, never renewed, 0 unacknowledged (oldest none), \
              0 replays a second, keeping 1 sample in 1"
         );
+        health.plc = Some(PlcState::Tripped);
+        assert_eq!(
+            describe_health(&health),
+            "no lease yet, never renewed, 0 unacknowledged (oldest none), \
+             0 replays a second, keeping 1 sample in 1, the PLC's trip TRIPPED"
+        );
     }
 
     #[test]
@@ -994,6 +1006,7 @@ mod tests {
             oldest_unacked_ms: None,
             replay_per_s: 12,
             thinning: 4,
+            plc: None,
         };
         let mut counts = Counts::default();
         counts.health(report(5), 90);

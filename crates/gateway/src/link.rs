@@ -318,7 +318,7 @@ pub async fn sleep_until(clock: &Clock, deadline: Option<governor_core::time::In
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health::{self, LeaseHealth};
+    use crate::health::{self, ControlHealth};
     use crate::store::Store;
     use crate::telemetry::{Backlog, Behind};
     use governor_uplink::send;
@@ -360,7 +360,7 @@ mod tests {
             last_sequence,
             leases,
             samples,
-            health: Meter::new(watch::channel(LeaseHealth::default()).1, Clock::tokio()),
+            health: Meter::new(watch::channel(ControlHealth::default()).1, Clock::tokio()),
         };
         (link, telemetry(16), samples_tx, leases_rx)
     }
@@ -727,7 +727,7 @@ mod tests {
             leases,
             samples,
             health: Meter::new(
-                watch::channel(LeaseHealth::default()).1,
+                watch::channel(ControlHealth::default()).1,
                 Clock::start().unwrap(),
             ),
         };

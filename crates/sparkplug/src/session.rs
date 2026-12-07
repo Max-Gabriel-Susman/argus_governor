@@ -672,6 +672,7 @@ mod tests {
             oldest_unacked_ms: Some(2000),
             replay_per_s: 0,
             thinning: 1,
+            plc: None,
         }
     }
 

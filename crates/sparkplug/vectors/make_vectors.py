@@ -95,6 +95,7 @@ METRICS = [
     ("Site Health/oldest_unacked_ms", 33, UINT64),
     ("Site Health/replay_per_s", 34, UINT32),
     ("Site Health/thinning", 35, UINT32),
+    ("Site Health/plc_state", 36, UINT16),
 ]
 
 
@@ -155,11 +156,11 @@ def vectors(Payload):
 
     # metrics::health(NOW, 1, health): the lease lapsed, renewed 12.5 s
     # before, 40 records waiting with nothing old enough to say (null), 3
-    # replays a second, one sample kept in 4.
+    # replays a second, one sample kept in 4, and the PLC's trip TRIPPED (0).
     p = Payload(timestamp=NOW, seq=1)
     values = [("int", 2), ("long", 12500), ("long", 40), None,
-              ("int", 3), ("int", 4)]
-    for alias, value in zip(range(30, 36), values):
+              ("int", 3), ("int", 4), ("int", 0)]
+    for alias, value in zip(range(30, 37), values):
         m = p.metrics.add(alias=alias, timestamp=SAMPLE_MS)
         if value is None:
             m.is_null = True

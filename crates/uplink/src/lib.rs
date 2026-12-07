@@ -107,6 +107,60 @@ impl LeaseState {
     }
 }
 
+/// Where the PLC's trip stands, as the PLC numbers it in its state register
+/// (docs/register-map.md, "The PLC's trip").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlcState {
+    /// Latched, with both relays open, until a local reset.
+    Tripped,
+    /// The contactor closed, waiting for its feedback to settle.
+    Starting,
+    /// The contactor and the battery's enable both closed.
+    Running,
+    /// The enable dropped, waiting for the current to fall.
+    Stopping,
+}
+
+impl PlcState {
+    /// The number the PLC and Sparkplug carry it as: 0 to 3, in the order
+    /// above.
+    pub fn code(self) -> u16 {
+        match self {
+            Self::Tripped => 0,
+            Self::Starting => 1,
+            Self::Running => 2,
+            Self::Stopping => 3,
+        }
+    }
+
+    pub fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0 => Some(Self::Tripped),
+            1 => Some(Self::Starting),
+            2 => Some(Self::Running),
+            3 => Some(Self::Stopping),
+            _ => None,
+        }
+    }
+
+    /// Its name in the register map's state table.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tripped => "TRIPPED",
+            Self::Starting => "STARTING",
+            Self::Running => "RUNNING",
+            Self::Stopping => "STOPPING",
+        }
+    }
+}
+
+impl core::fmt::Display for PlcState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The site's health at one moment: what the host needs to tell a site
 /// that's keeping up from one that's falling behind, beside the telemetry
 /// itself. Unlike a telemetry record it isn't stored, numbered or
@@ -133,6 +187,11 @@ pub struct Health {
     /// One sample kept in this many while the store is nearly full (1 when
     /// every sample is kept): see the store's policy when full.
     pub thinning: u32,
+    /// Where the PLC's trip stands, as last read; absent with no PLC, or
+    /// with none read in the last 500 ms. A site from before the PLC was
+    /// read leaves it out of its JSON lines, which reads as absent.
+    #[serde(default)]
+    pub plc: Option<PlcState>,
 }
 
 /// What the site sends the host.
@@ -356,13 +415,21 @@ mod tests {
             oldest_unacked_ms: None,
             replay_per_s: 0,
             thinning: 1,
+            plc: Some(PlcState::Tripped),
         });
         let line = serde_json::to_string(&health).unwrap();
         assert_eq!(
             line,
-            r#"{"type":"health","time_ms":1764370000000,"lease":"lapsed","since_renewal_ms":12500,"backlog":40,"oldest_unacked_ms":null,"replay_per_s":0,"thinning":1}"#
+            r#"{"type":"health","time_ms":1764370000000,"lease":"lapsed","since_renewal_ms":12500,"backlog":40,"oldest_unacked_ms":null,"replay_per_s":0,"thinning":1,"plc":"tripped"}"#
         );
         assert_eq!(serde_json::from_str::<FromSite>(&line).unwrap(), health);
+        // Without a PLC it's null, and a line without it at all reads as
+        // none.
+        let older = r#"{"type":"health","time_ms":1,"lease":"valid","since_renewal_ms":5,"backlog":0,"oldest_unacked_ms":null,"replay_per_s":0,"thinning":1}"#;
+        match serde_json::from_str::<FromSite>(older).unwrap() {
+            FromSite::Health(h) => assert_eq!(h.plc, None),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -371,6 +438,15 @@ mod tests {
             assert_eq!(LeaseState::from_code(state.code()), Some(state));
         }
         assert_eq!(LeaseState::from_code(3), None);
+    }
+
+    #[test]
+    fn a_plc_state_reads_back_from_its_code() {
+        for code in 0..4 {
+            assert_eq!(PlcState::from_code(code).map(PlcState::code), Some(code));
+        }
+        assert_eq!(PlcState::from_code(4), None);
+        assert_eq!(PlcState::Stopping.to_string(), "STOPPING");
     }
 
     #[test]

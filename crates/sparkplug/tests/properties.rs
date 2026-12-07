@@ -441,6 +441,7 @@ fn health() -> Health {
         oldest_unacked_ms: None,
         replay_per_s: 0,
         thinning: 1,
+        plc: None,
     }
 }
 
