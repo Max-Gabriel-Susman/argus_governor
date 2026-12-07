@@ -7,7 +7,9 @@
 # deploy/node-kvm.sh does the work: `prepare` as root first, which sets the
 # passed-through ports' receive FIFOs to interrupt at every byte, then `run`,
 # which replaces itself with QEMU. Settings go in /etc/governor/node.env
-# (NODE_ESP, NODE_COM2, NODE_COM3, NODE_CPU_FLAGS: the script's header).
+# (NODE_ESP, NODE_COM2, NODE_COM3, NODE_CPU_FLAGS, NODE_NIC: the script's
+# header). With NODE_NIC, `prepare` also hands the box's second I210 to
+# vfio-pci, once it has checked its IOMMU group (docs/nic.md).
 # Not run under systemd yet.
 
 [Unit]
@@ -36,11 +38,17 @@ SupplementaryGroups=kvm dialout
 StateDirectory=governor-node
 StateDirectoryMode=0700
 
-# Devices: KVM and the serial ports, nothing else.
+# Devices: KVM, the serial ports and, with NODE_NIC, VFIO's container and
+# the NIC's group, nothing else.
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=char-ttyS rw
 DeviceAllow=char-ttyUSB rw
+DeviceAllow=/dev/vfio/vfio rw
+DeviceAllow=char-vfio rw
+# VFIO pins the guest's RAM (1 GiB) so the NIC can reach it at any time,
+# which counts against the locked-memory limit.
+LimitMEMLOCK=2G
 
 # The network: loopback only, for COM3 as a socket to a gateway on this
 # machine (NODE_COM3=listen:127.0.0.1:PORT, the gateway's --node tcp:).

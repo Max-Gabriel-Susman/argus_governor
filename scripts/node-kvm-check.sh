@@ -12,14 +12,22 @@
 #      COM3 passed through from /dev/ttyS1 and /dev/ttyS2 at the box's
 #      addresses and IRQs (0x2F8 on IRQ 3, 0x3E8 on IRQ 7);
 #   3. `prepare` sets each passed-through port's rx_trig_bytes to 1, in a
-#      stand-in for sysfs, and leaves a port without one alone;
+#      stand-in for sysfs, and leaves a port without one alone; with
+#      NODE_NIC, against a stand-in for the box's PCI devices, it refuses a
+#      function that isn't an I210, one in no IOMMU group, one whose group
+#      has another device that isn't a bridge, and one the host has up,
+#      and otherwise unbinds the host's driver, sets driver_override to
+#      vfio-pci, probes the function and gives its group's device to the
+#      guest's user; the printed command line puts the NIC behind a root
+#      port of its own with vfio-pci;
 #   4. the hardware image, built with a node configuration, boots through
 #      `run --tcg` with COM3 as a socket, and a gateway with --node tcp:
 #      hears the node's first telemetry. Then the release images are built
 #      again without the configuration, as the rest of CI expects them.
 #
-# What it can't check: KVM itself, and a real serial port's timing (the
-# README's "The KVM option", and the checkoff list).
+# What it can't check: KVM itself, a real serial port's timing, and VFIO
+# with a real IOMMU and the box's I210 (the README's "The KVM option",
+# docs/nic.md, and the checkoff list).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -111,6 +119,82 @@ echo 14 >"$work/sysfs/ttyS2/rx_trig_bytes"
 grep -q "has no receive trigger" "$work/prepare.log" || fail "prepare didn't say the USB adapter has no trigger: $(cat "$work/prepare.log")"
 [[ "$(cat "$work/sysfs/ttyS2/rx_trig_bytes")" == 14 ]] || fail "prepare touched ttyS2, which wasn't passed through"
 echo "node-kvm-check: prepare sets the ports' receive trigger to 1 byte, and leaves alone what isn't passed through"
+
+# The NIC, against a stand-in for sysfs: the box's second I210 at 02:00.0
+# behind its root port at 00:1c.1, both in IOMMU group 7, bound to igb with
+# its interface down. Each case below builds it afresh and changes one thing.
+nic=0000:02:00.0
+stand_in() {
+    rm -rf "$work/sys" "$work/vfio"
+    local pci="$work/sys/bus/pci" group="$work/sys/kernel/iommu_groups/7"
+    mkdir -p "$pci/devices" "$pci/drivers/igb" "$group/devices" "$work/vfio"
+    : >"$pci/drivers_probe"
+    : >"$pci/drivers/igb/unbind"
+    local at
+    for at in "$nic" 0000:00:1c.1 0000:01:00.0; do
+        mkdir -p "$work/sys/devices/$at"
+        ln -s "../../../devices/$at" "$pci/devices/$at"
+        echo 0x8086 >"$work/sys/devices/$at/vendor"
+    done
+    echo 0x1533 >"$work/sys/devices/$nic/device"
+    echo 0x020000 >"$work/sys/devices/$nic/class"
+    : >"$work/sys/devices/$nic/driver_override"
+    mkdir -p "$work/sys/devices/$nic/net/enp2s0"
+    echo down >"$work/sys/devices/$nic/net/enp2s0/operstate"
+    ln -s ../../bus/pci/drivers/igb "$work/sys/devices/$nic/driver"
+    echo 0x5ab3 >"$work/sys/devices/0000:00:1c.1/device"
+    echo 0x060400 >"$work/sys/devices/0000:00:1c.1/class"
+    # The gateway's I210, in a group of its own.
+    echo 0x1533 >"$work/sys/devices/0000:01:00.0/device"
+    echo 0x020000 >"$work/sys/devices/0000:01:00.0/class"
+    for at in "$nic" 0000:00:1c.1; do
+        ln -s ../../kernel/iommu_groups/7 "$work/sys/devices/$at/iommu_group"
+        ln -s "../../../../devices/$at" "$group/devices/$at"
+    done
+    # udev's part: the group's device, as vfio-pci would make it.
+    : >"$work/vfio/7"
+}
+nic_env=("${base[@]}" NODE_SYSFS_TTY="$work/sysfs" NODE_COM2=/dev/ttyUSB0 NODE_COM3=listen:127.0.0.1:1511
+    NODE_SYSFS="$work/sys" NODE_DEV_VFIO="$work/vfio" NODE_MODPROBE=true NODE_USER="$(id -un)")
+refuse_nic() {
+    local why="$1" want="$2"
+    shift 2
+    if out=$("${nic_env[@]}" "$@" "$script" prepare 2>&1); then
+        fail "prepare took $why: $out"
+    fi
+    grep -qF -- "$want" <<<"$out" || fail "prepare refused $why without saying '$want': $out"
+    [[ ! -s "$work/sys/bus/pci/drivers/igb/unbind" ]] || fail "prepare unbound the NIC though it refused $why"
+}
+stand_in
+refuse_nic "an address without its domain" "PCI address" NODE_NIC=02:00.0
+refuse_nic "an address with an option after it" "PCI address" NODE_NIC="$nic,x-vga=on"
+refuse_nic "a function that isn't there" "no PCI function" NODE_NIC=0000:03:00.0
+echo 0x1539 >"$work/sys/devices/$nic/device"
+refuse_nic "an I211" "not an I210" NODE_NIC="$nic"
+stand_in
+rm "$work/sys/devices/$nic/iommu_group"
+refuse_nic "a NIC in no IOMMU group" "intel_iommu=on" NODE_NIC="$nic"
+stand_in
+ln -s ../../kernel/iommu_groups/7 "$work/sys/devices/0000:01:00.0/iommu_group"
+ln -s ../../../../devices/0000:01:00.0 "$work/sys/kernel/iommu_groups/7/devices/0000:01:00.0"
+refuse_nic "a NIC sharing its group with the gateway's" "shares IOMMU group 7 with 0000:01:00.0 (0x020000)" NODE_NIC="$nic"
+stand_in
+echo up >"$work/sys/devices/$nic/net/enp2s0/operstate"
+refuse_nic "a NIC the host has up" "up as enp2s0" NODE_NIC="$nic"
+stand_in
+"${nic_env[@]}" NODE_NIC="$nic" "$script" prepare >"$work/prepare.log" 2>&1 ||
+    fail "prepare failed with the NIC: $(cat "$work/prepare.log")"
+[[ "$(cat "$work/sys/devices/$nic/driver_override")" == vfio-pci ]] || fail "prepare didn't set driver_override to vfio-pci"
+[[ "$(cat "$work/sys/bus/pci/drivers/igb/unbind")" == "$nic" ]] || fail "prepare didn't unbind the NIC from igb"
+[[ "$(cat "$work/sys/bus/pci/drivers_probe")" == "$nic" ]] || fail "prepare didn't have the kernel probe the NIC"
+grep -qF "is bound to vfio-pci, alone in IOMMU group 7 but for bridges" "$work/prepare.log" ||
+    fail "prepare didn't say what it did with the NIC: $(cat "$work/prepare.log")"
+nic_line=$("${base[@]}" NODE_NIC="$nic" "$script" print --tcg | sed 's/\\,/,/g')
+for want in '-device pcie-root-port,id=nic-port,chassis=1,slot=1' "-device vfio-pci,host=$nic,bus=nic-port"; do
+    grep -qF -- "$want" <<<"$nic_line" || fail "with NODE_NIC the command line has no '$want': $nic_line"
+done
+! grep -qF vfio-pci <<<"$line" || fail "without NODE_NIC the command line has a vfio-pci device: $line"
+echo "node-kvm-check: prepare refuses 7 NIC settings it must, then hands the I210 to vfio-pci; the command line passes it through on its own root port"
 
 # ---- 4. A boot ----------------------------------------------------------------
 cargo run --quiet -p governor_node --features json --bin node-config -- --out "$work/node.bin" >/dev/null

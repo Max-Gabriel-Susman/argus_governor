@@ -108,6 +108,16 @@ for unit in $(grep -lE '^DeviceAllow=char-tty' deploy/*.service); do
 done
 echo "deploy-check: the units that open serial ports can see them"
 
+node=deploy/governor-node.service
+for allow in '/dev/vfio/vfio rw' 'char-vfio rw'; do
+    grep -qxF "DeviceAllow=$allow" "$node" || fail "$node doesn't allow $allow, so QEMU can't open the NIC's VFIO group"
+done
+memlock=$(sed -n 's/^LimitMEMLOCK=\([0-9]*\)G$/\1/p' "$node")
+[[ -n "$memlock" && "$memlock" -ge 2 ]] ||
+    fail "$node's LimitMEMLOCK isn't 2G or more, and VFIO pins the guest's 1 GiB of RAM and QEMU's own"
+grep -qE -- '-m 1G$' deploy/node-kvm.sh || fail "node-kvm.sh's guest RAM changed: check $node's LimitMEMLOCK still covers it"
+echo "deploy-check: the node's unit can open VFIO's devices and lock the guest's RAM for the NIC"
+
 sources=$(deploy/apt-snapshot.sh --print 20261201T000000Z)
 grep -qxF "URIs: https://snapshot.ubuntu.com/ubuntu/20261201T000000Z" <<<"$sources" ||
     fail "apt-snapshot.sh --print didn't point at the snapshot: $sources"

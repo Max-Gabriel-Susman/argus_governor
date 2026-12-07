@@ -21,7 +21,10 @@
 #   - COM2, the field bus, and COM3, the gateway's link, at the addresses and
 #     IRQs the box has (0x2F8 on IRQ 3, 0x3E8 on IRQ 7), each passed through
 #     from a serial port of the host's, or a socket for checks and for a
-#     gateway on the same machine.
+#     gateway on the same machine;
+#   - with NODE_NIC set, the box's second I210, the field network, passed
+#     through with VFIO, so the guest drives it as the bare-metal node does
+#     (docs/nic.md). The first I210 stays the host's, for the gateway.
 # Any reset or power-off ends QEMU (-no-reboot), and systemd starts it again.
 #
 # Settings, from the environment (/etc/governor/node.env under systemd):
@@ -38,6 +41,14 @@
 #                   /var/lib/governor-node)
 #   NODE_SYSFS_TTY  the host's tty class in sysfs, for `prepare` (default
 #                   /sys/class/tty; another root for checks)
+#   NODE_NIC        the PCI address of the I210 to pass through, as
+#                   0000:BB:DD.F (default none: no network in the guest)
+#   NODE_USER       who runs the guest, given the NIC's VFIO group in
+#                   `prepare` (default governor-node)
+#   NODE_SYSFS      sysfs, for `prepare`'s NIC steps (default /sys; another
+#                   root for checks)
+#   NODE_DEV_VFIO   where VFIO's group devices appear (default /dev/vfio)
+#   NODE_MODPROBE   what loads vfio-pci (default modprobe; true for checks)
 #   OVMF_CODE, OVMF_VARS  the firmware, as in scripts/qemu-run.sh
 #
 # `prepare` sets each passed-through port's receive FIFO to interrupt at
@@ -46,6 +57,17 @@
 # when bytes reach it, and a FIFO's worth arriving late reads as a gap inside
 # a frame, which drops the frame. The README's "The KVM option" has the rest
 # of what passthrough does to RTU's timing.
+#
+# With NODE_NIC, `prepare` also hands the NIC to vfio-pci, after checking
+# what VFIO needs and what the box can't afford to lose (docs/nic.md, "The
+# KVM option"): that the function is an I210 (or QEMU's igb, for checks);
+# that it is in an IOMMU group, so the IOMMU is on; that every other
+# device in its group is a PCI bridge, since VFIO hands a guest the whole
+# group and the gateway's own I210 must never go with it; and that the host
+# hasn't brought its interface up, so a wrong address can't cut the
+# gateway's network. It then unbinds the host's driver, sets the function's
+# driver_override to vfio-pci, has the kernel probe it, and gives the
+# group's device to NODE_USER.
 
 set -euo pipefail
 
@@ -75,6 +97,15 @@ com3="${NODE_COM3:-/dev/ttyS2}"
 cpu_flags="${NODE_CPU_FLAGS-+invtsc}"
 state="${NODE_STATE:-${STATE_DIRECTORY:-/var/lib/governor-node}}"
 sysfs_tty="${NODE_SYSFS_TTY:-/sys/class/tty}"
+nic="${NODE_NIC:-}"
+node_user="${NODE_USER:-governor-node}"
+sysfs="${NODE_SYSFS:-/sys}"
+dev_vfio="${NODE_DEV_VFIO:-/dev/vfio}"
+modprobe="${NODE_MODPROBE:-modprobe}"
+
+if [[ -n "$nic" && ! "$nic" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$ ]]; then
+    fail "NODE_NIC is a PCI address in lower case, as 0000:02:00.0, not: $nic"
+fi
 
 # A serial device of the host's: /dev/ttyS<n>, /dev/ttyUSB<n>, or a stable
 # name under /dev/serial/by-id. Nothing QEMU could read as an option.
@@ -113,6 +144,65 @@ if is_device "$com2" && is_device "$com3" && [[ "$(realpath -m "$com2")" == "$(r
     fail "NODE_COM2 and NODE_COM3 are the same port: $com2"
 fi
 
+# Hands the NIC to vfio-pci (the header says what it checks first).
+prepare_nic() {
+    local dev="$sysfs/bus/pci/devices/$nic"
+    [[ -d "$dev" ]] || fail "NODE_NIC: no PCI function $nic ($dev)"
+    local vendor device
+    vendor=$(cat "$dev/vendor")
+    device=$(cat "$dev/device")
+    case "$vendor:$device" in
+        0x8086:0x1533) ;;
+        0x8086:0x10c9) ;;
+        *) fail "NODE_NIC: $nic is $vendor:$device, not an I210 (0x8086:0x1533) or QEMU's igb (0x8086:0x10c9)" ;;
+    esac
+    [[ -e "$dev/iommu_group" ]] ||
+        fail "NODE_NIC: $nic is in no IOMMU group, so the IOMMU is off: turn on VT-d in the firmware's setup and boot Linux with intel_iommu=on"
+    local group
+    group=$(basename "$(realpath -m "$dev/iommu_group")")
+    local member others=()
+    for member in "$dev/iommu_group/devices/"*; do
+        member=$(basename "$member")
+        [[ "$member" == "$nic" ]] && continue
+        local class
+        class=$(cat "$sysfs/bus/pci/devices/$member/class")
+        if [[ "$class" == 0x0604* ]]; then
+            continue
+        fi
+        others+=("$member ($class)")
+    done
+    if [[ ${#others[@]} -gt 0 ]]; then
+        fail "NODE_NIC: $nic shares IOMMU group $group with ${others[*]}, which VFIO would take from the host too"
+    fi
+    local net
+    for net in "$dev/net/"*; do
+        [[ -e "$net/operstate" ]] || continue
+        if [[ "$(cat "$net/operstate")" != down ]]; then
+            fail "NODE_NIC: the host has $nic up as $(basename "$net"); leave the field network's port unconfigured in netplan"
+        fi
+    done
+    "$modprobe" vfio-pci || fail "can't load vfio-pci"
+    local driver=""
+    [[ -e "$dev/driver" ]] && driver=$(basename "$(realpath -m "$dev/driver")")
+    if [[ "$driver" != vfio-pci ]]; then
+        echo vfio-pci >"$dev/driver_override" || fail "can't set $nic's driver_override"
+        if [[ -n "$driver" ]]; then
+            echo "$nic" >"$dev/driver/unbind" || fail "can't unbind $nic from $driver"
+        fi
+        echo "$nic" >"$sysfs/bus/pci/drivers_probe" || fail "the kernel wouldn't probe $nic"
+    fi
+    local waited=0
+    until [[ -e "$dev_vfio/$group" ]]; do
+        ((waited < 50)) || fail "$dev_vfio/$group never appeared: is vfio-pci bound to $nic?"
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    chown "$node_user" "$dev_vfio/$group" || fail "can't give $dev_vfio/$group to $node_user"
+    local was=""
+    [[ -n "$driver" && "$driver" != vfio-pci ]] && was=", taken from $driver"
+    echo "node-kvm: $nic ($vendor:$device$was) is bound to vfio-pci, alone in IOMMU group $group but for bridges, and $dev_vfio/$group belongs to $node_user"
+}
+
 if [[ "$action" == prepare ]]; then
     # Only ports of the host's own 16550s have a receive trigger to set; a
     # USB adapter or a socket has none.
@@ -127,6 +217,7 @@ if [[ "$action" == prepare ]]; then
         echo 1 >"$trigger" || fail "can't set $trigger to 1"
         echo "node-kvm: $setting's receive FIFO now interrupts at $(cat "$trigger") byte"
     done
+    [[ -n "$nic" ]] && prepare_nic
     exit 0
 fi
 
@@ -185,6 +276,14 @@ qemu_args=(
     -chardev "$com3_dev"
     -device "isa-serial,index=2,iobase=0x3e8,irq=7,chardev=com3"
 )
+if [[ -n "$nic" ]]; then
+    # On a root port of its own, as the box has it behind one, so the guest
+    # finds it on PCI Express with MSI.
+    qemu_args+=(
+        -device "pcie-root-port,id=nic-port,chassis=1,slot=1"
+        -device "vfio-pci,host=$nic,bus=nic-port"
+    )
+fi
 
 if [[ "$action" == print ]]; then
     printf '%q ' qemu-system-x86_64 "${qemu_args[@]}"
