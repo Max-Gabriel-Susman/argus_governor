@@ -326,6 +326,27 @@ impl Profile {
         [self.w, self.var, self.soc, self.wset, self.varset]
     }
 
+    /// The most registers any one write to the device carries, and any one
+    /// read takes, for timing the field bus: a scale factor is one
+    /// register.
+    pub(crate) fn widest(&self) -> (u16, u16) {
+        let gates = self.gates.iter().flatten();
+        let unlock = self.unlock.iter().map(|(p, _)| p);
+        let writes = [&self.wset, &self.varset, &self.heartbeat, &self.enable]
+            .into_iter()
+            .chain(gates)
+            .chain(unlock)
+            .map(|p| p.kind.size())
+            .max()
+            .unwrap_or(1);
+        let reads = [&self.w, &self.var, &self.soc]
+            .into_iter()
+            .map(|p| p.kind.size())
+            .max()
+            .unwrap_or(1);
+        (writes, reads)
+    }
+
     /// The scale-factor registers to read from the device, each once, in
     /// order.
     pub fn scale_registers(&self) -> List<u16, 5> {

@@ -152,6 +152,27 @@ The counts in 133 to 135 wrap at 65536. A block of another version, or with a va
 - **Broadcasts and other units get no reply** and change nothing. A lease counts only when it's addressed to the node, so the gateway always hears whether it took.
 - **Duration from receipt, at the node.** The node counts a lease's duration from its frame's last byte, as the line timed it, not from the end of the silence after it. The gateway relays a lease with the time it held it taken off the duration, rounded down to the millisecond, and doesn't relay one with nothing left, so the relay never stretches a lease ([leases.md](leases.md#how-long-it-holds)).
 
+## The node's field bus
+
+On COM2 the node is the master of the RS-485 field bus, with the PLC and the battery's controller at unit IDs of their own (`crates/node/src/field.rs`, rules with no I/O, which the serial layer drives). One request is on the bus at a time. A cycle polls each slave in turn, the PLC first, so its heartbeat, which trips it within 1 s, never waits behind a slow battery:
+
+| Slave | Each cycle, in order |
+| --- | --- |
+| The PLC | write the heartbeat (holding 0), then read the state block (holding 16 to 19) |
+| The battery | write the real and reactive setpoints, then the heartbeat; read the output, the reactive output and the state of charge, as in the table above |
+
+Both heartbeats carry the control loop's step count, not the cycle count, so they stop changing when the control loop stops, whatever the bus does. A cycle starts at most once every 100 ms; one that runs longer is followed at once by the next, with no catching up. At 19200 baud the PLC alone takes about 31 ms on the wire, before its own time to answer, and with the battery a cycle runs past 100 ms, so the field is polled at its own pace, apart from the control step, and telemetry reports the last cycle's length (holding 132).
+
+A slave has 50 ms to answer, from the request's last byte to the end of the reply, and one retry a cycle, all told, not one per request. A slave that misses twice in a cycle counts as down: the rest of its requests that cycle are skipped, and it gets one try, with no retry, in the first cycle that starts 500 ms later. An exception, a reply that doesn't answer the request, a reading that isn't a value and a state block the map doesn't allow also take a slave down. The battery is connected again each time it comes back (its scale factors read, then its enable, gates and write enable written), six requests to a cycle at most, so connecting never makes a cycle longer than polling. A reading counts for 1 s; after that the controller has no state of charge and ramps to 0 W, and the PLC reads as silent.
+
+**The timing budget.** The node works out what a cycle can take before it starts the bus, and refuses a configuration that doesn't fit:
+
+- **On the wire**: each slave's requests with every one counted at its longest, each exchange with its two 3.5-character silences and a 10 ms allowance for the slave to start answering (an allowance, not a measurement).
+- **Lost to slaves that stop answering**: the timeout times the tries (the retry plus one) times the slaves. A silent slave can't cost more, because its retries are counted per cycle.
+- **The checks**: two worst cycles must fit in the shortest heartbeat timeout on the bus (the PLC's 1 s), since a heartbeat can be written early in one cycle and late in the next; and the timeout must be longer than the longest reply takes to arrive, silence included. The drills also hold the worst cycle to a quarter of the lease's duration.
+
+With SunSpec at 19200 baud 8E1 and the defaults, a cycle is at most 207 ms on the wire plus 200 ms lost, 407 ms in all: under half the PLC's 1 s, and under a quarter of the stand-in host's 6 s lease. The figures are worked out in the tests (`the_budget_at_the_defaults_fits_the_heartbeat_and_the_default_lease`), and a property test drives a battery that answers slowly, loses replies, refuses writes and goes silent, and checks that no cycle runs past the budget and the PLC is never left longer than its heartbeat timeout. The slave that answers later than the allowance but inside the timeout is the case the wire figure doesn't cover, which is why the drills measure the cycle too.
+
 ## The PLC's trip
 
 The PLC watches the node's heartbeat. When the heartbeat goes stale, the PLC trips: it drops the battery controller's enable first, so the controller ramps to 0 kW by itself, then opens the contactor once the measured current has fallen, or after 2 s, whichever comes first, and stays tripped until someone resets it on site. That's fail-safe behavior: it de-energizes, and it doesn't trust the controller it watches. It isn't a certified safety function.
