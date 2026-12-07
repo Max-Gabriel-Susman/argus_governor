@@ -11,6 +11,7 @@
 pub mod acpi;
 pub mod cpuid;
 pub mod devices;
+pub mod drill;
 pub mod elf;
 pub mod fault;
 pub mod frames;
@@ -22,4 +23,5 @@ pub mod paging;
 pub mod pci;
 pub mod phys;
 pub mod port;
+pub mod qemu;
 pub mod serial;

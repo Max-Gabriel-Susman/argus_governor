@@ -1,8 +1,9 @@
 //! governor_proto: what one stage of the node hands to the next.
 //!
-//! For now that's [`BootInfo`], what the loader learned from the firmware
-//! before leaving it. Plain data with no hardware access, so the host side can
-//! use these types too.
+//! [`BootInfo`] is what the loader learned from the firmware before leaving
+//! it, and [`Handoff`] is how it passes that, the memory map and what it set
+//! up on to the kernel. Plain data with no hardware access, so the host side
+//! can use these types too.
 
 // std only for the unit tests, which run on the host.
 #![cfg_attr(not(test), no_std)]
@@ -165,11 +166,193 @@ impl MemorySummary {
             self.free_above_4g += end.saturating_sub(start.max(FOUR_GIB));
         }
     }
+
+    /// Totals a memory map.
+    pub fn of(regions: &[MemoryRegion]) -> Self {
+        let mut summary = Self::default();
+        for region in regions {
+            summary.add(
+                region.kind(),
+                region.start,
+                region.pages * MemoryRegion::PAGE,
+            );
+        }
+        summary
+    }
+}
+
+/// The first field of a [`Handoff`], "govhandf" in little-endian bytes, so the
+/// kernel can tell it was given one.
+pub const HANDOFF_MAGIC: u64 = u64::from_le_bytes(*b"govhandf");
+
+/// The layout of [`Handoff`] this code builds and reads. A change to the
+/// struct changes it, so a loader and a kernel built apart can't misread
+/// each other.
+pub const HANDOFF_VERSION: u32 = 1;
+
+/// What the loader hands the kernel when it jumps to it (step 4.3).
+///
+/// The loader and the kernel are separate programs, compiled for different
+/// targets, so this is `repr(C)` with fixed-size fields only: addresses are
+/// plain `u64`s, and the kernel turns them back into references after
+/// [`check`](Handoff::check). Everything it names is identity-mapped by the
+/// loader's page tables, in memory the map calls loader code or loader data,
+/// which nothing hands out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Handoff {
+    /// [`HANDOFF_MAGIC`].
+    pub magic: u64,
+    /// [`HANDOFF_VERSION`].
+    pub version: u32,
+    /// `size_of::<Handoff>()` as the loader saw it.
+    pub size: u32,
+    /// Physical address of the ACPI RSDP, or 0 for none.
+    pub rsdp: u64,
+    /// The memory map: `region_count` [`MemoryRegion`]s from this address.
+    pub regions: u64,
+    pub region_count: u64,
+    /// The kernel's own pages.
+    pub kernel_start: u64,
+    pub kernel_end: u64,
+    /// The stack the kernel starts on. The page below `stack_start` is the
+    /// guard page, left unmapped.
+    pub stack_start: u64,
+    pub stack_end: u64,
+    /// The root of the page tables in use (CR3).
+    pub page_tables: u64,
+    /// Whether those tables set NX on everything but code.
+    pub nx: u64,
+}
+
+/// Why a [`Handoff`] was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffError {
+    /// No magic: not a handoff at all.
+    Magic(u64),
+    /// Another layout version.
+    Version(u32),
+    /// Another size, with the same version.
+    Size(u32),
+}
+
+impl core::fmt::Display for HandoffError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Magic(m) => write!(f, "no handoff magic ({m:#x})"),
+            Self::Version(v) => write!(f, "handoff version {v}, expected {HANDOFF_VERSION}"),
+            Self::Size(s) => write!(
+                f,
+                "a handoff of {s} bytes, expected {}",
+                core::mem::size_of::<Handoff>()
+            ),
+        }
+    }
+}
+
+impl Handoff {
+    /// Checks the magic, the version and the size.
+    pub fn check(&self) -> Result<(), HandoffError> {
+        if self.magic != HANDOFF_MAGIC {
+            Err(HandoffError::Magic(self.magic))
+        } else if self.version != HANDOFF_VERSION {
+            Err(HandoffError::Version(self.version))
+        } else if self.size as usize != core::mem::size_of::<Self>() {
+            Err(HandoffError::Size(self.size))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The memory map.
+    ///
+    /// # Safety
+    ///
+    /// [`check`](Self::check) passed, and `regions` points at `region_count`
+    /// regions that stay mapped and unchanged for as long as the slice is
+    /// used, as the loader's copy of the map in loader data does.
+    pub unsafe fn regions(&self) -> &'static [MemoryRegion] {
+        // SAFETY: as the caller promises.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.regions as *const MemoryRegion,
+                self.region_count as usize,
+            )
+        }
+    }
+
+    /// The firmware's facts, as [`BootInfo`].
+    pub fn boot_info(&self, regions: &[MemoryRegion]) -> BootInfo {
+        BootInfo {
+            rsdp: (self.rsdp != 0).then_some(self.rsdp),
+            memory: MemorySummary::of(regions),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn handoff() -> Handoff {
+        Handoff {
+            magic: HANDOFF_MAGIC,
+            version: HANDOFF_VERSION,
+            size: size_of::<Handoff>() as u32,
+            rsdp: 0x7FB7_D014,
+            regions: 0,
+            region_count: 0,
+            kernel_start: 0x7E0C_5000,
+            kernel_end: 0x7E0C_8000,
+            stack_start: 0x7E0C_D000,
+            stack_end: 0x7E0D_D000,
+            page_tables: 0x7E0D_D000,
+            nx: 1,
+        }
+    }
+
+    #[test]
+    fn the_handoff_layout_is_fixed() {
+        // Ten 8-byte fields and two 4-byte ones, with no padding: what both
+        // programs agree on, whatever either is compiled for.
+        assert_eq!(size_of::<Handoff>(), 88);
+        assert_eq!(core::mem::offset_of!(Handoff, version), 8);
+        assert_eq!(core::mem::offset_of!(Handoff, size), 12);
+        assert_eq!(core::mem::offset_of!(Handoff, regions), 24);
+        assert_eq!(core::mem::offset_of!(Handoff, nx), 80);
+        assert_eq!(&HANDOFF_MAGIC.to_le_bytes(), b"govhandf");
+    }
+
+    #[test]
+    fn only_a_good_handoff_passes() {
+        assert_eq!(handoff().check(), Ok(()));
+        let mut h = handoff();
+        h.magic = 0;
+        assert_eq!(h.check(), Err(HandoffError::Magic(0)));
+        let mut h = handoff();
+        h.version = 2;
+        assert_eq!(h.check(), Err(HandoffError::Version(2)));
+        let mut h = handoff();
+        h.size = 80;
+        assert_eq!(h.check(), Err(HandoffError::Size(80)));
+    }
+
+    #[test]
+    fn the_handoff_gives_the_boot_info() {
+        let regions = [MemoryRegion {
+            ty: memory_type::CONVENTIONAL,
+            reserved: 0,
+            start: 0x10_0000,
+            pages: 256,
+            attribute: 0,
+        }];
+        let info = handoff().boot_info(&regions);
+        assert_eq!(info.rsdp, Some(0x7FB7_D014));
+        assert_eq!(info.memory.free, 1 << 20);
+        let mut none = handoff();
+        none.rsdp = 0;
+        assert_eq!(none.boot_info(&regions).rsdp, None);
+    }
 
     const MIB: u64 = 1 << 20;
 

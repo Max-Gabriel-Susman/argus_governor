@@ -1,28 +1,29 @@
-//! Fault drills, for the QEMU image only: CI asks for one through QEMU's
-//! fw_cfg, and the loader raises that fault on purpose, so the test sees the
-//! handler's line on COM1 and the fault's exit status.
+//! Fault drills, for QEMU images only: CI asks for one through QEMU's
+//! fw_cfg, and the loader or the kernel raises that fault on purpose, so the
+//! test sees the handler's line on COM1 and the fault's exit status.
 //!
-//! The file `opt/governor/fault` holds `<stage>:<fault>`. This module reads
-//! the loader's stage; the stage names the image that raises the fault, so
-//! one file serves the loader's drills and, later, the kernel's.
+//! The file `opt/governor/fault` holds `<stage>:<fault>`. The stage names
+//! the program that raises the fault, `loader` or `kernel`, so one file
+//! serves both. Only the binaries' `qemu` builds call [`requested`].
 
 use core::arch::asm;
 
-use governor_platform::fw_cfg::{FwCfg, PortIo};
+use crate::fw_cfg::{FwCfg, Registers};
 
 /// The fw_cfg file that picks a drill.
-const FILE: &str = "opt/governor/fault";
+pub const FILE: &str = "opt/governor/fault";
 
-/// Which fault, if any, the run should raise in `stage`.
-pub fn requested(stage: &str) -> Option<Drill> {
-    // SAFETY: this module is only built with the `qemu` feature, so only
-    // under QEMU, where ports 0x510 and 0x511 are fw_cfg; nothing else reads
-    // fw_cfg after ExitBootServices.
-    let mut cfg = FwCfg::probe(unsafe { PortIo::new() })?;
+/// Which fault, if any, the run asks `stage` to raise.
+pub fn requested<R: Registers>(registers: R, stage: &str) -> Option<Drill> {
+    let mut cfg = FwCfg::probe(registers)?;
     let mut buf = [0u8; 32];
     let len = cfg.read_file(FILE, &mut buf)?.min(buf.len());
-    let text = core::str::from_utf8(&buf[..len]).ok()?.trim_end();
-    let (asked, name) = text.split_once(':')?;
+    parse(core::str::from_utf8(&buf[..len]).ok()?, stage)
+}
+
+/// The drill `text` asks of `stage`.
+fn parse(text: &str, stage: &str) -> Option<Drill> {
+    let (asked, name) = text.trim_end().split_once(':')?;
     (asked == stage).then(|| Drill::from_name(name)).flatten()
 }
 
@@ -58,7 +59,8 @@ impl Drill {
         }
     }
 
-    /// Whether the fault needs the loader's own page tables and stack.
+    /// Whether the fault needs our own page tables and stack: page 0
+    /// unmapped, and a guard page under the stack.
     pub fn needs_our_tables(self) -> bool {
         matches!(self, Self::PageFault | Self::DoubleFault)
     }
@@ -95,4 +97,29 @@ impl Drill {
 fn overflow(depth: u64) -> ! {
     let frame = core::hint::black_box([depth; 64]);
     overflow(core::hint::black_box(frame[0] + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drill_is_for_its_own_stage_only() {
+        assert!(matches!(
+            parse("loader:pf", "loader"),
+            Some(Drill::PageFault)
+        ));
+        assert!(parse("loader:pf", "kernel").is_none());
+        assert!(matches!(
+            parse("kernel:df\n", "kernel"),
+            Some(Drill::DoubleFault)
+        ));
+    }
+
+    #[test]
+    fn anything_else_asks_for_nothing() {
+        for text in ["", "loader", "loader:", "loader:xx", ":pf", "loader:pf:pf"] {
+            assert!(parse(text, "loader").is_none(), "{text:?}");
+        }
+    }
 }

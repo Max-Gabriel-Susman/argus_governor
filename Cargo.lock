@@ -377,6 +377,10 @@ dependencies = [
 [[package]]
 name = "governor_kernel"
 version = "0.1.0"
+dependencies = [
+ "governor_platform",
+ "governor_proto",
+]
 
 [[package]]
 name = "governor_loader"

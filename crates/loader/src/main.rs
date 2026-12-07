@@ -22,8 +22,6 @@
 #![no_main]
 
 mod boot_info;
-#[cfg(feature = "qemu")]
-mod drill;
 mod executor;
 mod firmware_serial;
 mod halt;
@@ -39,12 +37,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
-use governor_platform::frames::Kept;
 use governor_platform::phys::IdentityMapped;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use governor_platform::{gdt, idt, inventory, paging};
-use governor_proto::{BootInfo, MemoryRegion};
+use governor_proto::{
+    BootInfo, HANDOFF_MAGIC, HANDOFF_VERSION, Handoff, MemoryRegion, MemorySummary,
+};
 use uefi::prelude::*;
 
 use crate::firmware_serial::FirmwareSerial;
@@ -129,7 +128,7 @@ fn main() -> Status {
     // A fault drill on the firmware's tables, if the QEMU run asked for
     // one; the page and stack faults wait for ours.
     #[cfg(feature = "qemu")]
-    if let Some(fault) = drill::requested("loader").filter(|f| !f.needs_our_tables()) {
+    if let Some(fault) = qemu::drill().filter(|f| !f.needs_our_tables()) {
         fault.raise();
     }
 
@@ -191,10 +190,12 @@ fn main() -> Status {
         com1,
         info: BootInfo {
             rsdp,
-            memory: boot_info::summarize(regions),
+            memory: MemorySummary::of(regions),
         },
         stack: (reserved.guard + 4096, reserved.stack_top),
         regions,
+        kernel: (kernel.start, kernel.end, kernel.loaded.entry),
+        tables: (built.root, nx),
     };
     // SAFETY: the stack is loader data, mapped by the new tables, 16-byte
     // aligned at its top, and nothing else uses it. `state` stays where it
@@ -217,6 +218,10 @@ struct State {
     stack: (u64, u64),
     /// The copy of the memory map, in loader data.
     regions: &'static [MemoryRegion],
+    /// The kernel's pages and its entry point.
+    kernel: (u64, u64, u64),
+    /// The page tables' root, and whether they use NX.
+    tables: (u64, bool),
 }
 
 /// The rest of the loader, on its own stack and page tables.
@@ -228,6 +233,8 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         info,
         stack,
         regions,
+        kernel,
+        tables,
     } = unsafe { core::ptr::read(state as *const State) };
     let _ = writeln!(
         SerialWriter(&mut com1),
@@ -235,14 +242,11 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         (stack.1 - stack.0) / 1024,
         stack.0,
     );
-    // Only now, off the firmware's stack and tables, may boot-services
-    // memory be handed out; what never is stays as the map says.
-    let _ = Kept::of(regions).line(&mut SerialWriter(&mut com1));
 
     // A fault drill that needs our own tables or stack, if the QEMU run
     // asked for one.
     #[cfg(feature = "qemu")]
-    if let Some(fault) = drill::requested("loader") {
+    if let Some(fault) = qemu::drill() {
         fault.raise();
     }
 
@@ -266,25 +270,36 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         || HELLO_DONE.load(Ordering::Acquire),
     );
 
-    // 8. Report success to QEMU, or halt on the real box.
-    finish()
-}
-
-/// Ends a successful run under QEMU: the success code goes to isa-debug-exit,
-/// and the run script turns it into exit status 0.
-#[cfg(feature = "qemu")]
-fn finish() -> ! {
-    qemu::exit(qemu::ExitCode::Success);
-    // Only reached without isa-debug-exit. Runtime services survive
-    // ExitBootServices, so the firmware can still power the machine off.
-    runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None)
-}
-
-/// Ends a successful run on the real box, where nothing waits for a status:
-/// the output stays on the serial console, and the CPU halts.
-#[cfg(not(feature = "qemu"))]
-fn finish() -> ! {
-    halt::forever()
+    // 8. Hand over to the kernel (step 4.3), on this stack and these page
+    //    tables, with what it needs to know in a Handoff. The kernel copies
+    //    the Handoff before anything else, so it can live in this frame,
+    //    which nothing returns to.
+    let handoff = Handoff {
+        magic: HANDOFF_MAGIC,
+        version: HANDOFF_VERSION,
+        size: size_of::<Handoff>() as u32,
+        rsdp: info.rsdp.unwrap_or(0),
+        regions: regions.as_ptr() as u64,
+        region_count: regions.len() as u64,
+        kernel_start: kernel.0,
+        kernel_end: kernel.1,
+        stack_start: stack.0,
+        stack_end: stack.1,
+        page_tables: tables.0,
+        nx: tables.1.into(),
+    };
+    // SAFETY: the task that had COM1 has finished, and nothing else uses it.
+    let mut com1 = Uart16550::new(unsafe { PortIo::new(COM1_BASE) }, BAUD_115200);
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Handing over to the kernel at {:#x}",
+        kernel.2
+    );
+    // SAFETY: the entry point is the kernel's _start, relocated for where
+    // it was loaded, in pages our tables map executable. It takes a pointer
+    // to a Handoff in the System V convention and never returns.
+    let enter: extern "sysv64" fn(*const Handoff) -> ! = unsafe { core::mem::transmute(kernel.2) };
+    enter(&handoff)
 }
 
 /// Set by `hello` once it has printed.

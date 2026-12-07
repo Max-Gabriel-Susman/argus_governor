@@ -1,29 +1,98 @@
 //! governor_kernel: the Embassy application, built for x86_64-unknown-none.
 //!
-//! Empty for now. Nothing loads it yet: this step only makes sure it builds
-//! into an ELF that sits on the ESP next to the loader. Step 4.2 loads it,
-//! step 4.3 jumps here, and step 4.4 moves the executor in.
+//! The loader carries it inside its own image, copies it into loader-code
+//! pages and relocates it before ExitBootServices (step 4.2), then jumps to
+//! [`_start`] with a [`Handoff`] (step 4.3), on the loader's stack and page
+//! tables. The kernel loads its own GDT, TSS and IDT, so it no longer needs
+//! anything from the loader's image, and reports what it was handed.
+//!
+//! With the `qemu` feature the run ends through isa-debug-exit; without it,
+//! as on the real box, the kernel halts.
 
 #![no_std]
 #![no_main]
 
-use core::panic::PanicInfo;
+mod halt;
+mod panic;
+#[cfg(feature = "qemu")]
+mod qemu;
 
-/// The ELF entry point, where the loader will jump in step 4.3.
+use core::fmt::Write;
+
+use governor_platform::frames::Kept;
+use governor_platform::serial::SerialWriter;
+use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
+use governor_platform::{gdt, idt};
+use governor_proto::Handoff;
+
+/// The entry point, where the loader jumps with interrupts masked.
 ///
-/// `extern "sysv64"` names the calling convention the loader has to use for
-/// that jump. The loader is compiled for UEFI, where plain `extern "C"` means
-/// the Microsoft x64 convention instead.
+/// `extern "sysv64"` names the calling convention the loader uses for that
+/// jump: the Handoff's address in RDI. The loader is compiled for UEFI, where
+/// plain `extern "C"` would mean the Microsoft x64 convention instead.
 #[unsafe(no_mangle)]
-extern "sysv64" fn _start() -> ! {
-    loop {
-        core::hint::spin_loop();
+extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
+    // The Handoff sits in the loader's last stack frame, which this stack
+    // continues below; copy it out before using any more of the stack.
+    //
+    // SAFETY: the loader passes a pointer to a Handoff it built, mapped and
+    // aligned; read_volatile keeps the copy here, at the top.
+    let handoff = unsafe { core::ptr::read_volatile(handoff) };
+
+    // Our own GDT, TSS and IDT, in the kernel's image, before anything can
+    // fault. The loader's are in its image, which the kernel won't need.
+    //
+    // SAFETY: once, on the boot CPU, with interrupts masked, the GDT first.
+    unsafe {
+        gdt::load();
+        idt::load();
     }
+    #[cfg(feature = "qemu")]
+    governor_platform::fault::on_fault(qemu::fault_exit);
+
+    // SAFETY: the loader is done with COM1, and the panic handler takes it
+    // over only when this code can no longer run.
+    let mut com1 = Uart16550::new(unsafe { PortIo::new(COM1_BASE) }, BAUD_115200);
+    if let Err(problem) = handoff.check() {
+        panic!("the kernel was started without a good handoff: {problem}");
+    }
+    // SAFETY: the check passed, and the map is the loader's copy, in loader
+    // data, which nothing hands out or changes.
+    let regions = unsafe { handoff.regions() };
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Hello from the kernel: {} KiB at {:#x}, handed {} memory regions, page tables at {:#x} and a {} KiB stack at {:#x}",
+        (handoff.kernel_end - handoff.kernel_start) / 1024,
+        handoff.kernel_start,
+        regions.len(),
+        handoff.page_tables,
+        (handoff.stack_end - handoff.stack_start) / 1024,
+        handoff.stack_start,
+    );
+    // Off the firmware's stack and tables since the loader's last steps,
+    // boot-services memory may now be handed out; what never is stays as
+    // the map says.
+    let _ = Kept::of(regions).line(&mut SerialWriter(&mut com1));
+
+    #[cfg(feature = "qemu")]
+    if let Some(fault) = qemu::drill() {
+        fault.raise();
+    }
+
+    finish()
 }
 
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+/// Ends a successful run under QEMU: the success code goes to isa-debug-exit,
+/// and the run script turns it into exit status 0.
+#[cfg(feature = "qemu")]
+fn finish() -> ! {
+    qemu::exit(qemu::ExitCode::Success);
+    halt::forever()
+}
+
+/// Ends a successful run on the real box, where nothing waits for a status:
+/// the output stays on the serial console, and the CPU halts.
+#[cfg(not(feature = "qemu"))]
+fn finish() -> ! {
+    halt::forever()
 }

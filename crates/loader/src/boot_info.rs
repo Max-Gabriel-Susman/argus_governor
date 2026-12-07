@@ -1,6 +1,6 @@
 //! Collecting the [`BootInfo`](governor_proto::BootInfo) from the firmware.
 
-use governor_proto::{MemoryRegion, MemorySummary};
+use governor_proto::MemoryRegion;
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned};
 use uefi::system;
 use uefi::table::cfg::ConfigTableEntry;
@@ -35,20 +35,4 @@ pub fn copy_map(map: &MemoryMapOwned, out: &mut [MemoryRegion]) -> usize {
         count += 1;
     }
     count
-}
-
-/// Totals the memory map.
-///
-/// Boot services memory counts as free, although the stack the firmware gave
-/// the loader is still in it, until the loader moves to its own.
-pub fn summarize(regions: &[MemoryRegion]) -> MemorySummary {
-    let mut summary = MemorySummary::default();
-    for region in regions {
-        summary.add(
-            region.kind(),
-            region.start,
-            region.pages * MemoryRegion::PAGE,
-        );
-    }
-    summary
 }

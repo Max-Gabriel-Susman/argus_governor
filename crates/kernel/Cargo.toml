@@ -12,5 +12,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# For QEMU builds, as in the loader: end the run through isa-debug-exit, and
+# take fault drills from fw_cfg. `cargo xtask` turns it on only for QEMU.
+qemu = []
+
 [dependencies]
-# None yet. The executor moves here in step 4.4.
+governor_platform = { workspace = true }
+governor_proto = { workspace = true }

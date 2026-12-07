@@ -13,9 +13,10 @@
 //! target/boot/<image>/<profile>/kernel.elf                 the kernel it embeds
 //! ```
 //!
-//! There are two images. `qemu` turns on the loader's `qemu` feature, so a run
-//! ends through QEMU's isa-debug-exit device. `hardware` leaves it off, so the
-//! loader halts at the end, as it must on the real box.
+//! There are two images. `qemu` turns on the loader's and the kernel's `qemu`
+//! features, so a run ends through QEMU's isa-debug-exit device. `hardware`
+//! leaves them off, so the kernel halts at the end, as it must on the real
+//! box.
 //!
 //! `run` builds the QEMU image and boots it with scripts/qemu-run.sh. It is the
 //! default command, and this crate is the workspace's default member, so plain
@@ -122,7 +123,7 @@ const KERNEL: Artifact = Artifact {
     package: "governor_kernel",
     target: "x86_64-unknown-none",
     file: "governor_kernel",
-    has_qemu_feature: false,
+    has_qemu_feature: true,
 };
 
 const LOADER: Artifact = Artifact {

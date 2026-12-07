@@ -254,32 +254,44 @@ cargo xtask run --tcg
 
 step "Fault drills under TCG"
 # The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault
-# asks for one. Each must print its line from our own IDT and end the run
-# with the fault's status (3 from qemu-run.sh), not reset the machine or
-# report success. #UD, #GP and #BP come before the loader's own page tables;
-# the page fault reads page 0, which those tables leave out, and the double
-# fault runs off the end of the loader's own stack into its guard page, so
-# the handler can only report it from the stack of its own that IST1 gives
-# it.
+# asks for one, as <stage>:<fault>. Each must print its line from our own
+# IDT and end the run with the fault's status (3 from qemu-run.sh), not
+# reset the machine or report success. In the loader, #UD, #GP and #BP come
+# before its own page tables; the page fault reads page 0, which those
+# tables leave out, and the double fault runs off the end of its own stack
+# into the guard page, so the handler can only report it from the stack of
+# its own that IST1 gives it. The kernel's drills run on the kernel's own
+# GDT, TSS and IDT, after the handoff.
 hex='0x[0-9a-f]+'
+ud="fault: vector 6 \(#UD, invalid opcode\), error code 0x0, rip $hex, cr2 $hex"
+pf="fault: vector 14 \(#PF, page fault\), error code 0x0, rip $hex, cr2 0x0 \(read, not present\)"
+df="fault: vector 8 \(#DF, double fault\), error code 0x0, rip $hex, cr2 $hex"
 for drill in \
-    "ud|fault: vector 6 \(#UD, invalid opcode\), error code 0x0, rip $hex, cr2 $hex" \
-    "gp|fault: vector 13 \(#GP, general protection\), error code 0x0, rip $hex, cr2 $hex" \
-    "bp|fault: vector 3 \(#BP, breakpoint\), error code 0x0, rip $hex, cr2 $hex" \
-    "pf|fault: vector 14 \(#PF, page fault\), error code 0x0, rip $hex, cr2 0x0 \(read, not present\)" \
-    "df|fault: vector 8 \(#DF, double fault\), error code 0x0, rip $hex, cr2 $hex"; do
+    "loader:ud|$ud" \
+    "loader:gp|fault: vector 13 \(#GP, general protection\), error code 0x0, rip $hex, cr2 $hex" \
+    "loader:bp|fault: vector 3 \(#BP, breakpoint\), error code 0x0, rip $hex, cr2 $hex" \
+    "loader:pf|$pf" \
+    "loader:df|$df" \
+    "kernel:ud|$ud" \
+    "kernel:pf|$pf" \
+    "kernel:df|$df"; do
     name="${drill%%|*}"
     expect="${drill#*|}"
-    log="$target/fault-loader-$name.log"
+    log="$target/fault-${name/:/-}.log"
     status=0
     scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
-        -fw_cfg "name=opt/governor/fault,string=loader:$name" >"$log" 2>&1 || status=$?
+        -fw_cfg "name=opt/governor/fault,string=$name" >"$log" 2>&1 || status=$?
     if [[ "$status" -ne 3 ]] || ! tr -d '\r' <"$log" | grep -Eqx "$expect"; then
         cat "$log"
-        echo "ci: the loader's $name drill didn't end in its fault line (status $status)" >&2
+        echo "ci: the $name drill didn't end in its fault line (status $status)" >&2
         exit 1
     fi
-    echo "ci: the loader's $name drill printed: $(tr -d '\r' <"$log" | grep -F "fault: vector")"
+    if [[ "$name" == kernel:* ]] && ! grep -q "^Hello from the kernel" <(tr -d '\r' <"$log"); then
+        cat "$log"
+        echo "ci: the $name drill faulted before the kernel started" >&2
+        exit 1
+    fi
+    echo "ci: the $name drill printed: $(tr -d '\r' <"$log" | grep -F "fault: vector")"
 done
 
 step "PCI scan behind root ports, under TCG"
