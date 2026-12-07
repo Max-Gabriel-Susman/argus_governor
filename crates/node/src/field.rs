@@ -45,9 +45,14 @@ use crate::profile::{Map, Measured, Profile, Read, ResolveError, Unreadable, Wri
 pub const FRESH: Duration = Duration::from_secs(1);
 
 /// How long a slave that went down waits before it's tried again: short
-/// enough that a slave back from a blip is polled and connected again
-/// before its last reading goes stale, long enough that a dead one costs
-/// a timeout only twice a second.
+/// enough that a slave back from a blip is tried again within the cycle or
+/// two after, long enough that a dead one costs a timeout only twice a
+/// second. A blip can still outlast `FRESH`: the cycle that takes the slave
+/// down, this wait, the cycle that connects it again and the cycle that
+/// reads it can add up to more than a second when cycles run long (a PLC
+/// timing out in each, say), and until the next reading the controller
+/// has no state of charge and ramps toward 0. The outage drill sees it now
+/// and then under TCG, when the battery simulator answers late.
 pub const PROBE_AFTER: Duration = Duration::from_millis(500);
 
 /// The PLC's requests in a cycle: the heartbeat and the state block.

@@ -6,7 +6,7 @@
 
 | File | What it is |
 | --- | --- |
-| `deploy/governor-gateway.service` | The gateway, as user `governor`, from `/opt/governor/current`. It tells systemd when it's ready and feeds a 10 s watchdog from its control loop; its store is in `/var/lib/governor` and its health file in `/run/governor` |
+| `deploy/governor-gateway.service` | The gateway, as user `governor`, from `/opt/governor/current`. It tells systemd when it's ready and feeds a 10 s watchdog from its main task; its store is in `/var/lib/governor` and its health file in `/run/governor` |
 | `deploy/governor-gateway.service.d/site.conf.example` | A drop-in naming the addresses the gateway may reach: the broker, the battery and the PLC |
 | `deploy/governor-updater.service` | The updater, as root: it switches the gateway's symlink, restarts the gateway's unit and starts the host OS update |
 | `deploy/governor-updater-previous.service` | The previous updater binary, which systemd starts if the new one fails to start three times in two minutes |

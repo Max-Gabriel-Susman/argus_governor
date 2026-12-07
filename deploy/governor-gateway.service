@@ -8,7 +8,8 @@
 #
 # Site settings go in /etc/governor/gateway.env, as GOVERNOR_GATEWAY_ARGS:
 # the uplink, the broker's address, the certificates' directory, the site's
-# name and, with --battery modbus, the battery's address and its profile.
+# name and, with --node, where the node is: a serial device such as
+# /dev/ttyS2, at --node-baud and --node-parity.
 # The addresses the gateway may reach go in a drop-in
 # (governor-gateway.service.d/site.conf.example shows one).
 

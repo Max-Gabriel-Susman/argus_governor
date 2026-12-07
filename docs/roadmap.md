@@ -2,7 +2,7 @@
 
 **The boot work before milestone 5 is built, checked in QEMU and not run on the box; milestones 5, 6 and 7 are planned, but for the kernel's split from the loader, built with the boot work.** It says what milestones 5, 6 and 7 move where, what has to be true of the boot before any of them, and what milestone 5's serial links have to get right. Each section names what already exists that it builds on. Figures marked "to start" are starting points that a test or a measurement on the bench sets.
 
-Today the gateway, a Linux service, is also the site controller: it runs `governor_core` and drives the simulated battery over Modbus TCP. The three milestones move control onto the Supermicro box as a bare-metal node and leave the gateway as the uplink and the store.
+Until milestone 5 the gateway, a Linux service, was also the site controller: it ran `governor_core` and drove the simulated battery over Modbus TCP. The three milestones move control onto the Supermicro box as a bare-metal node and leave the gateway as the uplink and the store. Milestone 5's serial links are built and checked in QEMU, with the gateway relaying leases to the node; none of it has run on the box.
 
 | Milestone | What moves | Builds on |
 | --- | --- | --- |

@@ -146,7 +146,7 @@ Alarms, on the `Governor/Site` tags, from the same import:
 
 - State of charge: low below 100 permille, high above 900, medium priority. Placeholders, to set to the battery's real window.
 - The lease: `lease_state` equal to 2, lapsed, high priority. That's the site's own word on its lease, so the alarm doesn't have to guess a lapse from a null `lease_w` and a timer.
-- The PLC's trip: `plc_state` equal to 0, TRIPPED, critical priority. It clears when the trip is reset on site and the site's next report shows it. A null `plc_state` (the gateway run without `--plc`, or no reading in the last 500 ms) raises nothing: the view shows it as unknown.
+- The PLC's trip: `plc_state` equal to 0, TRIPPED, critical priority. It clears when the trip is reset on site and the site's next report shows it. A null `plc_state` (no PLC on the node's field bus, or no fresh reading from the node) raises nothing: the view shows it as unknown.
 
 `scada/export/test_export.py` checks the files against the rest of the repository on every push (`scripts/ci.sh`): every tag the view binds is in the tag export, every reference tag points at the site's node and a metric in [the metric table](sparkplug.md), the held setpoints are the tags the scripts write, with their types, the buttons send the four step commands, and the alarms are the three above. Whether Ignition takes the files is for the first bring-up.
 

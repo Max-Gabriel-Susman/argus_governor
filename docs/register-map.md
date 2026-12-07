@@ -1,6 +1,6 @@
 # The register map
 
-The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so the PLC's program can move between compilers and boards without a change to the Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The gateway drives either one with `--battery modbus` ([below](#what-the-gateway-writes-and-reads)). [The PLC's trip](#the-plcs-trip), the one state machine at Level 1, is built for the Arduino Opta under OpenPLC v4: the editor project in `plc/governor_plc`, compiled with STruC++ the way OpenPLC Editor 4.4.0 does and checked against its state table on a stepped clock (`scripts/plc-check.sh`). An earlier version has been built in the editor and uploaded to the Opta, with no errors, but not yet checked there; the acceptance test in [docs/opta.md](opta.md#the-acceptance-test) is the check for that.
+The register map is the contract between the core, the PLC's program and the battery simulator: each follows it, so the PLC's program can move between compilers and boards without a change to the Rust. [The battery's](#the-battery) part is built, in the simulator: its registers follow SunSpec's IEEE 1547-2018 Modbus profile, with the heartbeat and the enable in a vendor-specific model of the project's own design, and a second, awkward vendor map beside it. The node drives either one on its field bus ([below](#what-the-node-writes-and-reads)). [The PLC's trip](#the-plcs-trip), the one state machine at Level 1, is built for the Arduino Opta under OpenPLC v4: the editor project in `plc/governor_plc`, compiled with STruC++ the way OpenPLC Editor 4.4.0 does and checked against its state table on a stepped clock (`scripts/plc-check.sh`). An earlier version has been built in the editor and uploaded to the Opta, with no errors, but not yet checked there; the acceptance test in [docs/opta.md](opta.md#the-acceptance-test) is the check for that.
 
 ## The battery
 
@@ -96,9 +96,9 @@ The master must change the heartbeat at least once every timeout (2000 ms by def
 
 The battery also holds its output to its ratings (5000 W, 2200 var, set by options) and stops discharging when empty and charging when full. It reports the output in whole steps of the point's scale, rounded to the nearest, halves away from zero.
 
-### What the gateway writes and reads
+### What the node writes and reads
 
-With `--battery modbus`, the gateway reads the same profile as the simulator (`crates/node/src/profile.rs`, which the node will use too; the link is in `crates/gateway/src/modbus.rs`). It needs the points `w`, `var` and `soc` to read, and `wset`, `varset`, `heartbeat` and `enable` to write; a profile without one of them, or with one of a type it can't read (int16, uint16, enum16, int32 and uint32 are what it takes, and `w`, `var`, `wset` and `varset`, which go either way, must be int16 or int32, since an unsigned register would hold every charge or absorb at 0), is refused before the gateway starts. Where a point sits at two addresses, as SunSpec's state of charge does in 713 and 802, it uses the first.
+The node reads the same profile as the simulator (`crates/node/src/profile.rs`, carried in its configuration by `node-config`; the polling is in `crates/node/src/field.rs`, [below](#the-nodes-field-bus)). It needs the points `w`, `var` and `soc` to read, and `wset`, `varset`, `heartbeat` and `enable` to write; a profile without one of them, or with one of a type it can't read (int16, uint16, enum16, int32 and uint32 are what it takes, and `w`, `var`, `wset` and `varset`, which go either way, must be int16 or int32, since an unsigned register would hold every charge or absorb at 0), is refused by `node-config`, and by the node at its start. Where a point sits at two addresses, as SunSpec's state of charge does in 713 and 802, it uses the first.
 
 | When | Writes and reads, in order | SunSpec | Awkward |
 | --- | --- | --- | --- |
@@ -106,11 +106,11 @@ With `--battery modbus`, the gateway reads the same profile as the simulator (`c
 | | write the enable, 1 | 40368 | 1011 |
 | | write the gates the map has: `WSetEna` 1, `WSetMod` 1 (watts), `VarSetEna` 1, `VarSetMod` 4 (vars) | 40247, 40248, 40260, 40261 | none |
 | | write the write enable, if the map has one | none | 1012, 0x55AA |
-| Every 100 ms | write the real power setpoint, then the reactive one | 40249, 40263 | 1014, 1016 |
+| Each cycle, at most every 100 ms | write the real power setpoint, then the reactive one | 40249, 40263 | 1014, 1016 |
 | | write the heartbeat: the control loop's step count, one up each step | 40367 | 1010 |
 | | read the output, the reactive output and the state of charge | 40080, 40082, 40296 | 1002, 1004, 1001 |
 
-Each point goes in a request of its own, with function code 16 for writes and 03 for reads, so 32-bit points are always written whole. A reading that is the type's "not implemented" value, and a scale factor outside -3 to 6 or not implemented, can't be used: the reading drops the connection, and the scale factor stops it from opening.
+Each point goes in a request of its own, with function code 16 for writes and 03 for reads, so 32-bit points are always written whole. A reading that is the type's "not implemented" value, and a scale factor outside -3 to 6 or not implemented, can't be used: the reading takes the battery down, and the scale factor stops it from being connected, until it's tried again.
 
 ## The link between the gateway and the node
 
