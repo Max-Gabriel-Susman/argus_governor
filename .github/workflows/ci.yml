@@ -92,3 +92,41 @@ jobs:
 
       - name: Checks
         run: scripts/ci.sh
+
+  nic:
+    # The network driver's check (scripts/nic-check.sh) needs QEMU's igb
+    # device, which came in QEMU 8.0: Ubuntu 22.04 has 6.2, so the checks
+    # job says SKIP for it, and this job runs it in Ubuntu 24.04 (QEMU 8.2).
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      NIC_CHECK_STRICT: "1"
+    steps:
+      - name: System packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+            ca-certificates curl git gcc libc6-dev binutils qemu-system-x86 ovmf python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust, as pinned in rust-toolchain.toml
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 5 \
+            -o /tmp/rustup-init.sh https://sh.rustup.rs
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: The QEMU image
+        run: cargo xtask build
+
+      - name: The network driver on QEMU's igb, under TCG
+        run: scripts/nic-check.sh
