@@ -53,8 +53,9 @@
 #   8. both images booted under TCG, which checks every instruction executed
 #      against the Goldmont model: the QEMU image must report success, and
 #      the hardware image must reach its Embassy task and halt; the QEMU
-#      image's fault drills (#UD, #GP and #BP), each ending in its line from
-#      our own IDT; and the QEMU image booted once more with two PCIe root
+#      image's fault drills (#UD, #GP, #BP, a page fault at page 0 and a
+#      double fault off the end of the loader's stack), each ending in its
+#      line from our own IDT; and the QEMU image booted once more with two PCIe root
 #      ports and a device behind each, its inventory checked for the ACPI
 #      tables and the PCI scan;
 #   9. the dependency policy in deny.toml: licenses, banned crates, RustSec
@@ -254,15 +255,25 @@ step "Fault drills under TCG"
 # The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault
 # asks for one. Each must print its line from our own IDT and end the run
 # with the fault's status (3 from qemu-run.sh), not reset the machine or
-# report success.
-for drill in "ud:6 (#UD, invalid opcode)" "gp:13 (#GP, general protection)" "bp:3 (#BP, breakpoint)"; do
-    name="${drill%%:*}"
-    expect="fault: vector ${drill#*:}, error code 0x0, rip 0x"
+# report success. #UD, #GP and #BP come before the loader's own page tables;
+# the page fault reads page 0, which those tables leave out, and the double
+# fault runs off the end of the loader's own stack into its guard page, so
+# the handler can only report it from the stack of its own that IST1 gives
+# it.
+hex='0x[0-9a-f]+'
+for drill in \
+    "ud|fault: vector 6 \(#UD, invalid opcode\), error code 0x0, rip $hex, cr2 $hex" \
+    "gp|fault: vector 13 \(#GP, general protection\), error code 0x0, rip $hex, cr2 $hex" \
+    "bp|fault: vector 3 \(#BP, breakpoint\), error code 0x0, rip $hex, cr2 $hex" \
+    "pf|fault: vector 14 \(#PF, page fault\), error code 0x0, rip $hex, cr2 0x0 \(read, not present\)" \
+    "df|fault: vector 8 \(#DF, double fault\), error code 0x0, rip $hex, cr2 $hex"; do
+    name="${drill%%|*}"
+    expect="${drill#*|}"
     log="$target/fault-loader-$name.log"
     status=0
     scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
         -fw_cfg "name=opt/governor/fault,string=loader:$name" >"$log" 2>&1 || status=$?
-    if [[ "$status" -ne 3 ]] || ! tr -d '\r' <"$log" | grep -qF "$expect"; then
+    if [[ "$status" -ne 3 ]] || ! tr -d '\r' <"$log" | grep -Eqx "$expect"; then
         cat "$log"
         echo "ci: the loader's $name drill didn't end in its fault line (status $status)" >&2
         exit 1

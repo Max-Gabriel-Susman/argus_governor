@@ -7,7 +7,8 @@
 //! Milestone 3: hand COM1 to an Embassy task on a raw executor, which greets
 //! once more before the run ends.
 //! Before milestone 5: right after ExitBootServices, load our own GDT, TSS
-//! and IDT, so a fault prints its vector, error code, RIP and CR2 on COM1.
+//! and IDT, so a fault prints its vector, error code, RIP and CR2 on COM1;
+//! then page tables and a stack of our own, built from the memory map.
 //! Hardware inventory: before the Embassy task, print what CPUID, the memory
 //! map, the ACPI tables, the legacy COM ports and a PCI scan say about the
 //! machine, to compare QEMU with the box.
@@ -24,6 +25,7 @@ mod drill;
 mod executor;
 mod firmware_serial;
 mod halt;
+mod memory;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
@@ -32,12 +34,13 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use governor_platform::cpuid::{CpuInfo, ThisCpu};
+use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
+use governor_platform::devices::Devices;
 use governor_platform::phys::IdentityMapped;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
-use governor_platform::{gdt, idt, inventory};
-use governor_proto::BootInfo;
+use governor_platform::{gdt, idt, inventory, paging};
+use governor_proto::{BootInfo, MemoryRegion};
 use uefi::prelude::*;
 
 use crate::firmware_serial::FirmwareSerial;
@@ -65,6 +68,12 @@ fn main() -> Status {
     //    configuration table, read first, while boot services still run. The
     //    memory map comes back from ExitBootServices.
     let rsdp = boot_info::find_rsdp();
+    // The pages the loader keeps, as loader data: the page-table pool, the
+    // new stack and the copy of the memory map.
+    let reserved = match memory::reserve() {
+        Ok(reserved) => reserved,
+        Err(err) => panic!("couldn't allocate the loader's pages: {err}"),
+    };
 
     // SAFETY: no protocol is open, nothing allocates, and nothing below uses
     // boot services. In particular, no more uefi::println!.
@@ -107,27 +116,116 @@ fn main() -> Status {
         "Our own GDT, TSS and IDT are loaded, with double faults on their own stack"
     );
 
-    // A fault drill, if the QEMU run asked for one.
+    // A fault drill on the firmware's tables, if the QEMU run asked for
+    // one; the page and stack faults wait for ours.
+    #[cfg(feature = "qemu")]
+    if let Some(fault) = drill::requested("loader").filter(|f| !f.needs_our_tables()) {
+        fault.raise();
+    }
+
+    // 5. Page tables and a stack of our own, so nothing depends on the
+    //    firmware's, which sit in memory the map now calls free. Built from
+    //    the memory map and the devices the ACPI tables and the PCI scan
+    //    name, read under the firmware's identity map.
+    let count = boot_info::copy_map(&memory_map, reserved.map);
+    let regions: &'static [MemoryRegion] = &reserved.map[..count];
+    let cpu = CpuInfo::new(ThisCpu);
+    // SAFETY: the firmware's page tables, still in use, map physical memory
+    // one to one, and with boot services gone no firmware driver uses a PCI
+    // device. The address width keeps reads inside what the CPU can address.
+    let physical = unsafe { IdentityMapped::new(cpu.physical_address_bits()) };
+    let devices = Devices::discover(&physical, rsdp);
+    let nx = cpu.has(&cpuid::NX);
+    let mut layout = memory::MemoryLayout::new();
+    let built = memory::layout(regions, &devices, &physical, reserved.guard, &mut layout)
+        .and_then(|device_ranges| memory::build(&layout, reserved.pool, nx, device_ranges));
+    let built = match built {
+        Ok(built) => built,
+        Err(problem) => panic!("no page tables of our own: {problem}"),
+    };
+    // SAFETY: the tables map, one to one as now, all RAM the map lists, so
+    // the running code, the firmware's stack, the loader's statics (the GDT,
+    // IDT and TSS among them) and the new stack; NX only if the CPU has it.
+    unsafe { paging::activate(built.root, nx) };
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Our own page tables are loaded: {} ranges, {} of them devices (uncached), in {} tables at {:#x}; {}",
+        built.ranges,
+        built.devices,
+        built.tables,
+        built.root,
+        if nx {
+            "only code is executable"
+        } else {
+            "no NX on this CPU"
+        },
+    );
+
+    let state = State {
+        com1,
+        info: BootInfo {
+            rsdp,
+            memory: boot_info::summarize(regions),
+        },
+        stack: (reserved.guard + 4096, reserved.stack_top),
+    };
+    // SAFETY: the stack is loader data, mapped by the new tables, 16-byte
+    // aligned at its top, and nothing else uses it. `state` stays where it
+    // is, on the firmware's stack, which stays mapped and untouched: nothing
+    // returns to it, and nothing hands boot-services memory out.
+    unsafe {
+        paging::switch_stack(
+            reserved.stack_top,
+            on_our_stack,
+            &state as *const State as usize,
+        )
+    }
+}
+
+/// What the loader carries onto its own stack.
+struct State {
+    com1: Uart16550<PortIo>,
+    info: BootInfo,
+    /// The stack's lowest and one-past-highest addresses.
+    stack: (u64, u64),
+}
+
+/// The rest of the loader, on its own stack and page tables.
+extern "sysv64" fn on_our_stack(state: usize) -> ! {
+    // SAFETY: `state` points at the State that main left on the firmware's
+    // stack, still mapped and untouched; it's moved out once, here.
+    let State {
+        mut com1,
+        info,
+        stack,
+    } = unsafe { core::ptr::read(state as *const State) };
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Running on our own stack: {} KiB at {:#x}, with an unmapped guard page below it",
+        (stack.1 - stack.0) / 1024,
+        stack.0,
+    );
+
+    // A fault drill that needs our own tables or stack, if the QEMU run
+    // asked for one.
     #[cfg(feature = "qemu")]
     if let Some(fault) = drill::requested("loader") {
         fault.raise();
     }
 
-    // 5. The hardware inventory, for comparing QEMU with the box line by line.
-    let info = BootInfo {
-        rsdp,
-        memory: boot_info::summarize(&memory_map),
-    };
-    // SAFETY: the firmware's page tables, still in use, map physical memory
-    // one to one, and with boot services gone no firmware driver uses a PCI
-    // device. The address width keeps reads inside what the CPU can address.
-    let physical = unsafe { IdentityMapped::new(CpuInfo::new(ThisCpu).physical_address_bits()) };
+    // 6. The hardware inventory, for comparing QEMU with the box line by
+    //    line, now read through our own page tables.
+    let cpu = CpuInfo::new(ThisCpu);
+    // SAFETY: our tables map RAM and the devices one to one, and no firmware
+    // driver uses a PCI device. A read of something they leave out, such as
+    // reserved memory, faults with a line on COM1.
+    let physical = unsafe { IdentityMapped::new(cpu.physical_address_bits()) };
     // SAFETY: QEMU's q35 and the box are both PCs, where each legacy COM port
     // address belongs to a 16550 or to nothing, and nothing else drives a PCI
     // device yet.
     let _ = unsafe { inventory::report(&mut SerialWriter(&mut com1), &info, &physical) };
 
-    // 6. An Embassy task. COM1 moves into it, and the executor runs until the
+    // 7. An Embassy task. COM1 moves into it, and the executor runs until the
     //    task says it has printed. unwrap() fails only if the task's pool,
     //    one slot by default, is already taken.
     executor::run(
@@ -135,7 +233,7 @@ fn main() -> Status {
         || HELLO_DONE.load(Ordering::Acquire),
     );
 
-    // 7. Report success to QEMU, or halt on the real box.
+    // 8. Report success to QEMU, or halt on the real box.
     finish()
 }
 

@@ -68,6 +68,11 @@ pub const FEATURES: [Feature; 16] = [
     flag("invariant-tsc", 0x8000_0007, Register::Edx, 8),
 ];
 
+/// No-execute pages (leaf 0x8000_0001, EDX bit 20), which the page tables
+/// use when the CPU has them. Every x86-64 CPU the node targets does; it's
+/// not in [`FEATURES`], so the inventory's lines stay as they were.
+pub const NX: Feature = flag("nx", 0x8000_0001, Register::Edx, 20);
+
 /// Leaf 1, ECX: set when running under a hypervisor.
 const HYPERVISOR_BIT: u32 = 1 << 31;
 
