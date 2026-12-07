@@ -227,6 +227,19 @@ class OnASteppedClock(unittest.TestCase):
         self.assertTrue(any(' state=RUNNING relay1=1 relay2=1 feedback=1 ' in e for e in t.events))
         self.assertEqual(t.s.command('dance', t.now), "error no such command: 'dance'")
 
+    def test_the_ages_count_from_the_last_change_not_the_last_write(self):
+        # The program counts a heartbeat or a reading only when its word
+        # changes, so a rewrite of the same value must not reset the age
+        # the status line reports.
+        t = Stepped()
+        t.s.write(standin.HEARTBEAT, [7], 100)
+        t.s.write(standin.HEARTBEAT, [7], 600)
+        t.s.write(standin.CURRENT, [5, 3], 100)
+        t.s.write(standin.CURRENT, [5, 3], 600)
+        line = t.s.status(700)
+        self.assertIn(' heartbeat_age_ms=600 ', line)
+        self.assertIn(' current_age_ms=600 ', line)
+
 
 class Process:
     """plc/standin.py run as a program, on the real clock."""
