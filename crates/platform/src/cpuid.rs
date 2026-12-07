@@ -197,6 +197,16 @@ impl<C: Cpuid> CpuInfo<C> {
         })
     }
 
+    /// How many bits a physical address has, from leaf 0x8000_0008, or 36
+    /// when the CPU doesn't say: the width of every x86-64 CPU's oldest
+    /// relative, and what Intel's manual says to assume. Goldmont has 39.
+    pub fn physical_address_bits(&self) -> u8 {
+        self.leaf(0x8000_0008)
+            .map(|leaf| leaf.eax as u8)
+            .filter(|&bits| bits != 0)
+            .unwrap_or(36)
+    }
+
     pub fn tsc(&self) -> Option<TscLeaf> {
         self.leaf(0x15).map(|leaf| TscLeaf {
             denominator: leaf.eax,
@@ -333,6 +343,20 @@ mod tests {
         let mut cpu = goldmont_like();
         cpu.0[1].1.ecx &= !HYPERVISOR_BIT;
         assert_eq!(CpuInfo::new(cpu).hypervisor(), None);
+    }
+
+    #[test]
+    fn physical_address_bits_come_from_leaf_0x8000_0008() {
+        let mut cpu = goldmont_like();
+        cpu.0.push((0x8000_0008, regs(0x3027, 0, 0, 0)));
+        assert_eq!(CpuInfo::new(cpu).physical_address_bits(), 39);
+        // No leaf, or a zero in it, means the oldest width.
+        assert_eq!(CpuInfo::new(goldmont_like()).physical_address_bits(), 36);
+        let mut cpu = goldmont_like();
+        cpu.0.retain(|(leaf, _)| *leaf != 0x8000_0000);
+        cpu.0.push((0x8000_0000, regs(0x8000_0004, 0, 0, 0)));
+        cpu.0.push((0x8000_0008, regs(0x3027, 0, 0, 0)));
+        assert_eq!(CpuInfo::new(cpu).physical_address_bits(), 36);
     }
 
     #[test]

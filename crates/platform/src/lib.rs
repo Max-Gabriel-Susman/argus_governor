@@ -10,5 +10,6 @@
 
 pub mod cpuid;
 pub mod inventory;
+pub mod phys;
 pub mod port;
 pub mod serial;
