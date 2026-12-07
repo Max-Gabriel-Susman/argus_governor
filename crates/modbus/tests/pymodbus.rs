@@ -74,23 +74,36 @@ impl Simulator {
                 .stderr(std::fs::File::create(&stderr).unwrap())
                 .spawn()
                 .unwrap();
-            // It says so once it's listening, and exits if it can't.
-            let mut line = String::new();
+            // Its first lines say what it serves once it's listening, and it
+            // exits if it can't: read up to the line that names Modbus TCP,
+            // or to the end of its output.
             let mut stdout = BufReader::new(child.stdout.take().unwrap());
-            stdout.read_line(&mut line).unwrap();
-            if line.contains("listening on") {
-                return Self {
-                    child,
-                    port,
-                    _stdout: stdout,
-                    stderr,
-                };
+            let mut said = String::new();
+            loop {
+                let mut line = String::new();
+                if stdout.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if line.starts_with("battery: serving Modbus TCP on ") {
+                    return Self {
+                        child,
+                        port,
+                        _stdout: stdout,
+                        stderr,
+                    };
+                }
+                said += &line;
+                if !line.starts_with("battery: ") {
+                    // A status line: past what it says at the start.
+                    break;
+                }
             }
+            let _ = child.kill();
             let status = child.wait().unwrap();
             let errors = std::fs::read_to_string(&stderr).unwrap_or_default();
             if !errors.contains("Could not start listen") {
                 let _ = std::fs::remove_file(&stderr);
-                panic!("the simulator said {line:?} and stopped ({status}):\n{errors}");
+                panic!("the simulator said {said:?} and stopped ({status}):\n{errors}");
             }
         }
         let _ = std::fs::remove_file(&stderr);

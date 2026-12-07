@@ -4,7 +4,7 @@ The register map is the contract between the core, the PLC's program and the bat
 
 ## The battery
 
-**Simulated.** `sim/battery/battery_sim.py` serves these maps over Modbus TCP, from the device profiles in `profiles/`; the README's [battery simulator](../README.md#the-battery-simulator) section says how to run it. All the registers are holding registers, read with function code 03 and written with 06 or 16; the simulator answers anything else with exception 01, an address outside the map with 02, and a refused write with 02 or 03 (below). A profile is a JSON file: `sim/battery/regmap.py` documents its fields.
+**Simulated.** `sim/battery/battery_sim.py` serves these maps over Modbus TCP or RTU, from the device profiles in `profiles/`; the README's [battery simulator](../README.md#the-battery-simulator) section says how to run it. All the registers are holding registers, read with function code 03 and written with 06 or 16; the simulator answers anything else with exception 01, an address outside the map with 02, and a refused write with 02 or 03 (below). A profile is a JSON file: `sim/battery/regmap.py` documents its fields.
 
 ### SunSpec: `profiles/sunspec.json`
 

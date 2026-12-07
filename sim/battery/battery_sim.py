@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A simulated battery, served over Modbus TCP on loopback.
+"""A simulated battery, served over Modbus TCP or Modbus RTU on loopback.
 
 The battery is simulated: an energy store with no losses behind an inverter,
 with its controller's controls and its own protective limit, the heartbeat.
@@ -44,6 +44,15 @@ enable off. Each change prints a line:
 
 (one line). The PLC may be anywhere: the Opta on the field network, or
 plc/standin.py on loopback.
+
+By default it serves Modbus TCP on 127.0.0.1:1502 (--listen). For the
+node's field bus it serves Modbus RTU instead: framed on a TCP stream with
+--rtu-tcp HOST:PORT, as QEMU's serial ports carry it, or on a serial device
+with --rtu-serial DEVICE (needs pyserial) at --baud, --parity and
+--stop-bits, 19200 8E1 by default, RTU's default character. --unit sets the
+unit ID it answers to, the profile's by default; a battery sharing a bus
+with the PLC needs one of its own. Given an RTU option, it serves Modbus TCP
+only if --listen asks for it too.
 
 It listens only on a loopback address, and runs until stopped with Ctrl-C
 or SIGTERM.
@@ -96,6 +105,9 @@ def parse_host_port(text):
     if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise argparse.ArgumentTypeError(f'{text!r} is not HOST:PORT')
     return host.strip('[]'), int(port)
+
+
+DEFAULT_LISTEN = ('127.0.0.1', 1502)
 
 
 def monotonic_ms():
@@ -198,10 +210,10 @@ async def run_plc_link(device, host, port, unit, clock, out, stop):
         client.close()
 
 
-def make_server(device, host, port, clock):
-    """The pymodbus server for `device`, not yet listening."""
+def make_device(device, clock, unit=None):
+    """The pymodbus device for `device`, answering to `unit`, the profile's
+    unit ID by default."""
     from pymodbus.constants import ExcCodes
-    from pymodbus.server import ModbusTcpServer
     from pymodbus.simulator import DataType, SimData, SimDevice
 
     inner = make_action(device, clock)
@@ -213,19 +225,104 @@ def make_server(device, host, port, clock):
     profile = device.profile
     simdata = [SimData(address=start, count=count, values=0, datatype=DataType.REGISTERS)
                for start, count in sorted(profile.ranges)]
-    sim = SimDevice(id=profile.unit_id, simdata=simdata, action=action)
-    return ModbusTcpServer(sim, address=(host, port))
+    return SimDevice(id=profile.unit_id if unit is None else unit, simdata=simdata, action=action)
 
 
-async def serve(device, host, port, status_ms, clock=monotonic_ms, plc=None):
-    server = make_server(device, host, port, clock)
-    await server.serve_forever(background=True)
+def make_server(device, host, port, clock, rtu=False, unit=None):
+    """The pymodbus server for `device` on a TCP port, not yet listening:
+    Modbus TCP, or with `rtu` Modbus RTU framed on the stream. Built inside
+    a running event loop, as pymodbus requires.
+
+    On RTU a request for another unit gets no answer at all: the line may
+    carry other slaves, and the serial line specification has a slave
+    answer only its own address. Modbus TCP keeps pymodbus's exception for
+    an unknown unit."""
+    from pymodbus.framer import FramerType
+    from pymodbus.server import ModbusTcpServer
+
+    framer = FramerType.RTU if rtu else FramerType.SOCKET
+    server = ModbusTcpServer(make_device(device, clock, unit), address=(host, port), framer=framer,
+                             ignore_missing_devices=rtu)
+    return answer_own_unit_only(server) if rtu else server
+
+
+def answer_own_unit_only(server):
+    """Make `server` stay silent for any unit but its device's.
+
+    pymodbus 3.16's simulator core serves an unknown unit from unit 0's
+    device, and with no unit 0 fails with a device failure, so its
+    ignore_missing_devices never comes into play. This core raises the
+    exception that setting looks for instead."""
+    from pymodbus.exceptions import NoSuchIdException
+
+    core = server.context
+
+    class OwnUnitOnly(type(core)):
+        def _check(self, device_id):
+            if device_id not in self.devices:
+                raise NoSuchIdException(f'unit {device_id}')
+
+        async def async_getValues(self, device_id, func_code, address, count=1):
+            self._check(device_id)
+            return await super().async_getValues(device_id, func_code, address, count)
+
+        async def async_setValues(self, device_id, func_code, address, values):
+            self._check(device_id)
+            return await super().async_setValues(device_id, func_code, address, values)
+
+    core.__class__ = OwnUnitOnly
+    return server
+
+
+def listeners(args):
+    """What the options ask to serve, as (description, kind, where), where
+    kind is 'tcp', 'rtu-tcp' or 'rtu-serial'. Modbus TCP on the default
+    address is served when no option names a listener; an RTU option
+    replaces it unless --listen is given too."""
+    found = []
+    listen = args.listen
+    if listen is None and not (args.rtu_tcp or args.rtu_serial):
+        listen = DEFAULT_LISTEN
+    if listen is not None:
+        found.append((f'Modbus TCP on {listen[0]}:{listen[1]}', 'tcp', listen))
+    for host, port in args.rtu_tcp:
+        found.append((f'Modbus RTU framed on TCP at {host}:{port}', 'rtu-tcp', (host, port)))
+    for path in args.rtu_serial:
+        found.append((f'Modbus RTU on {path} at {args.baud} 8{args.parity}{args.stop_bits}',
+                      'rtu-serial', path))
+    return found
+
+
+def make_servers(device, args, clock):
+    """Every server the options ask for, each with what it serves. Call it
+    inside a running event loop."""
+    from pymodbus.framer import FramerType
+    from pymodbus.server import ModbusSerialServer
+
+    servers = []
+    for what, kind, where in listeners(args):
+        if kind == 'rtu-serial':
+            server = answer_own_unit_only(ModbusSerialServer(
+                make_device(device, clock, args.unit), port=where, baudrate=args.baud,
+                parity=args.parity, stopbits=args.stop_bits, bytesize=8,
+                framer=FramerType.RTU, ignore_missing_devices=True))
+        else:
+            server = make_server(device, *where, clock, rtu=kind == 'rtu-tcp', unit=args.unit)
+        servers.append((what, server))
+    return servers
+
+
+async def serve(device, args, status_ms, clock=monotonic_ms, plc=None):
+    servers = make_servers(device, args, clock)
+    for _, server in servers:
+        await server.serve_forever(background=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    print(f'battery: simulated, profile {device.profile.name}, unit {device.profile.unit_id}, '
-          f'listening on {host}:{port}', flush=True)
+    print(f'battery: simulated, profile {device.profile.name}', flush=True)
+    for what, _ in servers:
+        print(f'battery: serving {what}', flush=True)
     link = None
     if plc is not None:
         (plc_host, plc_port), plc_unit = plc
@@ -243,7 +340,8 @@ async def serve(device, host, port, status_ms, clock=monotonic_ms, plc=None):
     finally:
         if link is not None:
             await link
-        await server.shutdown()
+        for _, server in servers:
+            await server.shutdown()
     print('battery: stopped', flush=True)
 
 
@@ -255,8 +353,18 @@ def build_parser():
     p.add_argument('--profile', required=True,
                    help='the device profile, a JSON file (profiles/sunspec.json, '
                         'profiles/vendor-awkward.json)')
-    p.add_argument('--listen', type=parse_listen, default=('127.0.0.1', 1502),
-                   metavar='HOST:PORT', help='where to listen, loopback only (default 127.0.0.1:1502)')
+    p.add_argument('--listen', type=parse_listen, metavar='HOST:PORT',
+                   help='serve Modbus TCP here, loopback only (default 127.0.0.1:1502, unless an RTU '
+                        'option is given)')
+    p.add_argument('--rtu-tcp', type=parse_listen, action='append', default=[], metavar='HOST:PORT',
+                   help='serve Modbus RTU framed on a TCP stream here, loopback only; may be given '
+                        'more than once')
+    p.add_argument('--rtu-serial', action='append', default=[], metavar='DEVICE',
+                   help='serve Modbus RTU on this serial device (needs pyserial)')
+    p.add_argument('--baud', type=int, default=19200, help='the serial line\'s speed (default 19200)')
+    p.add_argument('--parity', choices='NEO', default='E', help='the serial line\'s parity (default E)')
+    p.add_argument('--stop-bits', type=int, choices=(1, 2), default=1, help='stop bits (default 1)')
+    p.add_argument('--unit', type=int, help='the unit ID it answers to (default: the profile\'s)')
     d = battery.Config()
     p.add_argument('--capacity-wh', type=int, default=d.capacity_wh,
                    help=f'the energy rating (default {d.capacity_wh})')
@@ -293,10 +401,14 @@ def main(argv=None):
     if args.status_ms < 1:
         print('battery: --status-ms must be at least 1', file=sys.stderr)
         return 2
-    host, port = args.listen
+    if args.unit is not None and not 1 <= args.unit <= 247:
+        print('battery: --unit must be 1 to 247', file=sys.stderr)
+        return 2
+    import logging
+    logging.getLogger('pymodbus').setLevel(logging.CRITICAL)
     device = Device(profile, config, monotonic_ms())
     plc = (args.plc, args.plc_unit) if args.plc else None
-    asyncio.run(serve(device, host, port, args.status_ms, plc=plc))
+    asyncio.run(serve(device, args, args.status_ms, plc=plc))
     return 0
 
 

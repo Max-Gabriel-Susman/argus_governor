@@ -7,8 +7,10 @@ waits for real time to pass.
 """
 
 import argparse
+import asyncio
 import contextlib
 import io
+import logging
 import os
 import socket
 import sys
@@ -108,6 +110,116 @@ class OverTcp(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r.isError())
 
 
+class OverRtuOnTcp(unittest.IsolatedAsyncioTestCase):
+    """The same device served as Modbus RTU framed on a TCP stream, as the
+    node's field bus reaches it through QEMU, at a unit ID of its own."""
+
+    async def asyncSetUp(self):
+        from pymodbus import FramerType
+        from pymodbus.client import AsyncModbusTcpClient
+
+        self.clock = FakeClock()
+        profile = regmap.load(os.path.join(PROFILES, 'sunspec.json'))
+        self.device = Device(profile, Config(), self.clock())
+        port = free_port()
+        self.server = battery_sim.make_server(self.device, '127.0.0.1', port, self.clock, rtu=True, unit=2)
+        await self.server.serve_forever(background=True)
+        self.addAsyncCleanup(self.server.shutdown)
+        self.client = AsyncModbusTcpClient('127.0.0.1', port=port, framer=FramerType.RTU, timeout=0.3,
+                                           retries=0)
+        self.assertTrue(await self.client.connect(), 'the client could not connect')
+        self.addCleanup(self.client.close)
+
+    async def test_the_unit_it_was_given_answers_and_the_profiles_does_not(self):
+        # The unanswered read below makes pymodbus log its last frames at
+        # error level; the timeout is what this test expects.
+        quiet = logging.getLogger('pymodbus')
+        level = quiet.level
+        quiet.setLevel(logging.CRITICAL)
+        self.addCleanup(quiet.setLevel, level)
+        p = self.device.profile
+        self.assertNotEqual(p.unit_id, 2)
+        enable = p.point('enable').address
+        r = await self.client.write_registers(enable, [1], device_id=2)
+        self.assertFalse(r.isError())
+        r = await self.client.read_holding_registers(enable, count=1, device_id=2)
+        self.assertEqual(list(r.registers), [1])
+        from pymodbus.exceptions import ModbusException
+        with self.assertRaises(ModbusException):
+            await self.client.read_holding_registers(enable, count=1, device_id=p.unit_id)
+
+
+def crc16(frame):
+    """The Modbus RTU CRC, low byte first, written out here so the test does
+    not check pymodbus against itself."""
+    crc = 0xFFFF
+    for byte in frame:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return bytes([crc & 0xFF, crc >> 8])
+
+
+class OverRtuOnASerialPort(unittest.IsolatedAsyncioTestCase):
+    """--rtu-serial on a pseudo-terminal, driven with frames built by hand.
+
+    A pseudo-terminal carries no parity bit, and some kernels refuse to have
+    one set on it, so this runs at 8N1; the default of 8E1 is checked on the
+    description alone."""
+
+    async def asyncSetUp(self):
+        import tty
+
+        self.clock = FakeClock()
+        profile = regmap.load(os.path.join(PROFILES, 'sunspec.json'))
+        self.device = Device(profile, Config(), self.clock())
+        self.master, slave = os.openpty()
+        tty.setraw(self.master)
+        path = os.ttyname(slave)
+        self.addCleanup(os.close, self.master)
+        self.addCleanup(os.close, slave)
+        args = battery_sim.build_parser().parse_args(
+            ['--profile', os.path.join(PROFILES, 'sunspec.json'), '--rtu-serial', path, '--unit', '3',
+             '--parity', 'N'])
+        [(what, self.server)] = battery_sim.make_servers(self.device, args, self.clock)
+        self.assertEqual(what, f'Modbus RTU on {path} at 19200 8N1')
+        await self.server.serve_forever(background=True)
+        self.addAsyncCleanup(self.server.shutdown)
+
+    async def exchange(self, request, wait=0.5):
+        """Send `request` with its CRC and return what comes back in `wait`."""
+        loop = asyncio.get_running_loop()
+        os.write(self.master, request + crc16(request))
+        got = b''
+        deadline = loop.time() + wait
+        while loop.time() < deadline:
+            await asyncio.sleep(0.02)
+            try:
+                got += os.read(self.master, 256)
+            except BlockingIOError:
+                pass
+        return got
+
+    async def test_its_unit_answers_and_another_stays_silent(self):
+        os.set_blocking(self.master, False)
+        enable = self.device.profile.point('enable').address
+        address = enable.to_bytes(2, 'big')
+        await asyncio.sleep(0.2)
+        reply = await self.exchange(bytes([3, 6]) + address + b'\x00\x01')
+        self.assertEqual(reply, bytes([3, 6]) + address + b'\x00\x01' + crc16(bytes([3, 6]) + address + b'\x00\x01'))
+        read = bytes([3, 3]) + address + b'\x00\x01'
+        reply = await self.exchange(read)
+        self.assertEqual(reply[:5], bytes([3, 3, 2, 0, 1]))
+        self.assertEqual(reply[5:], crc16(reply[:5]))
+        self.assertEqual(await self.exchange(bytes([1, 3]) + address + b'\x00\x01'), b'')
+
+
+def servers_for(argv):
+    """What the simulator would serve for `argv`, without serving it."""
+    args = battery_sim.build_parser().parse_args(['--profile', os.path.join(PROFILES, 'sunspec.json')] + argv)
+    return [what for what, _, _ in battery_sim.listeners(args)]
+
+
 async def no_serve(*args, **kwargs):
     pass
 
@@ -119,6 +231,28 @@ class CommandLine(unittest.TestCase):
         for bad in ('0.0.0.0:1502', '192.168.1.5:502', 'localhost:1502', '127.0.0.1', '127.0.0.1:70000'):
             with self.assertRaises(argparse.ArgumentTypeError, msg=bad):
                 battery_sim.parse_listen(bad)
+
+    def test_modbus_tcp_is_the_default_and_rtu_replaces_it_unless_listen_is_given(self):
+        self.assertEqual(servers_for([]), ['Modbus TCP on 127.0.0.1:1502'])
+        self.assertEqual(servers_for(['--rtu-tcp', '127.0.0.1:5020']),
+                         ['Modbus RTU framed on TCP at 127.0.0.1:5020'])
+        self.assertEqual(servers_for(['--rtu-tcp', '127.0.0.1:5020', '--listen', '127.0.0.1:1600']),
+                         ['Modbus TCP on 127.0.0.1:1600', 'Modbus RTU framed on TCP at 127.0.0.1:5020'])
+        self.assertEqual(servers_for(['--rtu-serial', '/dev/ttyS1']),
+                         ['Modbus RTU on /dev/ttyS1 at 19200 8E1'])
+        self.assertEqual(servers_for(['--rtu-serial', '/dev/ttyS1', '--baud', '9600', '--parity', 'N',
+                                      '--stop-bits', '2']),
+                         ['Modbus RTU on /dev/ttyS1 at 9600 8N2'])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            servers_for(['--rtu-tcp', '10.0.0.5:5020'])
+
+    def test_a_unit_outside_1_to_247_exits_with_status_2(self):
+        err = io.StringIO()
+        for unit in ('0', '248'):
+            with contextlib.redirect_stderr(err), mock.patch.object(battery_sim, 'serve', no_serve):
+                self.assertEqual(battery_sim.main(['--profile', os.path.join(PROFILES, 'sunspec.json'),
+                                                   '--unit', unit]), 2)
+        self.assertIn('--unit', err.getvalue())
 
     def test_help_says_it_is_simulated(self):
         out = io.StringIO()
