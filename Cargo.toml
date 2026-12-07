@@ -148,6 +148,7 @@ flate2 = "=1.1.11"
 # once its default features (random keys, PEM, X25519) are off.
 ed25519-compact = { version = "=2.6.1", default-features = false }
 # The workspace's own crates.
+governor_boot = { path = "crates/boot" }
 governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
 governor_modbus = { path = "crates/modbus" }

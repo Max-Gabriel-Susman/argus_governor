@@ -481,6 +481,7 @@ dependencies = [
 name = "governor_loader"
 version = "0.1.0"
 dependencies = [
+ "governor_boot",
  "governor_platform",
  "governor_proto",
  "uefi",

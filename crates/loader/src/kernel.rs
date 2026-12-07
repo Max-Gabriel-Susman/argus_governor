@@ -6,9 +6,14 @@
 //! ExitBootServices the loader copies it into pages allocated as loader
 //! code, at whatever address the firmware gives, and applies its
 //! relocations there.
+//!
+//! Before it does, it checks the kernel's detached signature, also embedded,
+//! against the node release key the loader was built with
+//! (docs/signed-boot.md), so the loader runs nothing the key didn't sign.
 
 use core::ptr::NonNull;
 
+use governor_boot::signature::{self, Manifest, Refusal};
 use governor_platform::elf::{Elf, ElfError, Loaded};
 use governor_platform::paging::PAGE;
 use uefi::boot::{self, AllocateType, MemoryType};
@@ -17,12 +22,21 @@ use uefi::boot::{self, AllocateType, MemoryType};
 /// built without `cargo xtask`.
 static ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel.elf"));
 
+/// Its detached signature.
+static SIGNATURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel.sig"));
+
+/// The node release key's public half: the only key whose kernels this
+/// loader runs.
+static NODE_KEY: [u8; 32] = *include_bytes!(concat!(env!("OUT_DIR"), "/node-release.key"));
+
 /// The loaded kernel.
 pub struct Kernel {
     /// Its pages: loader code in the memory map.
     pub start: u64,
     pub end: u64,
     pub loaded: Loaded,
+    /// What its signature says it is.
+    pub manifest: Manifest,
     elf: Elf<'static>,
 }
 
@@ -30,6 +44,8 @@ pub struct Kernel {
 pub enum Problem {
     /// The loader was built without one.
     Missing,
+    /// Its signature was refused.
+    Signature(Refusal),
     Elf(ElfError),
     Pages(uefi::Error),
 }
@@ -41,6 +57,7 @@ impl core::fmt::Display for Problem {
                 f,
                 "this loader carries no kernel: build it with cargo xtask"
             ),
+            Self::Signature(r) => write!(f, "the embedded kernel isn't run: {r}"),
             Self::Elf(e) => write!(f, "the embedded kernel: {e}"),
             Self::Pages(e) => write!(f, "no pages for the kernel: {e}"),
         }
@@ -59,6 +76,7 @@ pub fn load() -> Result<Kernel, Problem> {
     if ELF.is_empty() {
         return Err(Problem::Missing);
     }
+    let manifest = signature::verify(&NODE_KEY, SIGNATURE, ELF).map_err(Problem::Signature)?;
     let elf = Elf::parse(ELF)?;
     let span = elf.span()?;
     let base = boot::allocate_pages(
@@ -76,6 +94,7 @@ pub fn load() -> Result<Kernel, Problem> {
         start: base,
         end: base + span,
         loaded,
+        manifest,
         elf,
     })
 }

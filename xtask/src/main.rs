@@ -11,7 +11,14 @@
 //! ```text
 //! target/boot/<image>/<profile>/esp/EFI/BOOT/BOOTX64.EFI   the loader, with the kernel
 //! target/boot/<image>/<profile>/kernel.elf                 the kernel it embeds
+//! target/boot/<image>/<profile>/kernel.sig                 its signature, embedded too
 //! ```
+//!
+//! The kernel is signed with the node release key before the loader is
+//! built around it (docs/signed-boot.md): GOVERNOR_NODE_KEY's, or a
+//! development key of this checkout's own under the target directory.
+//! `node-key` makes a release key, and `sign-kernel` signs a kernel into a
+//! slot directory for the updates' image path.
 //!
 //! There are two images. `qemu` turns on the loader's and the kernel's `qemu`
 //! features, so a run ends through QEMU's isa-debug-exit device. `hardware`
@@ -74,6 +81,13 @@ commands:
   bundle --version V --security-version N --out FILE [--release]
           build the gateway and the reaper and pack them as an update
           bundle, the store layouts asked of the gateway itself
+  node-key DIR
+          make the node release key in DIR, an existing directory:
+          node-release.key (secret, mode 600) and node-release.pub. Keep
+          DIR off every networked machine but the build machine
+  sign-kernel --kernel ELF --version V --security-version N --slot DIR
+          copy a kernel into the slot directory DIR as kernel.elf and sign
+          it there as kernel.sig (docs/signed-boot.md)
   release --repo DIR --keys DIR BUNDLE...
           copy the bundles into the update repository and sign a new targets
           list with them, with the targets key in DIR (governor_fleet release)
@@ -90,6 +104,14 @@ environment:
              the hardware image (build, usb, netboot), which then runs the
              node; without it the hardware image boots and halts. The QEMU
              image takes its configuration from fw_cfg instead
+  GOVERNOR_NODE_KEY=DIR
+             sign kernels with the node release key in DIR, as node-key
+             made it, and build it into the loader; without it, a
+             development key of this checkout's own, made under the target
+             directory, which is fine for QEMU and never for a site
+  GOVERNOR_KERNEL_VERSION=V, GOVERNOR_SECURITY_VERSION=N
+             the version and security version the built-in kernel is
+             signed as: by default the workspace's version and 1
   GOVERNOR_STALL=tasks:S or masked:S
              a bench build only: the hardware image's node hangs on purpose
              S seconds after its tasks start, with a task that never yields
@@ -169,6 +191,14 @@ const KERNEL_FILE: &str = "kernel.elf";
 /// The variable the loader's build script reads the kernel's path from.
 const KERNEL_VARIABLE: &str = "GOVERNOR_KERNEL_ELF";
 
+/// The kernel's detached signature, next to it.
+const SIGNATURE_FILE: &str = "kernel.sig";
+
+/// The variables the loader's build script reads the signature's path and
+/// the node release key's public half from.
+const SIGNATURE_VARIABLE: &str = "GOVERNOR_KERNEL_SIG";
+const PUBLIC_VARIABLE: &str = "GOVERNOR_NODE_PUBLIC";
+
 /// The CPUs code may be built for. The target box's Atom x5-E3940 has Goldmont
 /// cores, so `goldmont` is the newest allowed.
 const ALLOWED_TARGET_CPUS: [&str; 3] = ["x86-64", "x86-64-v2", "goldmont"];
@@ -186,6 +216,12 @@ fn main() -> ExitCode {
         }
         Some("console") => {
             return console(env::args().skip(2).collect()).unwrap_or_else(|code| code);
+        }
+        Some("node-key") => {
+            return node_key_command(env::args().skip(2).collect()).unwrap_or_else(|code| code);
+        }
+        Some("sign-kernel") => {
+            return sign_kernel_command(env::args().skip(2).collect()).unwrap_or_else(|code| code);
         }
         _ => {}
     }
@@ -259,7 +295,29 @@ fn build(image: Image, release: bool) -> Result<PathBuf, ExitCode> {
     cargo_build(&root, &KERNEL, image, release, None)?;
     let kernel = boot.join(KERNEL_FILE);
     copy(&built(&KERNEL), &kernel)?;
-    cargo_build(&root, &LOADER, image, release, Some(&kernel))?;
+    // The kernel is signed before the loader is built around it, and the
+    // loader carries the signature and the node release key's public half
+    // with it (docs/signed-boot.md).
+    let key = node_key(&root, &target_dir)?;
+    let signature = boot.join(SIGNATURE_FILE);
+    let version = env::var("GOVERNOR_KERNEL_VERSION")
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+    let security_version =
+        env::var("GOVERNOR_SECURITY_VERSION").unwrap_or_else(|_| "1".to_string());
+    sign_kernel(
+        &root,
+        &key,
+        &kernel,
+        &version,
+        &security_version,
+        &signature,
+    )?;
+    let embedded = Embedded {
+        kernel: &kernel,
+        signature: &signature,
+        public: &key.public,
+    };
+    cargo_build(&root, &LOADER, image, release, Some(&embedded))?;
     copy(&built(&LOADER), &esp.join(LOADER_ESP_PATH))?;
 
     println!(
@@ -273,7 +331,98 @@ fn build(image: Image, release: bool) -> Result<PathBuf, ExitCode> {
         size(&esp.join(LOADER_ESP_PATH)),
         size(&kernel)
     );
+    println!(
+        "  the kernel signed as version {version}, security version {security_version}, \
+         by {}",
+        if key.development {
+            "this checkout's development key (not for a site)"
+        } else {
+            "the node release key in GOVERNOR_NODE_KEY"
+        }
+    );
     Ok(esp)
+}
+
+/// The node release key's files.
+struct NodeKey {
+    secret: PathBuf,
+    public: PathBuf,
+    /// Made by xtask for this checkout, under the target directory.
+    development: bool,
+}
+
+/// The key in GOVERNOR_NODE_KEY's directory, as `node-key` made it, or else
+/// a development key of this checkout's own, made the first time under the
+/// target directory, which nothing tracks. A box only boots kernels signed
+/// by the key its loader was built with, so a site's loader and kernels are
+/// built with GOVERNOR_NODE_KEY.
+fn node_key(root: &Path, target_dir: &Path) -> Result<NodeKey, ExitCode> {
+    let (dir, development) = match env::var_os("GOVERNOR_NODE_KEY") {
+        Some(dir) => (PathBuf::from(dir), false),
+        None => (target_dir.join("boot").join("dev-key"), true),
+    };
+    let key = NodeKey {
+        secret: dir.join("node-release.key"),
+        public: dir.join("node-release.pub"),
+        development,
+    };
+    if !key.public.exists() {
+        if !development {
+            eprintln!(
+                "xtask: GOVERNOR_NODE_KEY names {}, which holds no node-release.pub. \
+                 Make a key with: cargo xtask node-key DIR",
+                dir.display()
+            );
+            return Err(ExitCode::from(2));
+        }
+        fs::create_dir_all(&dir).map_err(|err| {
+            eprintln!("xtask: can't make {}: {err}", dir.display());
+            ExitCode::FAILURE
+        })?;
+        let sign = signer(root)?;
+        run_tool(&sign, &["key".into(), dir.display().to_string()])?;
+    }
+    Ok(key)
+}
+
+/// Builds governor_sign and returns its path.
+fn signer(root: &Path) -> Result<PathBuf, ExitCode> {
+    Ok(build_host_with(root, "governor_boot", false, &["std"])?.with_file_name("governor_sign"))
+}
+
+fn sign_kernel(
+    root: &Path,
+    key: &NodeKey,
+    kernel: &Path,
+    version: &str,
+    security_version: &str,
+    out: &Path,
+) -> Result<(), ExitCode> {
+    let sign = signer(root)?;
+    run_tool(
+        &sign,
+        &[
+            "sign".into(),
+            "--key".into(),
+            key.secret.display().to_string(),
+            "--kernel".into(),
+            kernel.display().to_string(),
+            "--version".into(),
+            version.into(),
+            "--security-version".into(),
+            security_version.into(),
+            "--out".into(),
+            out.display().to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// What the loader's build script embeds.
+struct Embedded<'a> {
+    kernel: &'a Path,
+    signature: &'a Path,
+    public: &'a Path,
 }
 
 /// Refuses a `target-cpu` in RUSTFLAGS that the box can't run. Its Goldmont
@@ -304,14 +453,15 @@ fn check_target_cpu() -> Result<(), ExitCode> {
 
 /// Runs `cargo build` for one crate and its target.
 ///
-/// `kernel` is the kernel for the loader to embed, given to its build script
-/// in GOVERNOR_KERNEL_ELF.
+/// `embedded` is the kernel for the loader to embed, with its signature and
+/// the public key to check it with, given to its build script in
+/// GOVERNOR_KERNEL_ELF, GOVERNOR_KERNEL_SIG and GOVERNOR_NODE_PUBLIC.
 fn cargo_build(
     root: &Path,
     artifact: &Artifact,
     image: Image,
     release: bool,
-    kernel: Option<&Path>,
+    embedded: Option<&Embedded>,
 ) -> Result<(), ExitCode> {
     // Cargo sets CARGO for the programs it runs, so the nested builds use the
     // same cargo, and the same pinned toolchain, as `cargo xtask` itself.
@@ -330,9 +480,15 @@ fn cargo_build(
     if artifact.has_qemu_feature && matches!(image, Image::Qemu) {
         cmd.args(["--features", "qemu"]);
     }
-    match kernel {
-        Some(kernel) => cmd.env(KERNEL_VARIABLE, kernel),
-        None => cmd.env_remove(KERNEL_VARIABLE),
+    match embedded {
+        Some(e) => cmd
+            .env(KERNEL_VARIABLE, e.kernel)
+            .env(SIGNATURE_VARIABLE, e.signature)
+            .env(PUBLIC_VARIABLE, e.public),
+        None => cmd
+            .env_remove(KERNEL_VARIABLE)
+            .env_remove(SIGNATURE_VARIABLE)
+            .env_remove(PUBLIC_VARIABLE),
     };
     let status = cmd.status().map_err(|err| {
         eprintln!("xtask: can't run cargo: {err}");
@@ -399,9 +555,22 @@ fn workspace_root() -> PathBuf {
 /// `cargo build` of a host package, release or not, and the path of its
 /// binary.
 fn build_host(root: &Path, package: &str, release: bool) -> Result<PathBuf, ExitCode> {
+    build_host_with(root, package, release, &[])
+}
+
+/// [`build_host`] with some of the package's features turned on.
+fn build_host_with(
+    root: &Path,
+    package: &str,
+    release: bool,
+    features: &[&str],
+) -> Result<PathBuf, ExitCode> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(root).args(["build", "--package", package]);
+    if !features.is_empty() {
+        cmd.args(["--features", &features.join(",")]);
+    }
     // `cargo run` gives xtask its own package's variables. A build script
     // that watches one (ring's watches CARGO_MANIFEST_DIR) would then rerun,
     // and everything above it rebuild, each time a plain `cargo build` and
@@ -529,6 +698,61 @@ fn bundle(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
         ],
     )?;
     print!("{printed}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn node_key_command(args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let [dir] = args.as_slice() else {
+        return Err(usage_error("node-key takes one directory"));
+    };
+    let sign = signer(&workspace_root())?;
+    print!("{}", run_tool(&sign, &["key".into(), dir.clone()])?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Signs a kernel into a slot directory: DIR/kernel.elf and DIR/kernel.sig,
+/// the kernel copied and the signature written, each to a temporary name
+/// renamed into place.
+fn sign_kernel_command(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let (Some(kernel), Some(version), Some(security_version), Some(slot)) = (
+        take(&mut args, "--kernel"),
+        take(&mut args, "--version"),
+        take(&mut args, "--security-version"),
+        take(&mut args, "--slot"),
+    ) else {
+        return Err(usage_error(
+            "sign-kernel needs --kernel, --version, --security-version and --slot",
+        ));
+    };
+    if let Some(extra) = args.first() {
+        return Err(usage_error(&format!("unexpected argument {extra}")));
+    }
+    let root = workspace_root();
+    let target_dir =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let key = node_key(&root, &target_dir)?;
+    let slot = PathBuf::from(slot);
+    if !slot.is_dir() {
+        eprintln!("xtask: {} isn't a directory", slot.display());
+        return Err(ExitCode::from(2));
+    }
+    let tmp = slot.join("kernel.elf.tmp");
+    copy(Path::new(&kernel), &tmp)?;
+    fs::rename(&tmp, slot.join(KERNEL_FILE)).map_err(|err| {
+        eprintln!("xtask: can't rename into {}: {err}", slot.display());
+        ExitCode::FAILURE
+    })?;
+    sign_kernel(
+        &root,
+        &key,
+        &slot.join(KERNEL_FILE),
+        &version,
+        &security_version,
+        &slot.join(SIGNATURE_FILE),
+    )?;
+    if key.development {
+        println!("xtask: signed with this checkout's development key (not for a site)");
+    }
     Ok(ExitCode::SUCCESS)
 }
 

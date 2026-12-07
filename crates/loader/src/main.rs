@@ -178,6 +178,12 @@ fn main() -> Status {
 
     let _ = writeln!(
         SerialWriter(&mut com1),
+        "The kernel's signature holds: version {}, security version {}, by the node release key",
+        kernel.manifest.version(),
+        kernel.manifest.security_version,
+    );
+    let _ = writeln!(
+        SerialWriter(&mut com1),
         "The kernel is loaded: {} KiB at {:#x}, {} relocations applied, entry at {:#x}",
         (kernel.end - kernel.start) / 1024,
         kernel.start,
