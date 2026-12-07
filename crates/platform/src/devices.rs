@@ -14,6 +14,7 @@ use crate::acpi::{self, Ecam, MadtEntry, RootTables, Tables};
 use crate::comports::{self, Found};
 use crate::pci::{self, Config, Kind};
 use crate::phys::Physical;
+use crate::wdat::{self, Wdat};
 
 /// The local APIC's address when the MADT doesn't give one: the
 /// architectural default (SDM 3A, 11.4.1).
@@ -57,6 +58,9 @@ pub struct Devices {
     pub tpm: bool,
     /// The PNP0501 devices in the DSDT and the SSDTs.
     pub uarts: Found,
+    /// The firmware's watchdog, if it has a WDAT: the table, or why it
+    /// can't be used.
+    pub wdat: Option<Result<Wdat, wdat::Problem>>,
 }
 
 impl Devices {
@@ -90,6 +94,7 @@ impl Devices {
         devices.hpet = acpi::find(tables, b"HPET", |hpet| acpi::hpet_base(hpet)).flatten();
         devices.ecam = acpi::ecam(tables);
         devices.tpm = acpi::find(tables, b"TPM2", |_| ()).is_some();
+        devices.wdat = acpi::find(tables, b"WDAT", |wdat| Wdat::parse(wdat));
         tables.dsdt(&mut |dsdt| comports::scan(dsdt, &mut devices.uarts));
         for i in 0..tables.count() {
             tables.with(i, &mut |table| {
@@ -148,6 +153,14 @@ impl Devices {
         }
         if self.tpm {
             f(TPM_BASE, TPM_BASE + TPM_SIZE);
+        }
+        // A WDAT's registers in memory, a page for each; most are in I/O
+        // space, which needs no mapping.
+        if let Some(Ok(wdat)) = &self.wdat {
+            for register in wdat.memory_registers() {
+                let page = register.address & !0xFFF;
+                f(page, page + 0x1000);
+            }
         }
     }
 }

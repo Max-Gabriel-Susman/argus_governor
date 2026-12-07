@@ -7,10 +7,11 @@
 //! code), saves the registers the System V ABI lets a call clobber, and calls
 //! [`handle`] with a pointer to everything on the stack as a [`Frame`].
 //! Vectors 0 to 31 are the CPU's exceptions: [`handle`] reports them with
-//! [`crate::fault`] and never returns. Vectors 32 to 255 go to a handler
-//! registered with [`set_handler`], and back to the interrupted code; a
-//! vector with no handler is reported as a fault too, since nothing should
-//! raise it.
+//! [`crate::fault`] and never returns, except the NMI once a handler is
+//! registered for it ([`set_nmi_handler`]). Vectors 32 to 255 go to a
+//! handler registered with [`set_handler`], and back to the interrupted
+//! code; a vector with no handler is reported as a fault too, since nothing
+//! should raise it.
 //!
 //! Gates follow the Intel SDM, volume 3A: the 64-bit interrupt gate (6.14.1,
 //! figure 6-8), the stack frame (6.14.2, figure 6-9), which exceptions push
@@ -131,6 +132,20 @@ pub fn set_handler(vector: u8, handler: Handler) {
     HANDLERS[usize::from(vector)].store(handler as usize, Ordering::Release);
 }
 
+/// The non-maskable interrupt's vector, the one exception a handler can
+/// take ([`set_nmi_handler`]).
+pub const NMI: u8 = 2;
+
+/// Registers `handler` for the non-maskable interrupt, so an NMI is counted
+/// and the interrupted code carries on, rather than ending in a fault
+/// report. A watchdog's first timeout raises one (QEMU's TCO does, before
+/// its second timeout resets the machine), as can other hardware, at any
+/// moment: with interrupts masked and inside another handler. So the
+/// handler must touch nothing but atomics, and sends no end of interrupt.
+pub fn set_nmi_handler(handler: Handler) {
+    HANDLERS[usize::from(NMI)].store(handler as usize, Ordering::Release);
+}
+
 /// The handler registered for `vector`, if any.
 fn handler(vector: u8) -> Option<Handler> {
     let raw = HANDLERS[usize::from(vector)].load(Ordering::Acquire);
@@ -149,7 +164,7 @@ fn handler(vector: u8) -> Option<Handler> {
 /// tests can call it and see a fault's panic.
 pub(crate) fn handle(frame: &Frame) {
     let vector = frame.vector as u8;
-    if vector >= FIRST_INTERRUPT
+    if (vector >= FIRST_INTERRUPT || vector == NMI)
         && let Some(handler) = handler(vector)
     {
         handler(frame);
@@ -325,6 +340,23 @@ mod tests {
         };
         handle(&frame);
         assert!(MARKED.load(Ordering::SeqCst));
+    }
+
+    static NMIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    fn count_nmi(frame: &Frame) {
+        assert_eq!(frame.vector, u64::from(NMI));
+        NMIS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn an_nmi_handler_takes_the_nmi_and_returns() {
+        set_nmi_handler(count_nmi);
+        handle(&Frame {
+            vector: u64::from(NMI),
+            ..Frame::default()
+        });
+        assert_eq!(NMIS.load(Ordering::SeqCst), 1);
     }
 
     #[test]
