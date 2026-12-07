@@ -18,3 +18,10 @@ serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+# Writes the node's configuration in binary, from a profile's JSON among
+# other things, so it needs the json feature.
+[[bin]]
+name = "node-config"
+path = "src/bin/node-config.rs"
+required-features = ["json"]
