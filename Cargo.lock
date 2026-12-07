@@ -408,6 +408,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_dnp3"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "governor_enroll"
 version = "0.1.0"
 dependencies = [

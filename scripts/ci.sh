@@ -9,7 +9,8 @@
 #      tests, with every feature and the MQTT client without its I/O
 #      features too, the loader for UEFI with and without its qemu feature,
 #      and the kernel, the platform crate, the core, the decoder input's
-#      filter and the Modbus codec for bare metal;
+#      filter, the Modbus codec and the DNP3 outstation's rules for bare
+#      metal;
 #   3. the tests, on the host, with every feature: unit tests, the property
 #      tests for the core, the gateway's store and its register maps'
 #      scaling, the stand-in host's setpoint stepping, the decoder input's
@@ -244,6 +245,7 @@ cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_nic --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_dnp3 --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_node --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_boot --target x86_64-unknown-none -- -D warnings
 

@@ -29,6 +29,8 @@
 #   crates/mqtt       the MQTT 3.1.1 client Sparkplug needs: the packets and
 #                     the client's session, with no I/O, and behind features,
 #                     the task that runs it over a stream, and TLS
+#   crates/dnp3       a DNP3 outstation's rules, with no I/O: the link
+#                     layer's frames, CRCs and secondary station
 #   crates/node       the node's rules for its serial links, with no I/O: the
 #                     battery's register map from a device profile, and
 #                     both ends of the link between the gateway and the node
@@ -48,6 +50,7 @@ members = [
     "crates/access",
     "crates/boot",
     "crates/core",
+    "crates/dnp3",
     "crates/enroll",
     "crates/gateway",
     "crates/input",

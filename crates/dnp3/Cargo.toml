@@ -1,0 +1,13 @@
+[package]
+name = "governor_dnp3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# None: only core, with no allocator, like the Modbus crate, so the rules can
+# run on the node as well as in the gateway.
+
+[dev-dependencies]
+proptest = { workspace = true }
