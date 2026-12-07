@@ -19,6 +19,13 @@
 //! default command, and this crate is the workspace's default member, so plain
 //! `cargo run` builds and boots as well.
 //!
+//! `usb` copies the hardware image onto a FAT32 stick that is already
+//! mounted, and `console` opens the box's serial console, both for the
+//! steps in the README's "On the box". `usb` only ever writes files under
+//! the mount point it is given: it never formats anything, never opens a
+//! block device, and refuses a mount that isn't vfat, or that is this
+//! machine's own ESP.
+//!
 //! `bundle` and `release` are the build machine's half of updates
 //! (docs/ota.md): `bundle` builds the gateway and the reaper and packs them
 //! with their `bundle.json`, and `release` signs a new targets list naming the bundles.
@@ -38,6 +45,16 @@ commands:
   run     build the QEMU image and boot it (exit status as in the README).
           The default, so plain `cargo run` does the same.
   build   build both images, for QEMU and for the hardware
+  usb <mount point>
+          build the hardware image (release) and copy its ESP, and
+          scripts/linux-report.sh, onto a FAT32 stick that is already
+          mounted there. It refuses anything that isn't a vfat mount, and
+          never formats or writes a device
+  console [--adapter NAME] [--log FILE]
+          open the box's console on the USB serial adapter at 115200 8N1
+          with picocom, or tio, logging to FILE (by default a new
+          console-<date>-<time>.log here). NAME is the adapter's name in
+          /dev/serial/by-id, or part of it, needed when there are several
   bundle --version V --security-version N --out FILE [--release]
           build the gateway and the reaper and pack them as an update
           bundle, the store layouts asked of the gateway itself
@@ -126,6 +143,10 @@ fn main() -> ExitCode {
         Some("bundle") => return bundle(env::args().skip(2).collect()).unwrap_or_else(|code| code),
         Some("release") => {
             return release(env::args().skip(2).collect()).unwrap_or_else(|code| code);
+        }
+        Some("usb") => return usb(env::args().skip(2).collect()).unwrap_or_else(|code| code),
+        Some("console") => {
+            return console(env::args().skip(2).collect()).unwrap_or_else(|code| code);
         }
         _ => {}
     }
@@ -468,4 +489,546 @@ fn release(args: Vec<String>) -> Result<ExitCode, ExitCode> {
     line.extend(args);
     print!("{}", run_tool(&fleet, &line)?);
     Ok(ExitCode::SUCCESS)
+}
+
+// ---- usb ---------------------------------------------------------------------
+
+/// One line of /proc/self/mountinfo, the parts `usb` looks at.
+#[derive(Debug, PartialEq, Eq)]
+struct Mount {
+    /// The device's major:minor numbers.
+    device: String,
+    point: String,
+    read_only: bool,
+    fs_type: String,
+    source: String,
+}
+
+/// Undoes the kernel's escapes in mountinfo: a space is \040, a tab \011, a
+/// newline \012 and a backslash \134.
+fn unescape(field: &str) -> String {
+    let mut out = String::new();
+    let mut rest = field;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let code = rest
+            .get(at + 1..at + 4)
+            .and_then(|o| u8::from_str_radix(o, 8).ok());
+        match code {
+            Some(byte) => {
+                out.push(char::from(byte));
+                rest = &rest[at + 4..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The mounts in mountinfo's text (proc(5)): ID, parent, major:minor, root,
+/// mount point, options, optional fields up to "-", then the type, the
+/// source and the superblock's options.
+fn parse_mountinfo(text: &str) -> Vec<Mount> {
+    text.lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let fields: Vec<&str> = before.split(' ').collect();
+            let mut after = after.split(' ');
+            let fs_type = after.next()?.to_string();
+            let source = unescape(after.next()?);
+            let options = fields.get(5)?;
+            Some(Mount {
+                device: fields.get(2)?.to_string(),
+                point: unescape(fields.get(4)?),
+                read_only: options.split(',').any(|o| o == "ro"),
+                fs_type,
+                source,
+            })
+        })
+        .collect()
+}
+
+/// This machine's own ESP lives at /boot/efi on Ubuntu (or /efi, or /boot
+/// itself, elsewhere), and /boot holds the kernel: `usb` writes under none
+/// of them.
+const FORBIDDEN: [&str; 2] = ["/boot", "/efi"];
+
+/// Where a running system mounts its own ESP.
+const ESP_POINTS: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
+
+/// Checks that `point` is a writable vfat mount that isn't this machine's
+/// ESP, and returns it, or why not.
+fn usb_target(mounts: &[Mount], point: &str) -> Result<String, String> {
+    if FORBIDDEN
+        .iter()
+        .any(|f| point == *f || point.starts_with(&format!("{f}/")))
+    {
+        return Err(format!(
+            "{point} is this machine's own boot partition, not a stick"
+        ));
+    }
+    // The last mount on a path is the one in effect.
+    let Some(mount) = mounts.iter().rev().find(|m| m.point == point) else {
+        return Err(format!(
+            "{point} isn't a mount point. Mount the stick first (the file manager does \
+             when you plug it in) and give the directory it's mounted on, such as \
+             /media/$USER/<label>"
+        ));
+    };
+    if mount.fs_type != "vfat" {
+        return Err(format!(
+            "{point} is {}, not vfat. The box's firmware boots only from FAT, and this \
+             command doesn't format sticks: format it as FAT32 yourself, with care to \
+             pick the right device, then mount it again",
+            mount.fs_type
+        ));
+    }
+    if mount.read_only {
+        return Err(format!("{point} is mounted read-only"));
+    }
+    // A bind mount of the ESP elsewhere is still the ESP.
+    let esp = mounts
+        .iter()
+        .rev()
+        .find(|m| ESP_POINTS.contains(&m.point.as_str()) && m.fs_type == "vfat");
+    if let Some(esp) = esp
+        && esp.device == mount.device
+    {
+        return Err(format!(
+            "{point} is the same partition as {}, this machine's own ESP",
+            esp.point
+        ));
+    }
+    Ok(mount.source.clone())
+}
+
+/// Copies `files` (paths relative to `from`) into `to`, making directories as
+/// needed, and flushes each file and directory to the stick.
+fn copy_flushed(from: &Path, to: &Path, files: &[(&str, &Path)]) -> Result<(), String> {
+    for (name, source) in files {
+        let source = from.join(source);
+        let target = to.join(name);
+        let parent = target.parent().expect("every file has a directory");
+        fs::create_dir_all(parent)
+            .and_then(|()| fs::copy(&source, &target))
+            .and_then(|_| fs::File::open(&target)?.sync_all())
+            .map_err(|err| {
+                format!(
+                    "copying {} to {}: {err}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+        println!("  {name}");
+    }
+    // The directory entries too, so nothing is left only in the cache.
+    for dir in ["EFI/BOOT", "EFI/governor", "EFI", ""] {
+        if let Ok(handle) = fs::File::open(to.join(dir)) {
+            let _ = handle.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn usb(args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let [point] = args.as_slice() else {
+        return Err(usage_error(
+            "usb takes one argument: the stick's mount point",
+        ));
+    };
+    let point = fs::canonicalize(point).map_err(|err| {
+        eprintln!("xtask: {point}: {err}");
+        ExitCode::FAILURE
+    })?;
+    let point_text = point.to_string_lossy().into_owned();
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|err| {
+        eprintln!("xtask: can't read /proc/self/mountinfo: {err}");
+        ExitCode::FAILURE
+    })?;
+    let source = usb_target(&parse_mountinfo(&mountinfo), &point_text).map_err(|reason| {
+        eprintln!("xtask: {reason}");
+        ExitCode::from(2)
+    })?;
+
+    let esp = build(Image::Hardware, true)?;
+    println!("xtask: copying to {point_text} (vfat, {source}):");
+    let report = workspace_root().join("scripts/linux-report.sh");
+    let files: [(&str, &Path); 3] = [
+        (LOADER.esp_path, Path::new(LOADER.esp_path)),
+        (KERNEL.esp_path, Path::new(KERNEL.esp_path)),
+        ("linux-report.sh", &report),
+    ];
+    copy_flushed(&esp, &point, &files).map_err(|reason| {
+        eprintln!("xtask: {reason}");
+        ExitCode::FAILURE
+    })?;
+    println!(
+        "xtask: done. Unmount it before pulling it out: eject it in the file manager, \
+         or run umount {point_text}"
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---- console -----------------------------------------------------------------
+
+/// Where udev names serial adapters by their USB identity, which stays the
+/// same from boot to boot, unlike /dev/ttyUSB0 and its kin.
+const BY_ID: &str = "/dev/serial/by-id";
+
+const DIALOUT_HINT: &str = "Serial ports belong to the dialout group. Add yourself to it: \
+sudo usermod -aG dialout \"$USER\", then log out and back in.";
+
+/// Picks the adapter: the one asked for, by its by-id name or a part of it,
+/// or the only one there is.
+fn pick_adapter(names: &[String], asked: Option<&str>) -> Result<String, String> {
+    if let Some(asked) = asked {
+        if asked.starts_with("/dev/tty") {
+            return Err(format!(
+                "{asked} is a number the kernel hands out in plug-in order, so it can name \
+                 another adapter next time. Use the adapter's name in {BY_ID}"
+            ));
+        }
+        let asked = asked.strip_prefix(&format!("{BY_ID}/")).unwrap_or(asked);
+        if let Some(exact) = names.iter().find(|n| *n == asked) {
+            return Ok(exact.clone());
+        }
+        let matching: Vec<&String> = names.iter().filter(|n| n.contains(asked)).collect();
+        return match matching.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("no adapter in {BY_ID} matches {asked}")),
+            _ => Err(format!(
+                "{asked} matches several adapters: {}",
+                matching
+                    .iter()
+                    .map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
+    }
+    match names {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "no serial adapter in {BY_ID}. Plug in the console adapter, the one with the \
+             null-modem cable to the connector labeled COM4"
+        )),
+        _ => Err(format!(
+            "there are several adapters; pick one with --adapter: {}",
+            names.join(", ")
+        )),
+    }
+}
+
+/// The terminal program and its arguments, at 115200 8N1, which is how the
+/// box's firmware sets up its console redirection, and what the loader uses.
+/// tio 1.x, Ubuntu 22.04's, takes the log's name after --log; from 2.0 on,
+/// --log only switches logging on and --log-file names it.
+fn terminal_command(program: &str, tio_major: u32, device: &str, log: &str) -> Vec<String> {
+    let mut args = vec![program.to_string(), "-b".into(), "115200".into()];
+    match (program, tio_major) {
+        ("picocom", _) => args.extend(["--logfile".into(), log.into()]),
+        (_, 1) => args.extend(["--log".into(), log.into()]),
+        _ => args.extend(["--log".into(), "--log-file".into(), log.into()]),
+    }
+    args.push(device.into());
+    args
+}
+
+/// A date and time from seconds since 1970 (UTC), as YYYYMMDD-HHMMSS, for log
+/// names. The date is from Howard Hinnant's days-to-civil algorithm.
+fn timestamp(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+fn on_path(program: &str) -> bool {
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// tio's major version, from `tio --version`, which prints "tio v1.32" or
+/// "tio 2.7".
+fn tio_major() -> u32 {
+    let output = Command::new("tio").arg("--version").output();
+    let text = output
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(2)
+}
+
+fn console(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let asked = take(&mut args, "--adapter");
+    let log = take(&mut args, "--log");
+    if let Some(extra) = args.first() {
+        return Err(usage_error(&format!("unexpected argument {extra}")));
+    }
+    let mut names: Vec<String> = fs::read_dir(BY_ID)
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let name = pick_adapter(&names, asked.as_deref()).map_err(|reason| {
+        eprintln!("xtask: {reason}");
+        ExitCode::from(2)
+    })?;
+    let device = format!("{BY_ID}/{name}");
+
+    let log = log.unwrap_or_else(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        format!("console-{}.log", timestamp(now))
+    });
+    if Path::new(&log).exists() {
+        eprintln!(
+            "xtask: {log} exists, and the terminal would add to it. Give each boot a new \
+             log, so scripts/inventory.sh reads one boot"
+        );
+        return Err(ExitCode::from(2));
+    }
+
+    // Opening the port shows whether this user may, before the terminal
+    // program fails with a less helpful message. O_NONBLOCK (0o4000 on
+    // Linux) so the open doesn't wait for a carrier.
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Err(err) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(0o4000)
+            .open(&device)
+        {
+            eprintln!("xtask: can't open {device}: {err}");
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!("{DIALOUT_HINT}");
+            }
+            return Err(ExitCode::FAILURE);
+        }
+    }
+
+    let (program, quit) = if on_path("picocom") {
+        ("picocom", "Ctrl-A then Ctrl-X")
+    } else if on_path("tio") {
+        ("tio", "Ctrl-T then q")
+    } else {
+        eprintln!("xtask: neither picocom nor tio is installed: sudo apt install picocom");
+        return Err(ExitCode::FAILURE);
+    };
+    let major = if program == "tio" { tio_major() } else { 0 };
+    let command = terminal_command(program, major, &device, &log);
+    println!(
+        "xtask: {} (logging to {log}; {quit} quits)",
+        command.join(" ")
+    );
+    let status = Command::new(&command[0])
+        .args(&command[1..])
+        .status()
+        .map_err(|err| {
+            eprintln!("xtask: can't run {program}: {err}");
+            ExitCode::FAILURE
+        })?;
+    if !status.success() {
+        eprintln!("xtask: {program} failed. If it was refused the port: {DIALOUT_HINT}");
+    }
+    Ok(exit_code(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines as in /proc/self/mountinfo on an Ubuntu workstation with a stick
+    /// plugged in.
+    const MOUNTINFO: &str = "\
+26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+30 26 259:1 / /boot/efi rw,relatime shared:3 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077
+41 26 0:35 / /tmp rw,nosuid,nodev shared:20 - tmpfs tmpfs rw
+512 26 8:17 / /media/prometheus/ARGUS rw,nosuid,nodev,relatime shared:300 - vfat /dev/sdb1 rw,uid=1000
+513 26 8:33 / /media/prometheus/My\\040Stick rw,nosuid,nodev,relatime shared:301 - vfat /dev/sdc1 rw
+514 26 8:49 / /media/prometheus/BACKUP rw,nosuid,nodev,relatime shared:302 - ext4 /dev/sdd1 rw
+515 26 8:65 / /media/prometheus/RO ro,nosuid,nodev,relatime shared:303 - vfat /dev/sde1 ro
+516 26 259:1 / /mnt/esp rw,relatime shared:304 - vfat /dev/nvme0n1p1 rw
+";
+
+    fn target(point: &str) -> Result<String, String> {
+        usb_target(&parse_mountinfo(MOUNTINFO), point)
+    }
+
+    #[test]
+    fn a_vfat_stick_is_accepted() {
+        assert_eq!(target("/media/prometheus/ARGUS"), Ok("/dev/sdb1".into()));
+        assert_eq!(target("/media/prometheus/My Stick"), Ok("/dev/sdc1".into()));
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let refused = |point: &str, why: &str| {
+            let reason = target(point).unwrap_err();
+            assert!(reason.contains(why), "{point}: {reason}");
+        };
+        refused("/media/prometheus/BACKUP", "is ext4, not vfat");
+        refused("/media/prometheus/RO", "read-only");
+        refused("/media/prometheus/ARGUS/EFI", "isn't a mount point");
+        refused("/media/prometheus", "isn't a mount point");
+        refused("/tmp", "is tmpfs, not vfat");
+        refused("/boot/efi", "own boot partition");
+        refused("/efi", "own boot partition");
+        refused("/mnt/esp", "same partition as /boot/efi");
+    }
+
+    #[test]
+    fn the_last_mount_on_a_path_counts() {
+        let text = format!(
+            "{MOUNTINFO}517 512 7:0 / /media/prometheus/ARGUS rw - squashfs /dev/loop0 ro\n"
+        );
+        let reason = usb_target(&parse_mountinfo(&text), "/media/prometheus/ARGUS").unwrap_err();
+        assert!(reason.contains("squashfs"), "{reason}");
+    }
+
+    #[test]
+    fn escapes_are_undone() {
+        assert_eq!(unescape("a\\040b\\011c\\134d"), "a b\tc\\d");
+        assert_eq!(unescape("trailing\\"), "trailing\\");
+        assert_eq!(unescape("bad\\9zz"), "bad\\9zz");
+    }
+
+    #[test]
+    fn copying_writes_only_the_named_files_under_the_target() {
+        let base = env::temp_dir().join(format!("xtask-usb-{}", std::process::id()));
+        let from = base.join("esp");
+        let to = base.join("stick");
+        fs::create_dir_all(from.join("EFI/BOOT")).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(from.join("EFI/BOOT/BOOTX64.EFI"), b"loader").unwrap();
+        fs::write(base.join("report.sh"), b"report").unwrap();
+        let report = base.join("report.sh");
+        let files: [(&str, &Path); 2] = [
+            ("EFI/BOOT/BOOTX64.EFI", Path::new("EFI/BOOT/BOOTX64.EFI")),
+            ("linux-report.sh", &report),
+        ];
+        copy_flushed(&from, &to, &files).unwrap();
+        assert_eq!(
+            fs::read(to.join("EFI/BOOT/BOOTX64.EFI")).unwrap(),
+            b"loader"
+        );
+        assert_eq!(fs::read(to.join("linux-report.sh")).unwrap(), b"report");
+        let mut found: Vec<_> = fs::read_dir(&to)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["EFI", "linux-report.sh"]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    const FTDI: &str = "usb-FTDI_FT232R_USB_UART_A10K1234-if00-port0";
+    const PL2303: &str = "usb-Prolific_Technology_Inc._USB-Serial_Controller-if00-port0";
+
+    #[test]
+    fn the_only_adapter_is_picked() {
+        assert_eq!(pick_adapter(&[FTDI.into()], None), Ok(FTDI.into()));
+    }
+
+    #[test]
+    fn several_adapters_need_a_name() {
+        let names = [FTDI.to_string(), PL2303.to_string()];
+        assert!(
+            pick_adapter(&names, None)
+                .unwrap_err()
+                .contains("--adapter")
+        );
+        assert_eq!(pick_adapter(&names, Some("FTDI")), Ok(FTDI.into()));
+        assert_eq!(
+            pick_adapter(&names, Some(&format!("{BY_ID}/{PL2303}"))),
+            Ok(PL2303.into())
+        );
+        assert!(
+            pick_adapter(&names, Some("usb-"))
+                .unwrap_err()
+                .contains("several")
+        );
+        assert!(
+            pick_adapter(&names, Some("CH340"))
+                .unwrap_err()
+                .contains("no adapter")
+        );
+    }
+
+    #[test]
+    fn a_tty_number_is_refused() {
+        for path in ["/dev/ttyUSB0", "/dev/ttyACM1"] {
+            let reason = pick_adapter(&[FTDI.into()], Some(path)).unwrap_err();
+            assert!(reason.contains(BY_ID), "{reason}");
+            assert!(reason.contains("plug-in order"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn no_adapter_says_which_to_plug_in() {
+        assert!(pick_adapter(&[], None).unwrap_err().contains("COM4"));
+    }
+
+    #[test]
+    fn terminal_command_lines() {
+        let device = format!("{BY_ID}/{FTDI}");
+        assert_eq!(
+            terminal_command("picocom", 0, &device, "a.log"),
+            [
+                "picocom",
+                "-b",
+                "115200",
+                "--logfile",
+                "a.log",
+                device.as_str()
+            ]
+        );
+        assert_eq!(
+            terminal_command("tio", 1, &device, "a.log"),
+            ["tio", "-b", "115200", "--log", "a.log", device.as_str()]
+        );
+        assert_eq!(
+            terminal_command("tio", 2, &device, "a.log"),
+            [
+                "tio",
+                "-b",
+                "115200",
+                "--log",
+                "--log-file",
+                "a.log",
+                device.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn timestamps() {
+        assert_eq!(timestamp(0), "19700101-000000");
+        assert_eq!(timestamp(951_782_400), "20000229-000000");
+        assert_eq!(timestamp(1_796_597_999), "20261206-225959");
+    }
 }
