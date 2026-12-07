@@ -231,8 +231,9 @@ step "Instructions the box lacks"
 stray=false
 for image in qemu hardware; do
     for profile in debug release; do
-        for file in EFI/BOOT/BOOTX64.EFI EFI/governor/kernel.elf; do
-            path="$target/boot/$image/$profile/esp/$file"
+        # The loader on the ESP, and the kernel it carries inside.
+        for file in esp/EFI/BOOT/BOOTX64.EFI kernel.elf; do
+            path="$target/boot/$image/$profile/$file"
             found="$(lacking "$path")"
             if [[ -n "$found" ]]; then
                 echo "ci: $path has instructions the box lacks:" >&2

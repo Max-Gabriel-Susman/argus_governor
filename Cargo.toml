@@ -4,7 +4,7 @@
 # The loader and the kernel build for their own targets, through `cargo xtask`
 # (see xtask/):
 #   crates/loader     the UEFI application (x86_64-unknown-uefi), booted as BOOTX64.EFI
-#   crates/kernel     the Embassy application (x86_64-unknown-none), EFI/governor/kernel.elf
+#   crates/kernel     the Embassy application (x86_64-unknown-none), inside the loader
 #   crates/platform   hardware access, a library both of them use
 #   crates/proto      what the loader hands on: plain data the host side can use too
 #   xtask             the build tool, for the machine you build on

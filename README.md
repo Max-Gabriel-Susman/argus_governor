@@ -143,7 +143,7 @@ argus_governor/
 │   │   ├── src/lib.rs              when the decoder's output counts as a step command
 │   │   └── tests/
 │   │       └── properties.rs       property tests for the filter's rules
-│   ├── kernel/                 governor_kernel (x86_64-unknown-none), EFI/governor/kernel.elf
+│   ├── kernel/                 governor_kernel (x86_64-unknown-none), carried inside the loader
 │   │   └── src/main.rs             the entry point, empty for now
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
 │   │   └── src/
@@ -393,7 +393,7 @@ cargo xtask console          # the box's serial console, logged (On the box, bel
 cargo xtask help             # the commands and options
 ```
 
-Cargo on stable builds for one target per invocation, and this workspace has two. So `cargo xtask`, an alias for the build tool in `xtask/`, runs cargo once per crate: the kernel for `x86_64-unknown-none`, the loader for `x86_64-unknown-uefi`. It copies the results into an ESP directory, as `EFI/BOOT/BOOTX64.EFI` and `EFI/governor/kernel.elf`.
+Cargo on stable builds for one target per invocation, and this workspace has two. So `cargo xtask`, an alias for the build tool in `xtask/`, runs cargo once per crate: the kernel for `x86_64-unknown-none` first, then the loader for `x86_64-unknown-uefi`, whose build script embeds the kernel (the file `GOVERNOR_KERNEL_ELF` names) with `include_bytes!`. So the ESP directory holds one file, `EFI/BOOT/BOOTX64.EFI`, and the kernel it carries stays next to it as `kernel.elf`, for the instruction scan and objdump. A plain `cargo build` of the loader embeds no kernel, and that loader stops with a line saying so.
 
 There are two images, each with its own ESP:
 
@@ -408,8 +408,7 @@ Expected output of `cargo xtask run --tcg` with Ubuntu 22.04's QEMU 6.2, without
 
 ```text
 xtask: qemu ESP ready at target/boot/qemu/debug/esp
-  EFI/BOOT/BOOTX64.EFI         238592 bytes
-  EFI/governor/kernel.elf     1021040 bytes
+  EFI/BOOT/BOOTX64.EFI         251904 bytes, with the kernel inside (1021040 bytes)
 qemu-run: TCG by request: every instruction is checked against Denverton-v2.
 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
@@ -1104,7 +1103,7 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
    cargo xtask usb /media/$USER/<stick>
    ```
 
-   It builds the release image, then copies `EFI/BOOT/BOOTX64.EFI`, `EFI/governor/kernel.elf` and `linux-report.sh` onto the stick and flushes them. It refuses a path that isn't a mount point, a filesystem that isn't vfat, a read-only mount, and this machine's own ESP (`/boot/efi`, `/efi`, `/boot`, or the same partition mounted elsewhere). Nothing in this repo formats a stick or writes to a block device. Unmount the stick from the file manager before you pull it.
+   It builds the release image, then copies `EFI/BOOT/BOOTX64.EFI`, with the kernel inside it, and `linux-report.sh` onto the stick and flushes them. It refuses a path that isn't a mount point, a filesystem that isn't vfat, a read-only mount, and this machine's own ESP (`/boot/efi`, `/efi`, `/boot`, or the same partition mounted elsewhere). Nothing in this repo formats a stick or writes to a block device. Unmount the stick from the file manager before you pull it.
 
 4. With the null-modem cable in the connector labeled COM4, open the console on the dev box: `cargo xtask console`. It finds the adapter in `/dev/serial/by-id/`, never by a ttyUSB number, which changes from boot to boot, and opens it at 115200 8N1 with picocom, or tio if there is no picocom, logging to a new `console-<date>-<time>.log` here (`--log FILE` names it, and it refuses one that exists). With more than one adapter, give `--adapter` part of the right one's name. picocom doesn't echo what you type, and Ctrl-A then Ctrl-X quits it; in tio it's Ctrl-T then Q. If the port is permission-denied, it says to run `sudo usermod -aG dialout "$USER"` and log in again.
 5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh console-<date>-<time>.log | diff docs/inventory/qemu-tcg.txt -`, or with the first boot's: `scripts/inventory.sh console-<date>-<time>.log | diff docs/inventory/box.txt -`, where the memory line and the RSDP's address may differ, with what's plugged in, and the ACPI and PCI lines are new since the first boot.
@@ -1114,7 +1113,7 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 ## How it boots
 
 1. QEMU starts OVMF from the read-only code flash. OVMF keeps its settings in the separate, writable variable flash. On the box, the AMI firmware does the same from its own flash.
-2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk. The same disk holds `\EFI\governor\kernel.elf`, which a later step loads.
+2. With a fresh variable store, OVMF's boot manager creates an entry for each device. For a disk with no boot entry of its own, it loads the fallback path `\EFI\BOOT\BOOTX64.EFI`. QEMU presents the `esp` directory as that disk. The loader carries the kernel inside its own image, so the disk needs nothing else.
 3. The firmware loads the PE image and calls its entry point with the image handle and the system table. The uefi crate's `#[entry]` stores both, and `main` runs with boot services (console, protocols, memory allocation) available.
 4. `main` greets through the firmware: once on the console, once through the Serial I/O protocol, which it closes again.
 5. `main` notes where the ACPI tables start, from the UEFI configuration table, then calls ExitBootServices, which returns the memory map. The firmware stops its drivers and timer, boot-services memory becomes free, and only runtime services (time, variables, reset) remain. The loader masks interrupts, since the IDT still points at firmware handlers.

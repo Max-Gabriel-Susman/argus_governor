@@ -16,6 +16,8 @@ use governor_platform::phys::IdentityMapped;
 use governor_proto::{Mapping, MemoryRegion};
 use uefi::boot::{self, AllocateType, MemoryType};
 
+use crate::kernel::Kernel;
+
 /// Pages for page tables: 2 MiB. Mapping QEMU's 8 GiB takes some 30 tables
 /// (120 KiB); the rest covers every range starting or ending off a 2 MiB
 /// boundary, a table each, with room to spare.
@@ -92,11 +94,12 @@ pub struct Built {
     pub devices: usize,
 }
 
-/// The ranges to map: RAM as the memory map says, the devices from the ACPI
-/// tables and the PCI BARs uncached, and nothing at page 0 or the stack's
-/// guard page.
+/// The ranges to map: RAM as the memory map says, the kernel's segments by
+/// their own flags, the devices from the ACPI tables and the PCI BARs
+/// uncached, and nothing at page 0 or the stack's guard page.
 pub fn layout(
     regions: &[MemoryRegion],
+    kernel: &Kernel,
     devices: &Devices,
     physical: &IdentityMapped,
     guard: u64,
@@ -114,6 +117,21 @@ pub fn layout(
             .add(region.start, region.end(), attributes)
             .map_err(full)?;
     }
+    // The kernel's pages are loader code in the map, all of them, but only
+    // its code segments may run: its data and .bss stay not executable.
+    layout.remove(kernel.start, kernel.end).map_err(full)?;
+    layout
+        .add(kernel.start, kernel.end, Attributes::DATA)
+        .map_err(full)?;
+    let mut result = Ok(());
+    kernel.code_pages(|start, end| {
+        if result.is_ok() {
+            result = layout
+                .remove(start, end)
+                .and_then(|()| layout.add(start, end, Attributes::CODE));
+        }
+    });
+    result.map_err(full)?;
     let mut device_ranges = 0;
     let mut result = Ok(());
     let mut add = |start: u64, end: u64| {

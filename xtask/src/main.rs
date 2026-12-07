@@ -3,12 +3,14 @@
 //! Cargo on stable can't build different crates of one workspace for
 //! different targets in a single invocation, and this workspace needs two:
 //! the loader is a UEFI application, the kernel a bare-metal ELF. So this
-//! program runs cargo once per crate, with the right `--target`, and lays the
-//! results out as an ESP directory:
+//! program runs cargo once per crate, with the right `--target`: the kernel
+//! first, then the loader, which carries the kernel inside itself (its
+//! build script embeds the file GOVERNOR_KERNEL_ELF names). The ESP holds
+//! one file:
 //!
 //! ```text
-//! target/boot/<image>/<profile>/esp/EFI/BOOT/BOOTX64.EFI      the loader
-//! target/boot/<image>/<profile>/esp/EFI/governor/kernel.elf   the kernel
+//! target/boot/<image>/<profile>/esp/EFI/BOOT/BOOTX64.EFI   the loader, with the kernel
+//! target/boot/<image>/<profile>/kernel.elf                 the kernel it embeds
 //! ```
 //!
 //! There are two images. `qemu` turns on the loader's `qemu` feature, so a run
@@ -107,12 +109,11 @@ impl Image {
     }
 }
 
-/// One crate to build, the file cargo produces, and where it goes on the ESP.
+/// One crate to build and the file cargo produces.
 struct Artifact {
     package: &'static str,
     target: &'static str,
     file: &'static str,
-    esp_path: &'static str,
     /// Whether the crate has the `qemu` feature, which the QEMU image enables.
     has_qemu_feature: bool,
 }
@@ -121,7 +122,6 @@ const KERNEL: Artifact = Artifact {
     package: "governor_kernel",
     target: "x86_64-unknown-none",
     file: "governor_kernel",
-    esp_path: "EFI/governor/kernel.elf",
     has_qemu_feature: false,
 };
 
@@ -129,9 +129,19 @@ const LOADER: Artifact = Artifact {
     package: "governor_loader",
     target: "x86_64-unknown-uefi",
     file: "governor_loader.efi",
-    esp_path: "EFI/BOOT/BOOTX64.EFI",
     has_qemu_feature: true,
 };
+
+/// Where the loader goes on the ESP: the fallback path firmware boots from a
+/// disk with no boot entry of its own.
+const LOADER_ESP_PATH: &str = "EFI/BOOT/BOOTX64.EFI";
+
+/// The kernel the loader embeds, next to the image's ESP. It stays there
+/// for the instruction scan and for reading with objdump.
+const KERNEL_FILE: &str = "kernel.elf";
+
+/// The variable the loader's build script reads the kernel's path from.
+const KERNEL_VARIABLE: &str = "GOVERNOR_KERNEL_ELF";
 
 /// The CPUs code may be built for. The target box's Atom x5-E3940 has Goldmont
 /// cores, so `goldmont` is the newest allowed.
@@ -197,40 +207,43 @@ fn usage_error(reason: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Builds the kernel and the loader for `image`, copies them into that image's
-/// ESP directory and returns its path.
+/// Builds the kernel, then the loader with the kernel inside it, for
+/// `image`, puts the loader in that image's ESP directory and returns its
+/// path.
 fn build(image: Image, release: bool) -> Result<PathBuf, ExitCode> {
     check_target_cpu()?;
     let root = workspace_root();
     let target_dir =
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let profile = if release { "release" } else { "debug" };
-    let esp = target_dir
-        .join("boot")
-        .join(image.name())
-        .join(profile)
-        .join("esp");
-
-    for artifact in [&KERNEL, &LOADER] {
-        cargo_build(&root, artifact, image, release)?;
-        // Both images build to the same file under target/<triple>, so the
-        // copy has to happen right after each build.
-        let built = target_dir
+    let boot = target_dir.join("boot").join(image.name()).join(profile);
+    let esp = boot.join("esp");
+    // Both images build to the same file under target/<triple>, so each copy
+    // has to happen right after its build.
+    let built = |artifact: &Artifact| {
+        target_dir
             .join(artifact.target)
             .join(profile)
-            .join(artifact.file);
-        copy(&built, &esp.join(artifact.esp_path))?;
-    }
+            .join(artifact.file)
+    };
+
+    cargo_build(&root, &KERNEL, image, release, None)?;
+    let kernel = boot.join(KERNEL_FILE);
+    copy(&built(&KERNEL), &kernel)?;
+    cargo_build(&root, &LOADER, image, release, Some(&kernel))?;
+    copy(&built(&LOADER), &esp.join(LOADER_ESP_PATH))?;
 
     println!(
         "xtask: {} ESP ready at {}",
         image.name(),
         esp.strip_prefix(&root).unwrap_or(&esp).display()
     );
-    for artifact in [&LOADER, &KERNEL] {
-        let bytes = fs::metadata(esp.join(artifact.esp_path)).map_or(0, |m| m.len());
-        println!("  {:<26} {bytes:>8} bytes", artifact.esp_path);
-    }
+    let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+    println!(
+        "  {LOADER_ESP_PATH:<26} {:>8} bytes, with the kernel inside ({} bytes)",
+        size(&esp.join(LOADER_ESP_PATH)),
+        size(&kernel)
+    );
     Ok(esp)
 }
 
@@ -261,11 +274,15 @@ fn check_target_cpu() -> Result<(), ExitCode> {
 }
 
 /// Runs `cargo build` for one crate and its target.
+///
+/// `kernel` is the kernel for the loader to embed, given to its build script
+/// in GOVERNOR_KERNEL_ELF.
 fn cargo_build(
     root: &Path,
     artifact: &Artifact,
     image: Image,
     release: bool,
+    kernel: Option<&Path>,
 ) -> Result<(), ExitCode> {
     // Cargo sets CARGO for the programs it runs, so the nested builds use the
     // same cargo, and the same pinned toolchain, as `cargo xtask` itself.
@@ -284,6 +301,10 @@ fn cargo_build(
     if artifact.has_qemu_feature && matches!(image, Image::Qemu) {
         cmd.args(["--features", "qemu"]);
     }
+    match kernel {
+        Some(kernel) => cmd.env(KERNEL_VARIABLE, kernel),
+        None => cmd.env_remove(KERNEL_VARIABLE),
+    };
     let status = cmd.status().map_err(|err| {
         eprintln!("xtask: can't run cargo: {err}");
         ExitCode::FAILURE
@@ -626,7 +647,7 @@ fn copy_flushed(from: &Path, to: &Path, files: &[(&str, &Path)]) -> Result<(), S
         println!("  {name}");
     }
     // The directory entries too, so nothing is left only in the cache.
-    for dir in ["EFI/BOOT", "EFI/governor", "EFI", ""] {
+    for dir in ["EFI/BOOT", "EFI", ""] {
         if let Ok(handle) = fs::File::open(to.join(dir)) {
             let _ = handle.sync_all();
         }
@@ -657,9 +678,8 @@ fn usb(args: Vec<String>) -> Result<ExitCode, ExitCode> {
     let esp = build(Image::Hardware, true)?;
     println!("xtask: copying to {point_text} (vfat, {source}):");
     let report = workspace_root().join("scripts/linux-report.sh");
-    let files: [(&str, &Path); 3] = [
-        (LOADER.esp_path, Path::new(LOADER.esp_path)),
-        (KERNEL.esp_path, Path::new(KERNEL.esp_path)),
+    let files: [(&str, &Path); 2] = [
+        (LOADER_ESP_PATH, Path::new(LOADER_ESP_PATH)),
         ("linux-report.sh", &report),
     ];
     copy_flushed(&esp, &point, &files).map_err(|reason| {

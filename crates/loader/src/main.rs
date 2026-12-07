@@ -8,7 +8,9 @@
 //! once more before the run ends.
 //! Before milestone 5: right after ExitBootServices, load our own GDT, TSS
 //! and IDT, so a fault prints its vector, error code, RIP and CR2 on COM1;
-//! then page tables and a stack of our own, built from the memory map.
+//! then page tables and a stack of our own, built from the memory map. The
+//! kernel rides inside the loader's image, and the loader copies it into
+//! loader-code pages and relocates it before ExitBootServices.
 //! Hardware inventory: before the Embassy task, print what CPUID, the memory
 //! map, the ACPI tables, the legacy COM ports and a PCI scan say about the
 //! machine, to compare QEMU with the box.
@@ -25,6 +27,7 @@ mod drill;
 mod executor;
 mod firmware_serial;
 mod halt;
+mod kernel;
 mod memory;
 mod panic;
 #[cfg(feature = "qemu")]
@@ -74,6 +77,12 @@ fn main() -> Status {
     let reserved = match memory::reserve() {
         Ok(reserved) => reserved,
         Err(err) => panic!("couldn't allocate the loader's pages: {err}"),
+    };
+    // The kernel, copied out of the loader's image into loader code and
+    // relocated for where it landed.
+    let kernel = match kernel::load() {
+        Ok(kernel) => kernel,
+        Err(problem) => panic!("{problem}"),
     };
 
     // SAFETY: no protocol is open, nothing allocates, and nothing below uses
@@ -138,8 +147,15 @@ fn main() -> Status {
     let devices = Devices::discover(&physical, rsdp);
     let nx = cpu.has(&cpuid::NX);
     let mut layout = memory::MemoryLayout::new();
-    let built = memory::layout(regions, &devices, &physical, reserved.guard, &mut layout)
-        .and_then(|device_ranges| memory::build(&layout, reserved.pool, nx, device_ranges));
+    let built = memory::layout(
+        regions,
+        &kernel,
+        &devices,
+        &physical,
+        reserved.guard,
+        &mut layout,
+    )
+    .and_then(|device_ranges| memory::build(&layout, reserved.pool, nx, device_ranges));
     let built = match built {
         Ok(built) => built,
         Err(problem) => panic!("no page tables of our own: {problem}"),
@@ -160,6 +176,15 @@ fn main() -> Status {
         } else {
             "no NX on this CPU"
         },
+    );
+
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "The kernel is loaded: {} KiB at {:#x}, {} relocations applied, entry at {:#x}",
+        (kernel.end - kernel.start) / 1024,
+        kernel.start,
+        kernel.loaded.relocations,
+        kernel.loaded.entry,
     );
 
     let state = State {
