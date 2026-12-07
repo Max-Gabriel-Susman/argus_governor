@@ -35,8 +35,10 @@
 #      plc/governor_plc checked and compiled with STruC++ the way OpenPLC
 #      Editor 4.4.0 does, with the pinned compiler fetched once into
 #      target/plc/, and driven through its state table on a stepped clock,
-#      the bench check's tests against a simulated Opta, and the PLC
-#      stand-in (plc/standin.py) checked on the compiled program;
+#      the bench check's tests against a simulated Opta, the hang test's
+#      project compiled and checked, the PLC stand-in (plc/standin.py)
+#      checked on the compiled program, and the acceptance soak
+#      (plc/soak.py) against the stand-in;
 #      and the outage drill's checkers on canned lines, passing and made to
 #      fail (scripts/drill-checks-test.sh);
 #   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in

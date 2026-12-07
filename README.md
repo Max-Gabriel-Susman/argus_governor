@@ -282,7 +282,9 @@ argus_governor/
 │   ├── bench.py                the bench check: the Opta's register map, a heartbeat and the trip watched over Modbus TCP or RTU
 │   ├── test_bench.py           bench.py against a simulated Opta
 │   ├── standin.py              the PLC stand-in: the compiled program on the real clock behind Modbus TCP and RTU
-│   └── check_standin.py        the stand-in's checks, bench.py's map check among them
+│   ├── check_standin.py        the stand-in's checks, bench.py's map check among them
+│   ├── soak.py                 the acceptance soak: Modbus TCP and RTU at once for 2.5 h, within one boot
+│   └── check_soak.py           the soak's checks, against the stand-in and on fake clients
 ├── fleet/                      governor_fleet: the update server and the repository's commands
 │   ├── rollout.json            the bench's rollout rings
 │   ├── relay/sshd_config.example   the relay's sshd: the gateways' tunnels and the operators' jumps, no shells
@@ -569,11 +571,14 @@ scripts/plc-check.sh bench            # the Opta, over Modbus TCP
 scripts/plc-check.sh bench --probe-coil-2   # with the field fuse open: is a write to O3 refused, kept or cleared?
 scripts/plc-check.sh bench --rtu /dev/serial/by-id/...   # the Opta, over Modbus RTU through the RS-485 adapter
 scripts/plc-check.sh defines          # after an editor build: did it take the RTU server as stated?
+scripts/plc-check.sh soak --rtu /dev/serial/by-id/...    # the acceptance soak: TCP and RTU at once, 2.5 h, one boot
 scripts/plc-check.sh bench --help
 .venv/bin/python plc/check_trip.py --help
 ```
 
-Each scenario prints `ok` or `FAIL` with what it expected and saw, and the last line counts them. Nothing here has run on the Opta: its acceptance test, milestone 5b, measures the real timings on its inputs.
+`scripts/plc-check.sh soak` runs `plc/soak.py`, the acceptance test's soak: Modbus TCP on the field network and Modbus RTU through the RS-485 adapter at once, for 2.5 hours by default. It checks the map over each, puts a token in holding register 1, a word that keeps what is written until the program restarts, and checks it on every reading, so a pass means one boot. It writes the heartbeat over TCP, logs each transport's requests, answers, exceptions and silences every minute, with the RTU server's own counters if it keeps them, and fails on a map mismatch, a lost token, either transport silent for 5 s, or the trip leaving RUNNING. CI runs `plc/check_soak.py`: short soaks against the stand-in serving TCP and RTU at once, one that passes, one power-cycled and one with the feedback stuck open, and the soak's checks on fake clients.
+
+Each scenario prints `ok` or `FAIL` with what it expected and saw, and the last line counts them. Nothing here has run on the Opta: its acceptance test, milestone 5b, is in [docs/opta.md](docs/opta.md#the-acceptance-test), and measures the real timings on the board.
 
 ## Mutation testing
 

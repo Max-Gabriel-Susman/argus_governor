@@ -90,3 +90,26 @@ What each outcome means:
 - **Modbus keeps answering while O1 holds.** The server runs outside the scan. The register values then go stale without saying so, which matters for the node's view of the trip.
 
 Record which it was, with the times, in the checkoff list.
+
+## The acceptance test
+
+Milestone 5b's test of the trip on the board. None of it has been run. The scripts it uses pass against the PLC stand-in in CI (`plc/check_standin.py`, `plc/check_soak.py`), which runs the same compiled program; what they can't show is the board, its firmware and its wiring. Do the steps in order, in one session, and record each result in the checkoff list.
+
+What it needs: the Opta on the field network at 10.98.0.10 with the workstation on that network; the Waveshare USB to RS-485 adapter on the workstation, its A+ to the Opta's RS-485 terminal labeled A, B- to B, and PE to the Opta's RS-485 ground (if nothing answers over RTU, swap A and B, since vendors disagree on the names); the stand-in relay on O1 with its second pole on I1, as in [docs/register-map.md](register-map.md#the-panel-the-trip-drives); no battery and no contactor; the udev rules installed; and something to time the relays (step 8).
+
+1. **The build.** Build `plc/governor_plc` in the editor, then run `scripts/plc-check.sh defines`: it should say the comms block matches. For the soak's relay cycling, build it with the missing-pulse output on ([above](#the-missing-pulse-output)), so relay 4 cycles every 10 s for the whole soak.
+2. **The upload, and the console.** Upload, then read the editor's console to the end. It must not show the notice that the application will run in DEMO mode. Record what it shows.
+3. **The map, over both.** `scripts/plc-check.sh bench --map-only`, then `scripts/plc-check.sh bench --map-only --rtu /dev/serial/by-id/...` with the adapter's name. Each should end `map: 24 of 24 as expected`. This is the check that passes on the stand-in.
+4. **A start in TRIPPED.** Switch the Opta's 24 V off and on. Run `scripts/plc-check.sh bench`, which writes the heartbeat: its first reading should be state 0 TRIPPED with both relays open, and it should stay there with a healthy heartbeat until a press of USER. Press USER: STARTING, then RUNNING about 200 ms after the feedback closes. Stop the bench with Ctrl-C.
+5. **The console after a reboot.** With the Opta just restarted in step 4, connect the editor's debugger and read the console again for the DEMO-mode notice.
+6. **A feedback mismatch.** With `scripts/plc-check.sh bench` running and the trip RUNNING, pull I1's wire for a second: STOPPING, then TRIPPED 2 s later (nothing writes the current, so STOPPING waits the full 2 s). Put the wire back; it stays TRIPPED. Then, while TRIPPED, put a jumper across the stand-in's feedback contact, so I1 reads closed with relay 1 open, and press USER: it should stay TRIPPED, since a start needs the feedback open. Remove the jumper.
+7. **The soak.** With the trip TRIPPED, start `scripts/plc-check.sh soak --rtu /dev/serial/by-id/...`, and once it prints its token line, press USER so the trip reaches RUNNING. Leave it for the full 2.5 hours, without touching the Opta. It writes the heartbeat over TCP, polls over both, logs the error counts every minute, counts the relays' changes, and checks the token in holding register 1 on every reading, so a reboot anywhere in the run fails it. It should end `soak: passed`. Count relay 4's changes on the board if the soak says coil 3 doesn't answer: about 900 in 2.5 hours. After it ends the heartbeat has stopped, so the trip stops too; that's expected.
+8. **The timings.** These are measured on the board, not read from the bench's log, which only gives the order of events to within a poll (100 ms). With a two-channel scope or logic analyzer on the switched sides of O1 and O2 (through a divider where 24 V is past its inputs), or, without one, a phone's slow-motion video of the relay LEDs (240 frames a second gives about 4 ms):
+   - **STOPPING's 2 s:** with the trip RUNNING and nothing writing the current, stop the heartbeat (Enter in `scripts/plc-check.sh bench`). O2 opens, then O1 about 2.00 s later, plus a scan or two and the relay's release.
+   - **The 500 ms start bound:** take the stand-in's second pole off I1, then press USER with the heartbeat healthy. O1 closes and opens again about 500 ms later, and the trip is TRIPPED.
+   - **The 100 ms feedback debounce:** with the trip RUNNING, pull I1's wire. O2 opens about 100 ms after I1 drops (put a channel on I1 for this one).
+   - **The heartbeat's 1 s:** this one has no electrical start, since the heartbeat stops in a Modbus message. Read it from the bench's log, the time between `heartbeat off` and the STOPPING line: 1.0 to 1.2 s.
+
+   Record each, and settle the table in [docs/register-map.md](register-map.md#its-states) from them.
+
+The hang test ([above](#the-hang-test)) is a separate upload, and comes after this, since it leaves the board running another program until the trip is uploaded again.
