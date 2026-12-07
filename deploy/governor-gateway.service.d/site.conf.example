@@ -6,5 +6,6 @@
 [Service]
 # The MQTT broker the uplink goes through.
 IPAddressAllow=203.0.113.10
-# The battery's controller and the PLC, on the site's LAN.
-IPAddressAllow=192.168.10.20 192.168.10.30
+# The node, only when the gateway reaches it over TCP on another machine;
+# over a serial port it needs no address.
+#IPAddressAllow=192.168.10.20

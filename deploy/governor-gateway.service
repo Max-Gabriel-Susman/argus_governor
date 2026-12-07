@@ -1,5 +1,6 @@
-# The gateway, as a site runs it: the site's control loop and its uplink to
-# the primary host. Installed as /etc/systemd/system/governor-gateway.service.
+# The gateway, as a site runs it: the uplink to the primary host, the
+# telemetry store, and the link to the node, which controls the site.
+# Installed as /etc/systemd/system/governor-gateway.service.
 #
 # The release it runs is the one /opt/governor/current names. The updater
 # (governor-updater.service) switches that symlink between /opt/governor/a
@@ -14,13 +15,13 @@
 # (governor-gateway.service.d/site.conf.example shows one).
 
 [Unit]
-Description=Governor gateway: site control and its uplink to the primary host
+Description=Governor gateway: the uplink to the primary host and the node's link
 After=network-online.target time-sync.target
 Wants=network-online.target
 
 [Service]
-# READY=1 once its uplink and control loop have started, WATCHDOG=1 every
-# second from the control loop, STOPPING=1 on SIGTERM.
+# READY=1 once the node's link has started, WATCHDOG=1 every second from its
+# main task, STOPPING=1 on SIGTERM.
 Type=notify
 NotifyAccess=main
 WatchdogSec=10s
@@ -41,8 +42,8 @@ RuntimeDirectoryMode=0755
 
 # The network: no address at all but loopback, unless a drop-in allows it.
 # There is no listening socket to protect, so the addresses allowed are the
-# peers of the connections the gateway opens: the broker, and the battery
-# and PLC on the site's LAN.
+# peers of the connections the gateway opens: the broker, and the node when
+# it's reached over TCP (`--node tcp:`) on another machine.
 IPAddressDeny=any
 IPAddressAllow=localhost
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
@@ -53,7 +54,12 @@ CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-PrivateDevices=yes
+# Devices: none but the serial ports, for `--node /dev/ttyS2` or a USB
+# adapter, which the dialout group may open. PrivateDevices= would hide them.
+DevicePolicy=closed
+DeviceAllow=char-ttyS rw
+DeviceAllow=char-ttyUSB rw
+SupplementaryGroups=dialout
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
