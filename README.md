@@ -51,7 +51,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 5 Control on the node | The core on bare-metal Embassy, with Modbus RTU to the gateway on COM3 and to the field on COM2, the 16550 with parity and RTU's timing, the control step in the timer's interrupt, and a watchdog as the backstop | Built, checked in QEMU under TCG, not run on the box: the node as Embassy tasks in the kernel, the gateway's [link to it](#the-nodes-link) and the node's field bus, each with its rules apart from its I/O and unit and property tests; the node in QEMU under the [outage drill](#the-outage-drill), driving the battery simulator over RTU on a simulated field bus with each profile; the [KVM option](#the-kvm-option); and the [watchdog](#the-watchdog), the firmware's reset of a hung node checked against QEMU's TCO by `scripts/watchdog-check.sh`. RS-485 on COM2, the line's timing on real wires, the Super I/O's watchdog and JWD1 wait for the box |
 | 6 The node's updates | The kernel signed and checked by the loader, two slots with a fallback, the security floor, netboot from the Level 3 host with both slots there, and the updater taking the node's kernel through a trial | Built, checked in QEMU under TCG, not run on the box: [docs/signed-boot.md](docs/signed-boot.md) (the kernel signed with Ed25519 at build time, the loader's choice between the slots and its built-in kernel, the floor in a UEFI variable, and the watchdog armed for a kernel on trial), the node's [boot block and restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node), the updater's [node trial](docs/ota.md#the-nodes-kernel), and three checks in `scripts/ci.sh`: `signed-boot-check.sh`, `node-restart-check.sh` and the [node update drill](docs/ota.md#the-node-update-drill), where a good kernel is confirmed, a forged one and one below the floor are refused, and a kernel that never starts its node and one that hangs are rolled back, the node reset by QEMU's TCO each time. The box's PXE boot, its flash keeping the floor and its Super I/O's watchdog are on the checkoff list |
 | 7 The node's network | An I210 driver with Modbus TCP and no OS | The driver is built, checked in QEMU under TCG, not run on the box; Modbus TCP over it is not built: [docs/nic.md](docs/nic.md), `governor_nic` for QEMU's `igb` (an 82576) and the I210 behind one trait, `no_std`, with the embassy-net-driver interface, MSI, IEEE 1588 timestamps both ways and the I210's LaunchTime, tested against a simulated device; the kernel's port check, which `scripts/nic-check.sh` runs on two `igb` ports in CI's `ubuntu:24.04` job (frames echoed, PTP Syncs answered with both timestamps, and a request for launches refused, since `igb` has no LaunchTime); and the KVM option's passthrough of the second I210 with VFIO, its IOMMU group checked first. The I210's own bring-up, LaunchTime on the wire and VFIO on the box are on the checkoff list. embassy-net and Modbus TCP wait on a licensing choice (smoltcp is 0BSD) |
-| DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
+| DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Built, checked in CI's container, not run against a real master or on the box: `governor_dnp3` ([docs/dnp3.md](docs/dnp3.md)), written by hand from public descriptions of IEEE 1815 since the dependency policy bans the `dnp3` crate, `no_std` with no I/O and property-tested; the gateway's `--uplink dnp3` over TCP, dialing out or on a loopback listener, or a serial port; and `scripts/dnp3-check.sh` in `scripts/ci.sh`, against opendnp3's master over all three. Telemetry only: no lease comes over DNP3, so the node holds the battery at 0 W |
 
 Next: the node on the box: COM2's RS-485 check, RTU's timing on the real lines and the watchdog's reset through JWD1. Then milestone 6, the node's updates.
 
@@ -137,6 +137,9 @@ argus_governor/
 │   │       ├── main.rs             the service: leases relayed to the node, its telemetry read back, a sample every second
 │   │       ├── attest.rs           the node's attestation checked: the quote, the pins, the nonces kept in the netboot root
 │   │       ├── clock.rs            the clock the links and the node inside the gateway share, which counts through a suspend
+│   │       ├── dnp3.rs             the DNP3 uplink: the store's records as events, over TCP or a serial port
+│   │       ├── dnp3/
+│   │       │   └── tests.rs        the uplink against a master in the test, over a pipe and real TCP
 │   │       ├── health.rs           the site's health report: the lease, the backlog, replays and thinning
 │   │       ├── link.rs             the JSON-lines link to the primary host: the I/O the core's link rules ask for
 │   │       ├── node.rs             the node's link from the gateway's side: leases out, telemetry back, over TCP or a serial port
@@ -186,6 +189,16 @@ argus_governor/
 │   │       ├── halt.rs             how the hardware image stops: cli; hlt
 │   │       ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
 │   │       └── qemu.rs             isa-debug-exit and fault drills, in QEMU builds only (the `qemu` feature)
+│   ├── dnp3/                   governor_dnp3: a DNP3 outstation, without I/O (docs/dnp3.md)
+│   │   └── src/
+│   │       ├── crc.rs              CRC-16/DNP
+│   │       ├── link.rs             frames, their parser, and the secondary station's rules
+│   │       ├── transport.rs        fragments split into segments and put back together
+│   │       ├── app.rs              the application layer's octets: control, function codes, IIN, object headers
+│   │       ├── points.rs           binary inputs, analog inputs and counters, and their objects on the wire
+│   │       ├── events.rs           the event buffer: every event kept until a confirmation of its response
+│   │       ├── outstation.rs       what each request gets, unsolicited responses, confirmations and timeouts
+│   │       └── channel.rs          the layers put together over a stream of octets, for one connection
 │   ├── modbus/                 governor_modbus: Modbus at the byte level, without I/O
 │   │   ├── src/
 │   │   │   ├── lib.rs              the errors, and the exception a server answers each with
@@ -346,7 +359,7 @@ argus_governor/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
 │   ├── attestation.md          the node's attestation: the measurement, the quote, the gateway's check and the lease gate
 │   ├── deployment.md           the units, the network, the state disk, host OS updates and the TPM key
-│   ├── dnp3.md                 DNP3: how store-and-forward would map onto it, planned, no code
+│   ├── dnp3.md                 DNP3: the outstation, its points and classes, where the master is, and what's checked
 │   ├── netboot.md              the node's image over PXE: the xtask command, QEMU, dnsmasq on the bench
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
 │   ├── ignition.md             Ignition as the primary host: the bring-up, step by step, planned
@@ -417,6 +430,9 @@ argus_governor/
 │   ├── fuzz.sh                 the fuzz targets, for a set time each, by hand or weekly in CI
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
 │   ├── make-certs.sh           a local authority and the broker's and clients' certificates, outside the repository
+│   ├── dnp3-check.sh           the gateway's DNP3 outstation against opendnp3's master: listening, dialing, on a serial line
+│   ├── dnp3-master.py          that master, through the pinned yadnp3, and what it checks
+│   ├── dnp3-requirements.txt   yadnp3, pinned by hash
 │   ├── deploy-check.sh         the units in deploy/ through systemd-analyze verify, the snapshot script's refusals, and the netboot server
 │   ├── tpm-check.sh            the site key in a TPM, against swtpm: its policy, a TLS handshake, a changed PCR
 │   ├── update-drill.sh         an update server and two sites through every case docs/ota.md lists
@@ -588,10 +604,10 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 `scripts/ci.sh` runs what CI runs, in the same order, and stops at the first failure:
 
 1. formatting (`cargo fmt`);
-2. clippy with warnings as errors, for the host crates and their tests (with every feature, and the MQTT client without its I/O features too), the loader for UEFI with and without its `qemu` feature, and the kernel, the core, the decoder input's filter and the Modbus codec for bare metal;
-3. the tests, with every feature: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, the Sparkplug rules and the MQTT client, the Sparkplug codec against its payload vectors, the MQTT client against a mosquitto it starts itself, and its TLS against a server in the test, the bench's broker, the gateway's Sparkplug uplink and the stand-in host's Sparkplug mode against that broker;
+2. clippy with warnings as errors, for the host crates and their tests (with every feature, and the MQTT client without its I/O features too), the loader for UEFI with and without its `qemu` feature, and the kernel, the core, the decoder input's filter, the Modbus codec and the DNP3 outstation's rules for bare metal;
+3. the tests, with every feature: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, the Sparkplug rules and the MQTT client, the DNP3 outstation's rules, the Sparkplug codec against its payload vectors, the MQTT client against a mosquitto it starts itself, and its TLS against a server in the test, the bench's broker, the gateway's Sparkplug uplink and the stand-in host's Sparkplug mode against that broker;
 4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, the [Modbus codec](#the-modbus-codec) against the simulator and pymodbus's framers, the tests of the SunSpec profile's check and of [Ignition's scripts and project export](#ignition), [the PLC's trip](#the-plcs-trip), compiled with STruC++ as OpenPLC Editor 4.4.0 does and driven through its state table, with the hang test's project, the PLC stand-in and the acceptance soak against it (`scripts/plc-check.sh`), and the outage drill's checkers on canned lines (`scripts/drill-checks-test.sh`);
-5. the [Sparkplug end-to-end run](#the-stand-in-hosts-sparkplug-mode) (`scripts/sparkplug-e2e.sh`);
+5. the [Sparkplug end-to-end run](#the-stand-in-hosts-sparkplug-mode) (`scripts/sparkplug-e2e.sh`), then the gateway's [DNP3 outstation](#dnp3) against opendnp3's master, pinned in `scripts/dnp3-requirements.txt` and installed in the same venv (`scripts/dnp3-check.sh`), listening on loopback, dialing out and on a serial line;
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 8. both images booted under TCG: the QEMU image must report success, with its Embassy task's four 25 ms timers run out on the HPET clock and each woken by the APIC timer (the CPU halted at least four times, so every interrupt was ended), once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
@@ -628,6 +644,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The reaper's sessions](docs/remote-access.md#the-reaper): watched from the accepted line until the grant's end or its revocation, each ended once, in `crates/access/src/reaper.rs`, with no I/O; `governor_reaper` follows sshd's log and ends the processes.
 - [The watchdog's feeding](#the-watchdog): feeding, waiting and starving, in `governor_node::watchdog`, with no I/O; the node's control step acts on it.
 - [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/governor_plc/pous/programs/trip.st`, checked row by row by `plc/check_trip.py`.
+- [The DNP3 outstation's unsolicited responses](#the-outstations-unsolicited-responses): waiting for the start's null response, a response out waiting for its confirmation, and free to send, in `crates/dnp3/src/outstation.rs`, beside the event buffer's marks (free, or carried by a solicited or an unsolicited response) in `crates/dnp3/src/events.rs`, with no I/O.
 - [A port's waker](docs/nic.md#interrupts): waiting, registering and waking, in `crates/nic/src/waker.rs`, so a task and the port's interrupt can share it without a lock; its tests take each interleaving of a registration and a wake.
 
 ## Leases and limits
@@ -1200,6 +1217,29 @@ The node's session ([`adapter.rs`](crates/sparkplug/src/adapter.rs)):
 ### Ignition
 
 Ignition Maker Edition, with Cirrus Link's MQTT Engine, is to take the stand-in host's place as the primary host. `scada/` has what it needs, written to be brought up by hand and not run yet: a compose file for Ignition and the broker, both on 127.0.0.1 only, with the license key, the activation token and the admin password kept in files git ignores; the Jython for the lease timer and the step handler; and a project export, written by hand, with the tags, a Perspective view with the four step buttons and the lease state, and alarms for state of charge, a lapsed lease and the PLC's trip. The step handler copies the stand-in host's [stepping rules](#commands-to-the-host), and `scada/scripts/step-cases.txt` is the table of cases it's checked against: a test in `governor_upstream` holds the stand-in host's rules and their property test's model to every case, and Ignition's Script Console runs the copy against the same table. `scripts/ci.sh` runs the Jython's own tests on Python 3, so the copy can't drift from the table unnoticed. [docs/ignition.md](docs/ignition.md) has the bring-up, step by step, and what's still to check on the first one.
+
+## DNP3
+
+`governor_gateway --uplink dnp3` makes the site a DNP3 outstation to a SCADA master, in place of Sparkplug, for telemetry only. The protocol is `governor_dnp3` (`crates/dnp3`), written by hand from public descriptions of IEEE 1815, since the dependency policy bans the `dnp3` crate: the link layer and its CRC, the transport function, the application layer, and the outstation's behavior, `no_std`, with no allocator and no I/O, so the node could run it too. `crates/gateway/src/dnp3.rs` is the thin layer around it: octets in from a TCP connection or a serial port, frames out, the store's records in as events, and records deleted from the store once the master has confirmed every event they made. [docs/dnp3.md](docs/dnp3.md) has the points, the classes, the options and what's checked.
+
+- Each record is five class 2 events, one per analog input, with the record's time, and goes out in one response or not at all, so a confirmation releases whole records. The lease's state is a class 1 binary input and the store's loss count a class 3 counter, with IIN2.3 set when it grows.
+- `--dnp3 dial:ADDRESS` connects out to the master, as the site opens every other connection; `listen:ADDRESS` waits on loopback only, for a tunnel; a device path runs it on a serial port of the gateway's host, 8N1 at 19200 baud by default.
+- No lease comes over DNP3, so with this uplink the node holds the battery at 0 W.
+
+### The outstation's unsolicited responses
+
+`Outstation`, in `crates/dnp3/src/outstation.rs`, with the time passed in:
+
+| State | Event | Does | Next |
+| --- | --- | --- | --- |
+| Starting | the outstation's first poll | sends the null response with the restart indication, asking for a confirmation | Waiting |
+| Waiting | the master confirms, with the response's sequence number | deletes the events the response carried, and clears IIN2.3 if it reported the latest overflow | Free |
+| Waiting | a confirmation with another sequence number | nothing | Waiting |
+| Waiting | 5 s with no confirmation | sends the same response again, same sequence number | Waiting |
+| Free | enough events, or one old enough, in a class the master has enabled, with no solicited response waiting for its confirmation | sends a response with them, each marked as carried by it | Waiting |
+| Free | nothing triggers | nothing | Free |
+
+Each event in the buffer (`crates/dnp3/src/events.rs`) is free, or carried by the solicited or the unsolicited response waiting for its confirmation. A confirmation deletes what its response carried; a timeout, or a new request before a solicited response's confirmation, frees them again for a later response. Within a class nothing passes an event still carried, so records arrive in order. The outstation outlives connections: a new one gets a new link layer (`Channel`), and the buffer and these states go on.
 
 ## The decoder input
 
