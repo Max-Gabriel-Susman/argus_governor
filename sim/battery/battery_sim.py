@@ -36,8 +36,8 @@ the contactor's feedback), takes relay 2 as the wire to the controller's
 enable input and the feedback as the contactor, and writes the DC current
 (the output over the bank's 400 V, in tenths of an amp, positive
 discharging) to holding register 8 with its counter, one up each write,
-in 9. It fails the way the wire would: a read that fails, or none that
-worked for 300 ms, counts as the enable off. Each change prints a line:
+in 9. It fails the way the wire would: a read that fails counts as the
+enable off. Each change prints a line:
 
     battery plc t_ms=12340 plc_enable=0 contactor=closed link=ok
         heartbeat_age_ms=1010 output_w=2980
@@ -126,15 +126,14 @@ def make_action(device, clock):
 PLC_CURRENT = 8
 PLC_STATE_BLOCK = 16  # the state, relay 1, relay 2, the feedback
 PLC_PERIOD_MS = 100
-PLC_STALE_MS = 300
 
 
 class PlcLink:
     """The simulator's side of the PLC: one step every PLC_PERIOD_MS. Reads
     the state block, applies relay 2 and the feedback to the battery, and
-    writes the current and its counter. A failed read, or none that worked
-    for PLC_STALE_MS, counts as the enable off and leaves the contactor
-    as last read."""
+    writes the current and its counter. A failed read counts as the enable
+    off, as docs/register-map.md says a cut wire would, and leaves the
+    contactor as last read."""
 
     def __init__(self, device, client, unit, out):
         self.device = device
@@ -142,7 +141,6 @@ class PlcLink:
         self.unit = unit
         self.out = out
         self.count = 0
-        self.last_ok = None
         self.isolated = True  # until the first read: no current flows
         self.shown = None
 
@@ -158,16 +156,10 @@ class PlcLink:
             ok = False
         if ok:
             _, _, relay2, feedback = r.registers
-            self.last_ok = now_ms
             enable = relay2 == 1
             self.isolated = feedback != 1
-        link = 'ok' if ok else 'stale' if self.last_ok is None or now_ms - self.last_ok > PLC_STALE_MS else 'late'
-        if link == 'late':
-            # A read missed, but one worked within PLC_STALE_MS: the wire is
-            # taken as it last was.
-            enable = bool(battery.plc_enable)
         battery.plc(enable, self.isolated, now_ms)
-        shown = (int(enable), self.isolated, link == 'stale')
+        shown = (int(enable), self.isolated, not ok)
         if shown != self.shown:
             self.shown = shown
             age = 'none' if battery.last_beat_ms is None else str(now_ms - battery.last_beat_ms)

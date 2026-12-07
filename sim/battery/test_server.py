@@ -248,18 +248,15 @@ class ThePlcLink(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.device.battery.isolated)
         self.assertIn('plc_enable=0 contactor=open', self.device.status(0))
 
-    async def test_a_lost_link_counts_as_the_enable_off_once_300_ms_have_gone(self):
+    async def test_a_failed_read_counts_as_the_enable_off(self):
         self.plc.regs[16:20] = [2, 1, 1, 1]
         await self.link.step(0)
+        self.assertTrue(self.device.battery.plc_enable)
         await self.server.shutdown()
         self.client.close()
         await self.link.step(100)
-        self.assertTrue(self.device.battery.plc_enable, 'one missed read dropped the wire')
-        await self.link.step(200)
-        await self.link.step(300)
-        self.assertTrue(self.device.battery.plc_enable)
-        await self.link.step(400)
-        self.assertFalse(self.device.battery.plc_enable)
+        self.assertFalse(self.device.battery.plc_enable, 'a failed read kept the wire')
+        self.assertFalse(self.link.isolated, 'a failed read moved the contactor')
         self.assertIn('link=stale', self.lines[-1])
 
     def test_the_plc_may_be_anywhere(self):
