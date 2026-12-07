@@ -24,7 +24,7 @@ use governor_modbus::rtu::MAX_ADU;
 
 use crate::config::{Battery as Wired, Config};
 use crate::field::{self, Action, Command, Master};
-use crate::link::{self, Slave, Telemetry};
+use crate::link::{self, BootRecord, Slave, Telemetry};
 use crate::sim::SimBattery;
 use crate::site;
 
@@ -102,12 +102,20 @@ pub struct Runtime {
     last_offer: Option<Result<(), Rejected>>,
     link_dropped: u32,
     field_dropped: u32,
+    boot: BootRecord,
+    /// The gateway asked for a restart of this start, and was answered.
+    restart: bool,
 }
 
 impl Runtime {
     /// The node as `config` wires it, at its start, with this start's
-    /// nonce.
-    pub fn new(config: &Config, boot_nonce: BootNonce, now: Instant) -> Result<Self, Unusable> {
+    /// nonce and the loader's record of which kernel it is.
+    pub fn new(
+        config: &Config,
+        boot_nonce: BootNonce,
+        boot: BootRecord,
+        now: Instant,
+    ) -> Result<Self, Unusable> {
         let (supply, battery) = match config.battery {
             Wired::Simulated => (
                 Supply::Simulated(SimBattery::new(site::CAPACITY_WH, site::START)),
@@ -139,7 +147,20 @@ impl Runtime {
             last_offer: None,
             link_dropped: 0,
             field_dropped: 0,
+            boot,
+            restart: false,
         })
+    }
+
+    /// The boot record the link serves.
+    pub fn boot(&self) -> BootRecord {
+        self.boot
+    }
+
+    /// Whether the gateway has asked for this start to end. The caller
+    /// resets the machine once the reply has gone.
+    pub fn restart_requested(&self) -> bool {
+        self.restart
     }
 
     /// The control step at `now`: the battery has run at the last output
@@ -271,6 +292,16 @@ impl link::Node for View<'_> {
 
     fn telemetry(&self, now: Instant) -> Telemetry {
         self.0.telemetry(now)
+    }
+
+    fn boot(&self) -> BootRecord {
+        self.0.boot
+    }
+
+    fn restart(&mut self, nonce: BootNonce) -> bool {
+        let ours = nonce == self.0.controller.boot_nonce();
+        self.0.restart |= ours;
+        ours
     }
 }
 

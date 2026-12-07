@@ -11,7 +11,8 @@
 //!   ISA IRQs land;
 //! - HPET: the timer block's address;
 //! - MCFG: where PCI configuration space is memory mapped (ECAM);
-//! - FADT (signature `FACP`): the ACPI PM timer's port and width;
+//! - FADT (signature `FACP`): the ACPI PM timer's port and width, and the
+//!   reset register;
 //! - TPM2: the TPM's start method, which says which interface it speaks;
 //! - WDAT: only whether it is there.
 //!
@@ -527,6 +528,34 @@ pub enum PmTimer {
     None,
 }
 
+/// The FADT's reset register: writing `value` to it resets the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetRegister {
+    pub port: u16,
+    pub value: u8,
+}
+
+/// The reset register from the FADT (ACPI 6.5, section 4.8.4.6): RESET_REG,
+/// a Generic Address Structure at 116, and RESET_VALUE at 128, used only
+/// when the flags at 112 have RESET_REG_SUP (bit 10). Only a register in I/O
+/// space is taken, as on PCs (QEMU's q35 and most firmware give port 0xCF9);
+/// one in memory or PCI configuration space is None, and the caller falls
+/// back to the legacy ways.
+pub fn fadt_reset(fadt: &(impl Bytes + ?Sized)) -> Option<ResetRegister> {
+    let flags = u32_at(fadt, 112)?;
+    if flags & (1 << 10) == 0 {
+        return None;
+    }
+    let (space, address, value) = (u8_at(fadt, 116)?, u64_at(fadt, 120)?, u8_at(fadt, 128)?);
+    if space != 1 || address == 0 {
+        return None;
+    }
+    Some(ResetRegister {
+        port: u16::try_from(address).ok()?,
+        value,
+    })
+}
+
 /// The PM timer from the FADT.
 pub fn fadt_pm_timer(fadt: &(impl Bytes + ?Sized)) -> Option<PmTimer> {
     let flags = u32_at(fadt, 112)?;
@@ -948,6 +977,20 @@ pub mod build {
         table(b"FACP", 6, &body)
     }
 
+    /// The FADT [`fadt`] builds, with RESET_REG_SUP and a reset register
+    /// in `space` at `address`, written with `value`.
+    pub fn fadt_with_reset(port: u32, space: u8, address: u64, value: u8) -> Vec<u8> {
+        let mut body = vec![0; 276 - 36];
+        body[76 - 36..80 - 36].copy_from_slice(&port.to_le_bytes());
+        body[91 - 36] = 4;
+        body[112 - 36..116 - 36].copy_from_slice(&(1_u32 << 10).to_le_bytes());
+        body[116 - 36] = space;
+        body[117 - 36] = 8;
+        body[120 - 36..128 - 36].copy_from_slice(&address.to_le_bytes());
+        body[128 - 36] = value;
+        table(b"FACP", 6, &body)
+    }
+
     pub fn tpm2(start_method: u32) -> Vec<u8> {
         let mut body = vec![0; 16];
         body[12..16].copy_from_slice(&start_method.to_le_bytes());
@@ -1005,6 +1048,35 @@ mod tests {
     use super::*;
     use crate::phys::fake::Memory;
     use proptest::prelude::*;
+
+    #[test]
+    fn the_fadt_gives_its_reset_register() {
+        let fadt = build::fadt_with_reset(0x608, 1, 0xCF9, 0x0F);
+        assert_eq!(
+            fadt_reset(&fadt[..]),
+            Some(ResetRegister {
+                port: 0xCF9,
+                value: 0x0F
+            })
+        );
+        // No RESET_REG_SUP, as build::fadt has it.
+        assert_eq!(fadt_reset(&build::fadt(0x608)[..]), None);
+        // In memory, or past the I/O space's 64 KiB: the legacy ways.
+        assert_eq!(
+            fadt_reset(&build::fadt_with_reset(0x608, 0, 0xFED0_0000, 1)[..]),
+            None
+        );
+        assert_eq!(
+            fadt_reset(&build::fadt_with_reset(0x608, 1, 0x1_0000, 1)[..]),
+            None
+        );
+        assert_eq!(
+            fadt_reset(&build::fadt_with_reset(0x608, 1, 0, 1)[..]),
+            None
+        );
+        // An ACPI 1.0 FADT, too short for the register.
+        assert_eq!(fadt_reset(&fadt[..116]), None);
+    }
 
     /// Tables as a list of byte vectors, as the files under
     /// /sys/firmware/acpi/tables are.

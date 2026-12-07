@@ -25,6 +25,15 @@
 //! The telemetry carries the node's boot nonce. The first block read sets
 //! it; a different one later means the node started again, and the event
 //! says so, since the host's session must start again with it.
+//!
+//! After each new nonce the boot record is read once, ahead of the next
+//! periodic read, and passed on as an event: which kernel that start runs.
+//! A restart the gateway asks for ([`Master::restart`]) goes out after any
+//! lease waiting, named by the nonce the gateway means, and its answer is
+//! an event: taken, refused (the node's nonce is another, so that start has
+//! already ended), or unanswered after [`RESTART_TRIES`] tries. Asking again
+//! is harmless because of the nonce: a node that took the first request
+//! and reset refuses the next, as another start's.
 
 use core::time::Duration;
 
@@ -34,7 +43,10 @@ use governor_modbus::rtu::line::{Format, Timing};
 use governor_modbus::rtu::{self, MAX_ADU};
 use governor_modbus::{ExceptionCode, Registers, Request, Response};
 
-use super::{LEASE, LEASE_LEN, TELEMETRY, TELEMETRY_LEN, Telemetry, UNIT, encode_lease, relayed};
+use super::{
+    BOOT, BOOT_LEN, BootRecord, LEASE, LEASE_LEN, RESTART, RESTART_LEN, TELEMETRY, TELEMETRY_LEN,
+    Telemetry, UNIT, encode_lease, encode_restart, relayed,
+};
 use crate::Odd;
 use crate::field::Action;
 
@@ -74,8 +86,27 @@ pub enum Fault {
     Protocol(governor_modbus::Error),
     /// An exception to a read of the telemetry.
     Exception(ExceptionCode),
-    /// A telemetry block the register map doesn't allow.
+    /// A telemetry block or boot record the register map doesn't allow.
     Odd(Odd),
+}
+
+/// How many times a restart request goes out before it counts as
+/// unanswered, while the node's nonce is still the one it names: a frame
+/// the line drops loses a request as easily as a lease.
+pub const RESTART_TRIES: u8 = 3;
+
+/// What came of a restart request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// The node answered: it resets once its reply has gone.
+    Taken,
+    /// It answered with this exception: exception 3 when the nonce isn't
+    /// its own.
+    Refused(ExceptionCode),
+    /// No answer in time, or none that made sense, to any of the tries. A
+    /// node that reset before its reply went out looks the same, so the
+    /// next telemetry's nonce says which.
+    Unanswered,
 }
 
 /// What the master has to tell the gateway.
@@ -108,6 +139,16 @@ pub enum Event {
         was: BootNonce,
         now: BootNonce,
     },
+    /// The boot record of the start with this nonce, read just now.
+    Boot {
+        nonce: BootNonce,
+        record: BootRecord,
+    },
+    /// What came of a restart request for the start with this nonce.
+    Restart {
+        nonce: BootNonce,
+        outcome: Restart,
+    },
     Fault(Fault),
 }
 
@@ -134,6 +175,14 @@ enum Sent {
         words: [u16; LEASE_LEN],
     },
     Read,
+    /// The boot record of the start with this nonce.
+    Boot(BootNonce),
+    Restart {
+        nonce: BootNonce,
+        /// Which try this is, from 1.
+        tries: u8,
+        words: [u16; RESTART_LEN],
+    },
 }
 
 impl Sent {
@@ -146,6 +195,14 @@ impl Sent {
             Self::Read => Request::ReadHoldingRegisters {
                 address: TELEMETRY,
                 quantity: TELEMETRY_LEN as u16,
+            },
+            Self::Boot(_) => Request::ReadHoldingRegisters {
+                address: BOOT,
+                quantity: BOOT_LEN as u16,
+            },
+            Self::Restart { words, .. } => Request::WriteMultipleRegisters {
+                address: RESTART,
+                values: Registers::Words(words),
             },
         }
     }
@@ -168,6 +225,10 @@ pub struct Master {
     confirm: Option<Confirm>,
     next_read: Instant,
     nonce: Option<BootNonce>,
+    /// A start whose boot record hasn't been read yet.
+    boot: Option<BootNonce>,
+    /// A restart to ask for, and the tries already made.
+    restart: Option<(BootNonce, u8)>,
     events: [Option<Event>; EVENTS],
     timeouts: u32,
     strays: u32,
@@ -188,6 +249,8 @@ impl Master {
             confirm: None,
             next_read: now,
             nonce: None,
+            boot: None,
+            restart: None,
             events: [None; EVENTS],
             timeouts: 0,
             strays: 0,
@@ -198,6 +261,27 @@ impl Master {
     /// of one still waiting, which the host has replaced.
     pub fn offer(&mut self, lease: &Lease, at: Instant) {
         self.queued = Some(Queued { lease: *lease, at });
+    }
+
+    /// A restart of the start with `nonce`, to ask the node for. It takes
+    /// the place of one not yet sent.
+    pub fn restart(&mut self, nonce: BootNonce) {
+        self.restart = Some((nonce, 0));
+    }
+
+    /// A restart request that got no answer, or none that made sense: asked
+    /// again while tries are left and the node's nonce is still the one it
+    /// names, and otherwise unanswered. A request the gateway has made
+    /// since keeps its place.
+    fn unanswered(&mut self, nonce: BootNonce, tries: u8) {
+        if tries < RESTART_TRIES && self.nonce == Some(nonce) {
+            self.restart = self.restart.or(Some((nonce, tries)));
+        } else {
+            self.push(Event::Restart {
+                nonce,
+                outcome: Restart::Unanswered,
+            });
+        }
     }
 
     /// The node's boot nonce, once the telemetry has been read.
@@ -242,8 +326,14 @@ impl Master {
             }
             self.pending = None;
             self.timeouts = self.timeouts.wrapping_add(1);
-            if let Sent::Lease { sequence, .. } = p.sent {
-                self.confirm = Some(Confirm::Unanswered(sequence));
+            match p.sent {
+                Sent::Lease { sequence, .. } => {
+                    self.confirm = Some(Confirm::Unanswered(sequence));
+                }
+                // Asked again ahead of the next periodic read.
+                Sent::Boot(nonce) => self.boot = self.boot.or(Some(nonce)),
+                Sent::Restart { nonce, tries, .. } => self.unanswered(nonce, tries),
+                Sent::Read => {}
             }
         }
         // A lease the telemetry must settle is settled before the next goes
@@ -262,6 +352,17 @@ impl Master {
             let sent = Sent::Lease {
                 sequence: lease.sequence,
                 words: encode_lease(&lease),
+            };
+            return self.send(sent, now, out);
+        }
+        if let Some(nonce) = self.boot.take() {
+            return self.send(Sent::Boot(nonce), now, out);
+        }
+        if let Some((nonce, tries)) = self.restart.take() {
+            let sent = Sent::Restart {
+                nonce,
+                tries: tries + 1,
+                words: encode_restart(nonce),
             };
             return self.send(sent, now, out);
         }
@@ -301,9 +402,13 @@ impl Master {
             Err(e) => {
                 self.push(Event::Fault(Fault::Protocol(e)));
                 // A lease whose answer made no sense is settled by the
-                // telemetry, as if it had none.
-                if let Sent::Lease { sequence, .. } = p.sent {
-                    self.confirm = Some(Confirm::Unanswered(sequence));
+                // telemetry, as if it had none; a restart is asked again.
+                match p.sent {
+                    Sent::Lease { sequence, .. } => {
+                        self.confirm = Some(Confirm::Unanswered(sequence));
+                    }
+                    Sent::Restart { nonce, tries, .. } => self.unanswered(nonce, tries),
+                    Sent::Read | Sent::Boot(_) => {}
                 }
                 return;
             }
@@ -329,8 +434,34 @@ impl Master {
                     Err(e) => self.push(Event::Fault(Fault::Protocol(e))),
                 }
             }
-            (Sent::Read, Response::Exception(e)) => {
+            (Sent::Read | Sent::Boot(_), Response::Exception(e)) => {
                 self.push(Event::Fault(Fault::Exception(e.code)));
+            }
+            (Sent::Boot(nonce), Response::ReadHoldingRegisters { values }) => {
+                let mut words = [0_u16; BOOT_LEN];
+                match values.copy_to(&mut words).map(BootRecord::decode) {
+                    // Only the record of the start it was asked for: a
+                    // node that started again since gets its own read once
+                    // its telemetry shows the new nonce.
+                    Ok(Ok((of, record))) if of == nonce && self.nonce == Some(nonce) => {
+                        self.push(Event::Boot { nonce, record });
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(odd)) => self.push(Event::Fault(Fault::Odd(odd))),
+                    Err(e) => self.push(Event::Fault(Fault::Protocol(e))),
+                }
+            }
+            (Sent::Restart { nonce, .. }, Response::WriteMultipleRegisters { .. }) => {
+                self.push(Event::Restart {
+                    nonce,
+                    outcome: Restart::Taken,
+                });
+            }
+            (Sent::Restart { nonce, .. }, Response::Exception(e)) => {
+                self.push(Event::Restart {
+                    nonce,
+                    outcome: Restart::Refused(e.code),
+                });
             }
             // answers() lets through only a response of the request's kind
             // or an exception.
@@ -344,9 +475,13 @@ impl Master {
             Err(odd) => return self.push(Event::Fault(Fault::Odd(odd))),
         };
         match self.nonce {
-            None => self.nonce = Some(t.boot_nonce),
+            None => {
+                self.nonce = Some(t.boot_nonce);
+                self.boot = Some(t.boot_nonce);
+            }
             Some(was) if was != t.boot_nonce => {
                 self.nonce = Some(t.boot_nonce);
+                self.boot = Some(t.boot_nonce);
                 // A lease waiting on this block was sent to the node that
                 // stopped; the new one has never seen it.
                 if let Some(Confirm::Unanswered(sequence) | Confirm::Refused(sequence)) =

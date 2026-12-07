@@ -26,6 +26,9 @@
 # starting from a fresh copy, as the box's flash keeps it; FILE is made from
 # the empty store the first time. scripts/signed-boot-check.sh uses it to
 # show that the security floor stays raised.
+# QEMU_REBOOT=1 lets a reset reboot the guest, as the box does, instead of
+# ending the run; scripts/node-restart-check.sh uses it to see the node
+# start again when the gateway asks.
 # A run still going after QEMU_TIMEOUT seconds (default 60) is stopped.
 # QEMU_TIMEOUT=0 waits forever, for poking around the firmware by hand.
 
@@ -151,9 +154,16 @@ qemu_args=(
     -drive "if=pflash,format=raw,unit=1,file=$vars"
     -display none
     -serial stdio
-    -no-reboot
     -device "isa-debug-exit,iobase=0xf4,iosize=0x04"
 )
+case "${QEMU_REBOOT:-}" in
+    "") qemu_args+=(-no-reboot) ;;
+    1) ;;
+    *)
+        echo "qemu-run: QEMU_REBOOT is 1 or unset, not ${QEMU_REBOOT}." >&2
+        exit 2
+        ;;
+esac
 
 # The boot medium. A disk: the directory as a FAT drive. Netboot: a virtio
 # NIC on QEMU's user network. restrict=on keeps the guest off the host's
@@ -182,7 +192,8 @@ fi
 #   37           the guest faulted (its line says how)    3
 #   0            the guest stopped without reporting:     2
 #                power-off, reset, or a triple fault
-#                (which -no-reboot turns into an exit)
+#                (which -no-reboot turns into an exit,
+#                unless QEMU_REBOOT=1)
 #   124          still running after QEMU_TIMEOUT         124
 timeout_s="${QEMU_TIMEOUT:-60}"
 status=0

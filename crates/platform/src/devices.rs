@@ -61,6 +61,8 @@ pub struct Devices {
     /// The firmware's watchdog, if it has a WDAT: the table, or why it
     /// can't be used.
     pub wdat: Option<Result<Wdat, wdat::Problem>>,
+    /// The FADT's reset register, if it has one in I/O space.
+    pub reset: Option<acpi::ResetRegister>,
 }
 
 impl Devices {
@@ -95,6 +97,7 @@ impl Devices {
         devices.ecam = acpi::ecam(tables);
         devices.tpm = acpi::find(tables, b"TPM2", |_| ()).is_some();
         devices.wdat = acpi::find(tables, b"WDAT", |wdat| Wdat::parse(wdat));
+        devices.reset = acpi::find(tables, b"FACP", |fadt| acpi::fadt_reset(fadt)).flatten();
         tables.dsdt(&mut |dsdt| comports::scan(dsdt, &mut devices.uarts));
         for i in 0..tables.count() {
             tables.with(i, &mut |table| {

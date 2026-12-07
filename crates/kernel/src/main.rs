@@ -246,7 +246,17 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
             .has(&cpuid::RDRAND)
             .then(|| unsafe { random::rdrand() })
             .flatten();
-        match node::start(&config[..length], random, &devices, &com_ports) {
+        // Which kernel this is, for the node link's boot block. The loader
+        // only writes the three sources the record knows.
+        let boot = governor_node::link::BootRecord {
+            source: governor_node::link::BootSource::from_code(handoff.boot_source)
+                .unwrap_or(governor_node::link::BootSource::BuiltIn),
+            fallback: handoff.fallback != 0,
+            version: handoff.kernel_version,
+            security_version: handoff.security_version,
+            floor: handoff.floor,
+        };
+        match node::start(&config[..length], random, boot, &devices, &com_ports) {
             Ok(started) => started,
             Err(problem) => panic!("the node can't start: {problem}"),
         }

@@ -75,7 +75,11 @@
 #      slots, the slot the try file names, a fallback past an altered slot
 #      to the other and then to the built-in kernel, the security floor
 #      raised by a confirmed slot and kept across boots, a medium with
-#      nothing at or above it refused, and the slots read over TFTP;
+#      nothing at or above it refused, and the slots read over TFTP; and
+#      the gateway's restart request (scripts/node-restart-check.sh): the
+#      node's boot record in the gateway's health file, a request for
+#      another start dropped as stale, and one for the node's own start
+#      taken, the node reset and booted again;
 #  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -482,6 +486,9 @@ scripts/watchdog-check.sh
 
 step "Signed kernels and their slots, under TCG"
 scripts/signed-boot-check.sh
+
+step "The gateway's restart request, under TCG"
+scripts/node-restart-check.sh
 
 step "Dependency policy"
 cargo deny check

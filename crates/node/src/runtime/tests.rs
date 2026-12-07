@@ -103,7 +103,7 @@ fn run(node: &mut Runtime, from: u64, to: u64) -> Vec<i32> {
 
 #[test]
 fn a_lease_over_com3_ramps_the_simulated_battery_and_a_lapse_ramps_it_to_0() {
-    let mut node = Runtime::new(&simulated(), NONCE, at(0)).unwrap();
+    let mut node = Runtime::new(&simulated(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     assert!(matches!(
         offer(&mut node, &lease(1, 2000, 3000), at(0)),
         Response::WriteMultipleRegisters { .. }
@@ -132,7 +132,7 @@ fn a_lease_over_com3_ramps_the_simulated_battery_and_a_lapse_ramps_it_to_0() {
 
 #[test]
 fn a_lease_turned_down_is_answered_with_exception_3_and_reported_in_the_telemetry() {
-    let mut node = Runtime::new(&simulated(), NONCE, at(0)).unwrap();
+    let mut node = Runtime::new(&simulated(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     let wrong = Lease {
         issuer: IssuerId(9),
         ..lease(1, 1000, 3000)
@@ -150,7 +150,7 @@ fn a_lease_turned_down_is_answered_with_exception_3_and_reported_in_the_telemetr
 
 #[test]
 fn frames_for_another_unit_get_no_reply_and_offer_nothing() {
-    let mut node = Runtime::new(&simulated(), NONCE, at(0)).unwrap();
+    let mut node = Runtime::new(&simulated(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     let words = link::encode_lease(&lease(1, 1000, 3000));
     let request = Request::WriteMultipleRegisters {
         address: link::LEASE,
@@ -162,7 +162,7 @@ fn frames_for_another_unit_get_no_reply_and_offer_nothing() {
 
 #[test]
 fn the_heartbeat_moves_once_a_control_step_and_only_then() {
-    let mut node = Runtime::new(&simulated(), NONCE, at(0)).unwrap();
+    let mut node = Runtime::new(&simulated(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     assert_eq!(node.beat(), 0);
     let mut out = [0; MAX_ADU];
     // Nothing else moves it: frames, telemetry, a field poll.
@@ -176,7 +176,7 @@ fn the_heartbeat_moves_once_a_control_step_and_only_then() {
 
 #[test]
 fn the_widest_step_gap_shows_a_stall_for_a_second_or_two_then_drops_it() {
-    let mut node = Runtime::new(&simulated(), NONCE, at(0)).unwrap();
+    let mut node = Runtime::new(&simulated(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     run(&mut node, 100, 900);
     assert_eq!(node.widest_step(), Duration::from_millis(100));
     // A 450 ms stall.
@@ -262,7 +262,7 @@ fn poll_until(node: &mut Runtime, plc: &mut Plc, from: u64, until: u64) {
 
 #[test]
 fn the_plc_is_written_the_beat_each_cycle_and_read_back_into_the_telemetry() {
-    let mut node = Runtime::new(&with_plc(), NONCE, at(0)).unwrap();
+    let mut node = Runtime::new(&with_plc(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     let mut plc = Plc {
         heartbeat: Vec::new(),
         status: [Trip::Running.code(), 1, 1, 1],
@@ -296,7 +296,7 @@ fn a_battery_on_a_field_bus_the_node_lacks_is_refused() {
         ..simulated()
     };
     assert_eq!(
-        Runtime::new(&config, NONCE, at(0)).err(),
+        Runtime::new(&config, NONCE, BootRecord::SIMULATED, at(0)).err(),
         Some(Unusable::NoFieldBus)
     );
 }

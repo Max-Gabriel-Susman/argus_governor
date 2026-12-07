@@ -18,6 +18,18 @@
 //! - **The telemetry**, holding 100 to 135, read with function code 03:
 //!   the boot nonce, where the lease stands, the output, the battery's and
 //!   the PLC's last readings, and the node's own timings and counts.
+//! - **The boot record**, holding 200 to 226, read with function code 03:
+//!   the boot nonce, then which kernel the loader booted, whether as a
+//!   fallback, its version and security version, and the security floor
+//!   (docs/signed-boot.md). It doesn't change until the node starts again,
+//!   and the nonce ties it to that start, so a record read across a
+//!   restart isn't taken for the start before it.
+//! - **The restart request**, holding 300 to 304, written whole with
+//!   function code 16: the boot nonce of the start it's meant for, then a
+//!   fixed word. The node answers and then resets the machine, but only if
+//!   the nonce is its own, so a request delayed or repeated past one
+//!   restart can't restart the next start; any other nonce or word is
+//!   answered with exception 3, and a part of the block with exception 2.
 //!
 //! The lease's duration counts from when the lease came off the wire at the
 //! node: the frame's last byte, not when the silence after it ended the
@@ -55,6 +67,23 @@ pub const TELEMETRY_LEN: usize = 36;
 /// The telemetry block's version, its first register. A gateway that finds
 /// another refuses the node rather than misread it.
 pub const VERSION: u16 = 1;
+
+/// The boot record's block.
+pub const BOOT: u16 = 200;
+pub const BOOT_LEN: usize = 27;
+
+/// The boot record block's version, its first register.
+pub const BOOT_VERSION: u16 = 1;
+
+/// The restart request's block: the boot nonce, high word first, then
+/// [`RESTART_WORD`].
+pub const RESTART: u16 = 300;
+pub const RESTART_LEN: usize = 5;
+
+/// The restart request's last register, "RS" in ASCII: a write of the
+/// block with anything else there is refused, so a stray write of the
+/// right length isn't a restart.
+pub const RESTART_WORD: u16 = 0x5253;
 
 /// Two registers, high word first, as every 32-bit value on the link is.
 fn split(value: u32) -> [u16; 2] {
@@ -181,6 +210,182 @@ pub struct Telemetry {
     /// CRC), since the node started, counted modulo 65536.
     pub link_dropped: u16,
     pub field_dropped: u16,
+}
+
+/// Where the kernel the node runs came from, as the loader's handoff says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootSource {
+    /// The kernel built into the loader.
+    BuiltIn,
+    SlotA,
+    SlotB,
+}
+
+impl BootSource {
+    /// From the handoff's code, the one the boot block carries too: 0, 1
+    /// or 2.
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::BuiltIn),
+            1 => Some(Self::SlotA),
+            2 => Some(Self::SlotB),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> u16 {
+        match self {
+            Self::BuiltIn => 0,
+            Self::SlotA => 1,
+            Self::SlotB => 2,
+        }
+    }
+
+    /// The slot's name as the boot medium spells it, or None for the
+    /// built-in kernel.
+    pub fn slot(self) -> Option<&'static str> {
+        match self {
+            Self::BuiltIn => None,
+            Self::SlotA => Some("a"),
+            Self::SlotB => Some("b"),
+        }
+    }
+}
+
+impl core::fmt::Display for BootSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.slot() {
+            Some(name) => write!(f, "slot {name}"),
+            None => f.write_str("the built-in kernel"),
+        }
+    }
+}
+
+/// The boot record: which kernel this start runs (docs/signed-boot.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootRecord {
+    pub source: BootSource,
+    /// Not the first kernel the loader tried.
+    pub fallback: bool,
+    /// Its version as signed, padded with zero bytes.
+    pub version: [u8; 32],
+    pub security_version: u32,
+    /// The security floor after this boot.
+    pub floor: u32,
+}
+
+impl BootRecord {
+    /// The record of a node with no loader in front of it: the one inside
+    /// the gateway, and the tests'. Built in, version "simulated", at
+    /// security version 0 with no floor.
+    pub const SIMULATED: Self = {
+        let mut version = [0; 32];
+        let text = b"simulated";
+        let mut i = 0;
+        while i < text.len() {
+            version[i] = text[i];
+            i += 1;
+        }
+        Self {
+            source: BootSource::BuiltIn,
+            fallback: false,
+            version,
+            security_version: 0,
+            floor: 0,
+        }
+    };
+
+    /// The version as text: up to the first zero byte, and empty if that
+    /// isn't UTF-8.
+    pub fn version(&self) -> &str {
+        let end = self.version.iter().position(|&b| b == 0).unwrap_or(32);
+        core::str::from_utf8(&self.version[..end]).unwrap_or("")
+    }
+
+    /// The block's registers, from holding 200, for the start with
+    /// `nonce`: the block's version, the nonce, the source, the fallback
+    /// flag, the security version and the floor, then the kernel's version
+    /// in 32 bytes, two to a register, the first in the high byte.
+    pub fn encode(&self, nonce: BootNonce) -> [u16; BOOT_LEN] {
+        let mut w = [0; BOOT_LEN];
+        let n = nonce.0;
+        w[0] = BOOT_VERSION;
+        w[1..5].copy_from_slice(&[
+            (n >> 48) as u16,
+            (n >> 32) as u16,
+            (n >> 16) as u16,
+            n as u16,
+        ]);
+        w[5] = self.source.code();
+        w[6] = u16::from(self.fallback);
+        w[7..9].copy_from_slice(&split(self.security_version));
+        w[9..11].copy_from_slice(&split(self.floor));
+        for (word, pair) in w[11..].iter_mut().zip(self.version.as_chunks::<2>().0) {
+            *word = u16::from_be_bytes(*pair);
+        }
+        w
+    }
+
+    /// The start's nonce and the record the block's registers carry,
+    /// refusing what the block can't mean with the register that holds it.
+    pub fn decode(w: &[u16]) -> Result<(BootNonce, Self), Odd> {
+        let odd = |offset: usize, value: u16| Odd {
+            address: BOOT + offset as u16,
+            value,
+        };
+        if w.len() != BOOT_LEN {
+            return Err(odd(0, w.len() as u16));
+        }
+        if w[0] != BOOT_VERSION {
+            return Err(odd(0, w[0]));
+        }
+        let nonce = w[1..5]
+            .iter()
+            .fold(0_u64, |acc, &x| acc << 16 | u64::from(x));
+        let source = BootSource::from_code(u32::from(w[5])).ok_or(odd(5, w[5]))?;
+        let fallback = match w[6] {
+            0 => false,
+            1 => true,
+            other => return Err(odd(6, other)),
+        };
+        let mut version = [0; 32];
+        for (pair, word) in version.as_chunks_mut::<2>().0.iter_mut().zip(&w[11..]) {
+            *pair = word.to_be_bytes();
+        }
+        let record = Self {
+            source,
+            fallback,
+            version,
+            security_version: join(w[7], w[8]),
+            floor: join(w[9], w[10]),
+        };
+        Ok((BootNonce(nonce), record))
+    }
+}
+
+/// The restart request's registers, for the start with `nonce`.
+pub fn encode_restart(nonce: BootNonce) -> [u16; RESTART_LEN] {
+    let n = nonce.0;
+    [
+        (n >> 48) as u16,
+        (n >> 32) as u16,
+        (n >> 16) as u16,
+        n as u16,
+        RESTART_WORD,
+    ]
+}
+
+/// The nonce a restart request names, or None if its last word isn't
+/// [`RESTART_WORD`] or there aren't exactly five registers.
+pub fn decode_restart(words: &[u16]) -> Option<BootNonce> {
+    let &[n0, n1, n2, n3, RESTART_WORD] = words else {
+        return None;
+    };
+    Some(BootNonce(
+        [n0, n1, n2, n3]
+            .iter()
+            .fold(0_u64, |acc, &w| acc << 16 | u64::from(w)),
+    ))
 }
 
 /// Milliwatts as whole watts, halves away from zero, held to an i32.
@@ -348,6 +553,11 @@ pub trait Node {
     fn offer(&mut self, lease: &Lease, at: Instant) -> Result<Instant, Rejected>;
     /// The telemetry block as it stands at `now`.
     fn telemetry(&self, now: Instant) -> Telemetry;
+    /// The boot record.
+    fn boot(&self) -> BootRecord;
+    /// A restart request for the start with `nonce`: true if that is this
+    /// start, and the node will reset once the reply has gone.
+    fn restart(&mut self, nonce: BootNonce) -> bool;
 }
 
 /// The node's side of the link: requests in, replies out, with no I/O.
@@ -379,13 +589,29 @@ impl Slave {
         }
         let exception =
             |function: u8, code: ExceptionCode| Response::Exception(Exception { function, code });
-        let telemetry;
+        let words: [u16; TELEMETRY_LEN];
         let response = match Request::decode(pdu) {
             Err(e) => {
                 // Nothing to answer a frame so broken there's no function
                 // code (an empty PDU).
                 let &function = pdu.first()?;
                 exception(function & 0x7F, e.exception()?)
+            }
+            Ok(Request::WriteMultipleRegisters { address, values })
+                if address == RESTART && values.len() == RESTART_LEN =>
+            {
+                let mut words = [0; RESTART_LEN];
+                values.copy_to(&mut words).ok()?;
+                match decode_restart(&words) {
+                    Some(nonce) if node.restart(nonce) => Response::WriteMultipleRegisters {
+                        address,
+                        quantity: RESTART_LEN as u16,
+                    },
+                    _ => exception(
+                        governor_modbus::WRITE_MULTIPLE_REGISTERS,
+                        ExceptionCode::IllegalDataValue,
+                    ),
+                }
             }
             Ok(Request::WriteMultipleRegisters { address, values }) => {
                 if address != LEASE || values.len() != LEASE_LEN {
@@ -410,19 +636,34 @@ impl Slave {
                 }
             }
             Ok(Request::ReadHoldingRegisters { address, quantity }) => {
-                let start = usize::from(address).checked_sub(usize::from(TELEMETRY));
-                match start.map(|start| (start, start + usize::from(quantity))) {
-                    Some((start, end)) if end <= TELEMETRY_LEN => {
-                        telemetry = node.telemetry(at).encode();
-                        Response::ReadHoldingRegisters {
-                            values: Registers::Words(&telemetry[start..end]),
-                        }
+                // The block the read starts in, and where in it; a read
+                // stays inside one block.
+                let (start, len) = if address >= BOOT {
+                    (usize::from(address - BOOT), BOOT_LEN)
+                } else if address >= TELEMETRY {
+                    (usize::from(address - TELEMETRY), TELEMETRY_LEN)
+                } else {
+                    (usize::MAX, 0)
+                };
+                let end = start.saturating_add(usize::from(quantity));
+                if end <= len {
+                    let mut all = [0; TELEMETRY_LEN];
+                    if len == BOOT_LEN {
+                        let nonce = node.telemetry(at).boot_nonce;
+                        all[..BOOT_LEN].copy_from_slice(&node.boot().encode(nonce));
+                    } else {
+                        all = node.telemetry(at).encode();
                     }
-                    // Below the block, or past its end.
-                    _ => exception(
+                    words = all;
+                    Response::ReadHoldingRegisters {
+                        values: Registers::Words(&words[start..end]),
+                    }
+                } else {
+                    // Below the blocks, between them, or past one's end.
+                    exception(
                         governor_modbus::READ_HOLDING_REGISTERS,
                         ExceptionCode::IllegalDataAddress,
-                    ),
+                    )
                 }
             }
             // Nothing on the node is written one register at a time.

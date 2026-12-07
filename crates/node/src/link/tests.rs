@@ -176,6 +176,20 @@ fn a_telemetry_block_that_cant_mean_anything_is_refused() {
 struct Bench {
     controller: Controller,
     offers: Vec<(Lease, Instant)>,
+    restarts: Vec<BootNonce>,
+}
+
+/// The boot record the bench serves: slot b, a fallback.
+fn record() -> BootRecord {
+    let mut version = [0; 32];
+    version[..10].copy_from_slice(b"0.2.0-rc.1");
+    BootRecord {
+        source: BootSource::SlotB,
+        fallback: true,
+        version,
+        security_version: 0x0001_0002,
+        floor: 7,
+    }
 }
 
 impl Bench {
@@ -198,6 +212,7 @@ impl Bench {
         Self {
             controller: Controller::new(leases, limits, NONCE, Instant::ZERO),
             offers: Vec::new(),
+            restarts: Vec::new(),
         }
     }
 }
@@ -215,6 +230,15 @@ impl Node for Bench {
             last_sequence: self.controller.last_lease_sequence(),
             ..telemetry()
         }
+    }
+
+    fn boot(&self) -> BootRecord {
+        record()
+    }
+
+    fn restart(&mut self, nonce: BootNonce) -> bool {
+        self.restarts.push(nonce);
+        nonce == self.controller.boot_nonce()
     }
 }
 
@@ -384,6 +408,131 @@ fn the_telemetry_block_is_read_whole_or_in_part_and_nothing_else() {
             "{quantity} from {address}"
         );
     }
+}
+
+#[test]
+fn the_boot_record_goes_in_27_registers_and_reads_back() {
+    let words = record().encode(NONCE);
+    assert_eq!(
+        &words[..11],
+        &[
+            1, 0x0012, 0x3456, 0x789A, 0xBCDE, 2, 1, 0x0001, 0x0002, 0, 7
+        ]
+    );
+    // "0.2.0-rc.1", two bytes to a register, the first in the high byte.
+    assert_eq!(&words[11..17], &[0x302E, 0x322E, 0x302D, 0x7263, 0x2E31, 0]);
+    assert_eq!(BootRecord::decode(&words), Ok((NONCE, record())));
+    assert_eq!(record().version(), "0.2.0-rc.1");
+    assert_eq!(BootRecord::SIMULATED.version(), "simulated");
+    assert_eq!(
+        BootRecord::decode(&BootRecord::SIMULATED.encode(BootNonce(9))),
+        Ok((BootNonce(9), BootRecord::SIMULATED))
+    );
+}
+
+#[test]
+fn a_boot_record_that_cant_mean_anything_is_refused() {
+    let words = record().encode(NONCE);
+    let with = |at: usize, value: u16| {
+        let mut w = words;
+        w[at] = value;
+        BootRecord::decode(&w)
+    };
+    let odd = |offset: u16, value: u16| {
+        Err(Odd {
+            address: BOOT + offset,
+            value,
+        })
+    };
+    assert_eq!(with(0, 2), odd(0, 2), "another version");
+    assert_eq!(with(5, 3), odd(5, 3), "a source past slot b");
+    assert_eq!(with(6, 2), odd(6, 2), "a fallback flag past 1");
+    assert_eq!(BootRecord::decode(&words[..26]), odd(0, 26));
+    // A version that isn't UTF-8 still decodes, as no version.
+    let mut bad = record();
+    bad.version[0] = 0xFF;
+    assert_eq!(
+        BootRecord::decode(&bad.encode(NONCE)).unwrap().1.version(),
+        ""
+    );
+}
+
+#[test]
+fn the_boot_record_is_read_whole_or_in_part_and_nothing_past_it() {
+    let mut bench = Bench::new();
+    let read = |address, quantity| Request::ReadHoldingRegisters { address, quantity };
+    let reply = ask(&mut bench, UNIT, &read(BOOT, 27), Instant::ZERO).unwrap();
+    let Response::ReadHoldingRegisters { values } = Response::decode(&reply).unwrap() else {
+        panic!("a read");
+    };
+    let mut words = [0; BOOT_LEN];
+    values.copy_to(&mut words).unwrap();
+    assert_eq!(BootRecord::decode(&words), Ok((NONCE, record())));
+    // The source alone.
+    let reply = ask(&mut bench, UNIT, &read(205, 1), Instant::ZERO).unwrap();
+    assert_eq!(&reply, &[3, 2, 0, 2]);
+    // Between the blocks, across the end of either, and the restart block.
+    for (address, quantity) in [(136, 64), (199, 1), (199, 2), (226, 2), (227, 1), (300, 5)] {
+        let reply = ask(&mut bench, UNIT, &read(address, quantity), Instant::ZERO).unwrap();
+        assert_eq!(
+            exception_of(&reply),
+            Some(ExceptionCode::IllegalDataAddress),
+            "{quantity} from {address}"
+        );
+    }
+}
+
+#[test]
+fn a_restart_is_taken_only_for_this_start_and_only_written_whole() {
+    let mut bench = Bench::new();
+    let write = |words: &[u16; RESTART_LEN]| {
+        let mut buf = [0; 32];
+        let n = Request::WriteMultipleRegisters {
+            address: RESTART,
+            values: Registers::Words(words),
+        }
+        .encode(&mut buf)
+        .unwrap();
+        buf[..n].to_vec()
+    };
+    let mut out = [0; MAX_ADU];
+    let mut through = |bench: &mut Bench, pdu: &[u8]| {
+        let n = Slave::new(UNIT).handle(bench, UNIT, pdu, Instant::ZERO, &mut out)?;
+        let (_, reply) = rtu::split(&out[..n]).unwrap();
+        Some(reply.to_vec())
+    };
+    // Another start's nonce: exception 3, and the node was asked.
+    let other = encode_restart(BootNonce(NONCE.0 + 1));
+    let reply = through(&mut bench, &write(&other)).unwrap();
+    assert_eq!(exception_of(&reply), Some(ExceptionCode::IllegalDataValue));
+    // The right nonce with another last word: refused before the node is
+    // asked.
+    let mut wrong = encode_restart(NONCE);
+    wrong[4] = 0x5254;
+    let reply = through(&mut bench, &write(&wrong)).unwrap();
+    assert_eq!(exception_of(&reply), Some(ExceptionCode::IllegalDataValue));
+    assert_eq!(bench.restarts, [BootNonce(NONCE.0 + 1)]);
+    // Part of the block: exception 2, and nothing asked.
+    let words = encode_restart(NONCE);
+    let mut buf = [0; 32];
+    let n = Request::WriteMultipleRegisters {
+        address: RESTART,
+        values: Registers::Words(&words[..4]),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let reply = through(&mut bench, &buf[..n]).unwrap();
+    assert_eq!(
+        exception_of(&reply),
+        Some(ExceptionCode::IllegalDataAddress)
+    );
+    assert_eq!(bench.restarts.len(), 1);
+    // This start's: answered as a write.
+    let reply = through(&mut bench, &write(&words)).unwrap();
+    assert_eq!(&reply, &[16, 0x01, 0x2C, 0, 5]);
+    assert_eq!(bench.restarts, [BootNonce(NONCE.0 + 1), NONCE]);
+    assert_eq!(decode_restart(&words), Some(NONCE));
+    assert!(bench.offers.is_empty());
 }
 
 #[test]
@@ -601,5 +750,34 @@ proptest! {
         if let Some(n) = reply {
             prop_assert!(rtu::split(&out[..n]).is_ok());
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn any_boot_record_reads_back_as_it_was_written(
+        source in prop_oneof![Just(BootSource::BuiltIn), Just(BootSource::SlotA), Just(BootSource::SlotB)],
+        fallback in any::<bool>(),
+        version in any::<[u8; 32]>(),
+        security_version in any::<u32>(),
+        floor in any::<u32>(),
+        nonce in any::<u64>(),
+    ) {
+        let r = BootRecord { source, fallback, version, security_version, floor };
+        prop_assert_eq!(BootRecord::decode(&r.encode(BootNonce(nonce))), Ok((BootNonce(nonce), r)));
+    }
+
+    /// A restart request is only ever the five registers that name a
+    /// nonce and end in the fixed word.
+    #[test]
+    fn only_the_fixed_word_makes_a_restart_request(
+        words in prop::collection::vec(any::<u16>(), 0..8),
+        nonce in any::<u64>(),
+    ) {
+        prop_assert_eq!(decode_restart(&encode_restart(BootNonce(nonce))), Some(BootNonce(nonce)));
+        let decoded = decode_restart(&words);
+        prop_assert_eq!(decoded.is_some(), words.len() == 5 && words[4] == RESTART_WORD);
     }
 }

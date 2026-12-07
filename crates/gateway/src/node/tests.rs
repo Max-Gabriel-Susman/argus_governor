@@ -61,11 +61,13 @@ async fn the_node_inside_the_gateway_takes_a_lease_through_its_own_slave_and_let
     let port = open(&Wire::Internal, Some(node), clock.now()).unwrap();
     let (leases, from_gateway) = mpsc::channel(4);
     let (to_gateway, mut events) = mpsc::channel(16);
+    let (_restarts, restarts_rx) = mpsc::channel(4);
     tokio::spawn(run(
         port,
         config(&Wire::Internal),
         clock,
         from_gateway,
+        restarts_rx,
         to_gateway,
     ));
     let first = until(&mut events, |e| telemetry(e).is_some()).await;
@@ -78,7 +80,11 @@ async fn the_node_inside_the_gateway_takes_a_lease_through_its_own_slave_and_let
         .await
         .unwrap();
     assert_eq!(
-        until(&mut events, |e| !matches!(e, Event::Telemetry(_))).await,
+        until(&mut events, |e| !matches!(
+            e,
+            Event::Telemetry(_) | Event::Boot { .. }
+        ))
+        .await,
         Event::Accepted { sequence: 1 }
     );
     // The same sequence again is stale, and the reason comes back.
@@ -90,7 +96,11 @@ async fn the_node_inside_the_gateway_takes_a_lease_through_its_own_slave_and_let
         .await
         .unwrap();
     assert_eq!(
-        until(&mut events, |e| !matches!(e, Event::Telemetry(_))).await,
+        until(&mut events, |e| !matches!(
+            e,
+            Event::Telemetry(_) | Event::Boot { .. }
+        ))
+        .await,
         Event::Refused {
             sequence: 1,
             why: Some(Rejected::StaleSequence)
@@ -114,6 +124,57 @@ async fn the_node_inside_the_gateway_takes_a_lease_through_its_own_slave_and_let
         t.lease
     );
     assert_eq!(t.output_w, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_node_inside_the_gateway_says_how_it_started_and_takes_only_its_own_restart() {
+    let clock = Clock::tokio();
+    let node = internal(NONCE, clock.now());
+    tokio::spawn(step(node.clone(), clock, site::PERIOD));
+    let port = open(&Wire::Internal, Some(node.clone()), clock.now()).unwrap();
+    let (_leases, from_gateway) = mpsc::channel(4);
+    let (to_gateway, mut events) = mpsc::channel(16);
+    let (restarts, restarts_rx) = mpsc::channel(4);
+    tokio::spawn(run(
+        port,
+        config(&Wire::Internal),
+        clock,
+        from_gateway,
+        restarts_rx,
+        to_gateway,
+    ));
+    // The simulated node's record, under the nonce it was started with.
+    assert_eq!(
+        until(&mut events, |e| matches!(e, Event::Boot { .. })).await,
+        Event::Boot {
+            nonce: NONCE,
+            record: BootRecord::SIMULATED
+        }
+    );
+    // A request for another start of the node is refused, and nothing is
+    // asked of the runtime.
+    let other = BootNonce(NONCE.0 + 1);
+    restarts.send(other).await.unwrap();
+    assert_eq!(
+        until(&mut events, |e| matches!(e, Event::Restart { .. })).await,
+        Event::Restart {
+            nonce: other,
+            outcome: governor_node::link::master::Restart::Refused(
+                governor_modbus::ExceptionCode::IllegalDataValue
+            )
+        }
+    );
+    assert!(!node.lock().unwrap().restart_requested());
+    // Its own nonce is taken.
+    restarts.send(NONCE).await.unwrap();
+    assert_eq!(
+        until(&mut events, |e| matches!(e, Event::Restart { .. })).await,
+        Event::Restart {
+            nonce: NONCE,
+            outcome: governor_node::link::master::Restart::Taken
+        }
+    );
+    assert!(node.lock().unwrap().restart_requested());
 }
 
 /// A node on the far end of a TCP stream, as QEMU's COM3 hands it over:
@@ -163,7 +224,15 @@ async fn a_node_over_tcp_answers_and_the_link_connects_again_after_a_drop() {
     let port = open(&wire, None, clock.now()).unwrap();
     let (leases, from_gateway) = mpsc::channel(4);
     let (to_gateway, mut events) = mpsc::channel(16);
-    tokio::spawn(run(port, config(&wire), clock, from_gateway, to_gateway));
+    let (_restarts, restarts_rx) = mpsc::channel(4);
+    tokio::spawn(run(
+        port,
+        config(&wire),
+        clock,
+        from_gateway,
+        restarts_rx,
+        to_gateway,
+    ));
     // The first connection takes one lease and then drops.
     let one = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -189,7 +258,9 @@ async fn a_node_over_tcp_answers_and_the_link_connects_again_after_a_drop() {
         .unwrap();
     let got = tokio::time::timeout(
         Duration::from_secs(5),
-        until(&mut events, |e| !matches!(e, Event::Telemetry(_))),
+        until(&mut events, |e| {
+            !matches!(e, Event::Telemetry(_) | Event::Boot { .. })
+        }),
     )
     .await
     .unwrap();
@@ -325,7 +396,15 @@ async fn a_node_on_a_serial_port_answers_and_takes_a_lease() {
     });
     let (leases, from_gateway) = mpsc::channel(4);
     let (to_gateway, mut events) = mpsc::channel(16);
-    tokio::spawn(run(port, config(&wire), clock, from_gateway, to_gateway));
+    let (_restarts, restarts_rx) = mpsc::channel(4);
+    tokio::spawn(run(
+        port,
+        config(&wire),
+        clock,
+        from_gateway,
+        restarts_rx,
+        to_gateway,
+    ));
     let first = tokio::time::timeout(
         Duration::from_secs(5),
         until(&mut events, |e| telemetry(e).is_some()),
@@ -342,7 +421,9 @@ async fn a_node_on_a_serial_port_answers_and_takes_a_lease() {
         .unwrap();
     let got = tokio::time::timeout(
         Duration::from_secs(5),
-        until(&mut events, |e| !matches!(e, Event::Telemetry(_))),
+        until(&mut events, |e| {
+            !matches!(e, Event::Telemetry(_) | Event::Boot { .. })
+        }),
     )
     .await
     .unwrap();

@@ -32,6 +32,7 @@ pub mod pic;
 pub mod port;
 pub mod qemu;
 pub mod random;
+pub mod reset;
 pub mod serial;
 pub mod superio;
 pub mod wdat;

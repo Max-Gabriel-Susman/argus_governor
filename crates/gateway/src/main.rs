@@ -12,7 +12,7 @@
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
 //!         [--site NAME] [--store PATH] [--capacity SAMPLES]
 //!         [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
-//!         [--node-parity E|O|N] [--health PATH]
+//!         [--node-parity E|O|N] [--health PATH] [--node-restart PATH]
 //!     cargo run -p governor_gateway -- --store-layouts
 //!
 //! Under systemd (deploy/governor-gateway.service) it speaks the notify
@@ -38,8 +38,8 @@ use governor_core::lease::{BootNonce, Lease, LeaseStatus};
 use governor_core::outbox::Storage;
 use governor_core::time::Instant;
 use governor_modbus::rtu::line::{Format, Parity};
-use governor_node::link::master::Event;
-use governor_node::link::{self as node_link, Telemetry as NodeTelemetry};
+use governor_node::link::master::{Event, Restart};
+use governor_node::link::{self as node_link, BootRecord, Telemetry as NodeTelemetry};
 use governor_sparkplug::session::{Config as SessionConfig, Session};
 use governor_sparkplug::topic::Id;
 use governor_uplink::{PlcState, Sample};
@@ -74,6 +74,7 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
                         [--capacity SAMPLES]
                         [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
                         [--node-parity E|O|N] [--health PATH]
+                        [--node-restart PATH]
        governor_gateway --store-layouts
   --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
               (the default), or json, JSON lines over TCP to the host
@@ -101,7 +102,15 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
               with one stop bit, or N with two, as Modbus RTU has it
   --health    a file to rewrite every second with the gateway's health, for
               the updater: its process ID, the time, whether the link is
-              streaming and when records were last acknowledged
+              streaming, when records were last acknowledged, and what the
+              node said of its start: its boot nonce, the kernel it runs and
+              how old its telemetry is
+  --node-restart
+              a file the updater writes with the node's boot nonce, 16 hex
+              digits, to have the node start again; the gateway takes it
+              (removes it) within a second, and asks the node only if the
+              nonce is the node's current one, so a request made before a
+              restart can't cause a second
   --store-layouts
               prints the telemetry store layouts this build reads and the one
               it writes, as JSON, and exits (the bundle's bundle.json says the
@@ -115,6 +124,7 @@ struct Options {
     capacity: usize,
     node: Wire,
     health: Option<PathBuf>,
+    node_restart: Option<PathBuf>,
 }
 
 /// Which way the site reaches the primary host.
@@ -241,13 +251,19 @@ async fn main() -> ExitCode {
     info!(node = %options.node, "relaying leases to the node");
     let (to_node, node_leases) = mpsc::channel(16);
     let (node_tx, mut node_rx) = mpsc::channel(16);
+    let (restart_tx, node_restarts) = mpsc::channel(4);
     tokio::spawn(node::run(
         port,
         node::config(&options.node),
         clock,
         node_leases,
+        node_restarts,
         node_tx,
     ));
+    // What the node last said of its start, and what became of the last
+    // restart asked of it: both for the health file.
+    let mut node_boot: Option<(BootNonce, BootRecord)> = None;
+    let mut last_restart: Option<service::RestartRecord> = None;
 
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -274,6 +290,10 @@ async fn main() -> ExitCode {
         tokio::select! {
             event = node_rx.recv() => match event {
                 Some((Event::Telemetry(t), at)) => break (t, at),
+                Some((Event::Boot { nonce, record }, _)) => {
+                    info!(nonce = nonce.0, source = %record.source, fallback = record.fallback, version = %record.version(), "the node's start");
+                    node_boot = Some((nonce, record));
+                }
                 Some((event, _)) => warn!(?event, "the node, before its first telemetry"),
                 None => {
                     eprintln!("governor_gateway: the node's link stopped");
@@ -466,6 +486,30 @@ async fn main() -> ExitCode {
                         }
                         return ExitCode::FAILURE;
                     }
+                    Event::Boot { nonce, record } => {
+                        info!(nonce = nonce.0, source = %record.source, fallback = record.fallback, version = %record.version(), "the node's start");
+                        node_boot = Some((nonce, record));
+                    }
+                    Event::Restart { nonce, outcome } => {
+                        let outcome = match outcome {
+                            Restart::Taken => {
+                                info!(nonce = nonce.0, "the node took the restart request");
+                                "taken"
+                            }
+                            Restart::Refused(code) => {
+                                warn!(nonce = nonce.0, ?code, "the node refused the restart request");
+                                "refused"
+                            }
+                            Restart::Unanswered => {
+                                warn!(nonce = nonce.0, "the node didn't answer the restart request");
+                                "unanswered"
+                            }
+                        };
+                        last_restart = Some(service::RestartRecord {
+                            boot_nonce: service::nonce_text(nonce),
+                            outcome,
+                        });
+                    }
                     Event::Fault(fault) => warn!(?fault, "the node's reply"),
                 }
             }
@@ -474,12 +518,46 @@ async fn main() -> ExitCode {
                 // Both from the control loop, so a loop that has stopped
                 // stops them too.
                 let _ = notify.send("WATCHDOG=1");
+                let current = reporter.node.map(|(t, _)| t.boot_nonce);
+                if let Some(path) = &options.node_restart {
+                    match service::take_restart(path) {
+                        None => {}
+                        Some(Err(e)) => warn!(path = %path.display(), "a restart request the gateway can't read: {e}"),
+                        Some(Ok(nonce)) if Some(nonce) == current => {
+                            info!(nonce = nonce.0, "asking the node to start again");
+                            let outcome = match restart_tx.try_send(nonce) {
+                                Ok(()) => "sent",
+                                Err(_) => "unanswered",
+                            };
+                            last_restart = Some(service::RestartRecord {
+                                boot_nonce: service::nonce_text(nonce),
+                                outcome,
+                            });
+                        }
+                        Some(Ok(nonce)) => {
+                            warn!(nonce = nonce.0, now = current.map(|n| n.0), "a restart request for another start of the node: ignored");
+                            last_restart = Some(service::RestartRecord {
+                                boot_nonce: service::nonce_text(nonce),
+                                outcome: "stale",
+                            });
+                        }
+                    }
+                }
                 if let Some(path) = &options.health {
                     let status = *link_status.borrow();
                     let time_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |since| since.as_millis() as u64);
-                    if let Err(e) = service::HealthFile::now(status, time_ms).write(path) {
+                    let node = reporter.node.map(|(t, at)| service::NodeHealth {
+                        boot_nonce: service::nonce_text(t.boot_nonce),
+                        boot: node_boot
+                            .as_ref()
+                            .filter(|(nonce, _)| *nonce == t.boot_nonce)
+                            .map(|(_, record)| service::NodeBoot::of(record)),
+                        telemetry_age_ms: clock.now().saturating_duration_since(at).as_millis() as u64,
+                        restart: last_restart.clone(),
+                    });
+                    if let Err(e) = service::HealthFile::now(status, time_ms, node).write(path) {
                         warn!(path = %path.display(), "can't write the health file: {e}");
                     }
                 }
@@ -689,6 +767,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         capacity: CAPACITY,
         node: Wire::Internal,
         health: None,
+        node_restart: None,
     };
     let mut node_baud = None;
     let mut node_parity = None;
@@ -758,6 +837,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
                 ));
             }
             "--health" => options.health = Some(PathBuf::from(value()?)),
+            "--node-restart" => options.node_restart = Some(PathBuf::from(value()?)),
             "--store-layouts" => {
                 // Asked of a build, by the tool that packs it: nothing else runs.
                 println!(

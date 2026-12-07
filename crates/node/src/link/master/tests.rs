@@ -30,7 +30,7 @@ fn node(now: Instant) -> Runtime {
         field: None,
         battery: Wired::Simulated,
     };
-    Runtime::new(&wired, NONCE, now).unwrap()
+    Runtime::new(&wired, NONCE, BootRecord::SIMULATED, now).unwrap()
 }
 
 fn lease(sequence: u32, watts: i32, duration_ms: u64) -> Lease {
@@ -94,9 +94,18 @@ fn it_reads_the_telemetry_at_once_and_then_once_a_period() {
     assert_eq!(t.boot_nonce, NONCE);
     assert_eq!(t.lease, LeaseStatus::NeverHeld);
     assert_eq!(master.boot_nonce(), Some(NONCE));
-    assert_eq!(next(&mut master, at(10)), Err(at(200)));
+    // That start's boot record, once, before the next periodic read.
+    assert_eq!(
+        exchange(&mut master, &mut node, at(10)),
+        [Event::Boot {
+            nonce: NONCE,
+            record: BootRecord::SIMULATED
+        }]
+    );
+    assert_eq!(next(&mut master, at(20)), Err(at(200)));
     assert_eq!(next(&mut master, at(199)), Err(at(200)));
     assert!(telemetry(&exchange(&mut master, &mut node, at(200))).is_some());
+    assert_eq!(next(&mut master, at(210)), Err(at(400)));
 }
 
 #[test]
@@ -275,12 +284,13 @@ fn a_new_boot_nonce_says_the_node_started_again() {
     let mut first = node(at(0));
     let mut master = Master::new(config(), at(0));
     exchange(&mut master, &mut first, at(0));
+    exchange(&mut master, &mut first, at(10));
     let wired = NodeConfig {
         link: Serial::rtu(19_200),
         field: None,
         battery: Wired::Simulated,
     };
-    let mut second = Runtime::new(&wired, BootNonce(99), at(150)).unwrap();
+    let mut second = Runtime::new(&wired, BootNonce(99), BootRecord::SIMULATED, at(150)).unwrap();
     assert_eq!(
         exchange(&mut master, &mut second, at(200)),
         [Event::Restarted {
@@ -289,6 +299,158 @@ fn a_new_boot_nonce_says_the_node_started_again() {
         }]
     );
     assert_eq!(master.boot_nonce(), Some(BootNonce(99)));
+    // The new start's boot record follows.
+    assert_eq!(
+        exchange(&mut master, &mut second, at(210)),
+        [Event::Boot {
+            nonce: BootNonce(99),
+            record: BootRecord::SIMULATED
+        }]
+    );
+}
+
+#[test]
+fn an_unanswered_boot_read_is_asked_again_and_a_late_record_is_dropped() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    // The boot read goes unanswered: asked again at once after the timeout.
+    let frame = next(&mut master, at(10)).unwrap();
+    assert!(next(&mut master, at(400)).is_ok_and(|f| f == frame));
+    // Answered by a node that has started again since: no record for the
+    // old start, and the new start's read comes after its telemetry.
+    let wired = NodeConfig {
+        link: Serial::rtu(19_200),
+        field: None,
+        battery: Wired::Simulated,
+    };
+    let mut second = Runtime::new(&wired, BootNonce(7), BootRecord::SIMULATED, at(0)).unwrap();
+    let reply = answer(&mut second, &frame, at(400)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(events(&mut master), []);
+}
+
+#[test]
+fn a_restart_names_the_start_and_says_what_came_of_it() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    // Another start's nonce: refused, and the node carries on.
+    master.restart(BootNonce(5));
+    assert_eq!(
+        exchange(&mut master, &mut node, at(20)),
+        [Event::Restart {
+            nonce: BootNonce(5),
+            outcome: Restart::Refused(ExceptionCode::IllegalDataValue)
+        }]
+    );
+    assert!(!node.restart_requested());
+    // A lease waiting goes first.
+    master.offer(&lease(1, 1000, 6000), at(30));
+    master.restart(NONCE);
+    assert_eq!(
+        exchange(&mut master, &mut node, at(30)),
+        [Event::Accepted { sequence: 1 }]
+    );
+    assert_eq!(
+        exchange(&mut master, &mut node, at(40)),
+        [Event::Restart {
+            nonce: NONCE,
+            outcome: Restart::Taken
+        }]
+    );
+    assert!(node.restart_requested());
+    // Unanswered, as when the node resets before its reply goes out: asked
+    // again, the same request, until the tries run out.
+    master.restart(NONCE);
+    let first = next(&mut master, at(50)).unwrap();
+    let mut t = 50;
+    for _ in 1..RESTART_TRIES {
+        t += 450;
+        assert_eq!(next(&mut master, at(t)).unwrap(), first);
+        assert_eq!(events(&mut master), []);
+    }
+    t += 450;
+    let read = next(&mut master, at(t)).unwrap();
+    assert_ne!(read, first, "a fourth try went out");
+    assert_eq!(
+        events(&mut master),
+        [Event::Restart {
+            nonce: NONCE,
+            outcome: Restart::Unanswered
+        }]
+    );
+}
+
+#[test]
+fn a_lost_restart_request_is_asked_again_and_the_second_try_is_taken() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    master.restart(NONCE);
+    // The line drops the first try: the node never sees it.
+    next(&mut master, at(20)).unwrap();
+    assert!(!node.restart_requested());
+    assert_eq!(
+        exchange(&mut master, &mut node, at(500)),
+        [Event::Restart {
+            nonce: NONCE,
+            outcome: Restart::Taken
+        }]
+    );
+    assert!(node.restart_requested());
+}
+
+#[test]
+fn a_restart_reply_that_makes_no_sense_is_asked_again() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    master.restart(NONCE);
+    next(&mut master, at(20)).unwrap();
+    // The answer to a write somewhere else.
+    let mut pdu = [0; 5];
+    let n = Response::WriteMultipleRegisters {
+        address: LEASE,
+        quantity: LEASE_LEN as u16,
+    }
+    .encode(&mut pdu)
+    .unwrap();
+    master.received(UNIT, &pdu[..n]);
+    assert!(matches!(
+        events(&mut master)[..],
+        [Event::Fault(Fault::Protocol(_))]
+    ));
+    assert_eq!(
+        exchange(&mut master, &mut node, at(30)),
+        [Event::Restart {
+            nonce: NONCE,
+            outcome: Restart::Taken
+        }]
+    );
+}
+
+#[test]
+fn a_restart_for_a_start_that_has_ended_isnt_asked_again() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    exchange(&mut master, &mut node, at(10));
+    // The master has never seen this start: the first silence ends it.
+    let other = BootNonce(NONCE.0 + 1);
+    master.restart(other);
+    next(&mut master, at(20)).unwrap();
+    next(&mut master, at(500)).unwrap();
+    assert_eq!(
+        events(&mut master),
+        [Event::Restart {
+            nonce: other,
+            outcome: Restart::Unanswered
+        }]
+    );
 }
 
 #[test]
@@ -424,7 +586,11 @@ proptest! {
                         settled.push(sequence);
                     }
                     Event::Expired { sequence } | Event::Unconfirmed { sequence } => settled.push(sequence),
-                    Event::Restarted { .. } | Event::Fault(_) => {
+                    Event::Boot { nonce, record } => {
+                        prop_assert_eq!(nonce, NONCE);
+                        prop_assert_eq!(record, BootRecord::SIMULATED);
+                    }
+                    Event::Restarted { .. } | Event::Restart { .. } | Event::Fault(_) => {
                         prop_assert!(false, "unexpected {event:?}");
                     }
                     Event::Telemetry(t) => prop_assert_eq!(t.boot_nonce, NONCE),

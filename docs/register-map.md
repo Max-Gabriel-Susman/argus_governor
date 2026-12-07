@@ -116,7 +116,7 @@ Each point goes in a request of its own, with function code 16 for writes and 03
 
 From milestone 5 the node runs the controller, and the gateway reaches it over a serial link: the node's COM3, Modbus RTU, with the node as the slave at unit 1 and the gateway as the only master. The gateway keeps the uplink, the store and the host's session. It relays the host's leases to the node and reads back what the node reports; it never issues a lease, and nothing it writes changes the node's limits, which come with the node's image. The rules for both ends are in `crates/node/src/link.rs`, with no I/O, and host tests check them; the node's I/O around them and the gateway's master come with the rest of milestone 5.
 
-Two blocks of holding registers, apart so a write to one can't touch the other. Every 32-bit value is two registers, high word first, and the boot nonce four.
+Four blocks of holding registers, apart so a write to one can't touch another. Every 32-bit value is two registers, high word first, and the boot nonce four.
 
 | Address | Direction | What |
 | --- | --- | --- |
@@ -144,11 +144,22 @@ Two blocks of holding registers, apart so a write to one can't touch the other. 
 | holding 132 | | how long the last full poll of the field bus took, in ms |
 | holding 133 | | requests on the field bus with no answer in time, since the node started |
 | holding 134, 135 | | frames dropped on COM3 and on COM2 since the node started (a gap inside a frame, a line error, a bad CRC) |
+| holding 200 | read by the gateway | the boot block's version, 1 |
+| holding 201 to 204 | | the node's boot nonce, a u64, as in 101 to 104 |
+| holding 205 | | the kernel the loader started: 0 the one built into the loader, 1 slot a, 2 slot b |
+| holding 206 | | 1 if that was a fallback, because the slot to try didn't verify or was never confirmed |
+| holding 207, 208 | | the kernel's security version, a u32 |
+| holding 209, 210 | | the security floor the loader held when it started the kernel, a u32 |
+| holding 211 to 226 | | the kernel's version, 32 bytes of text padded with zeros, high byte of each register first |
+| holding 300 to 303 | written by the gateway | a restart request: the node's boot nonce, a u64 |
+| holding 304 | | 0x5253, so a write that only happens to land here asks for nothing |
 
-The counts in 133 to 135 wrap at 65536. A block of another version, or with a value its register can't hold (a lease state of 3, a state of charge of 1001, a PLC state block the PLC's own map doesn't allow), is refused whole by the gateway rather than read as a guess.
+The counts in 133 to 135 wrap at 65536. The boot block says how the node started, from the loader's handoff ([signed-boot.md](signed-boot.md)); the simulated node inside the gateway reports the built-in kernel with the version `simulated`. It carries the boot nonce as the telemetry does, so a record read across a restart is never taken for the new start's: the gateway reads the block once for each nonce it sees, and keeps the record only if it names the nonce it asked about. A block of another version, or with a value its register can't hold (a lease state of 3, a state of charge of 1001, a PLC state block the PLC's own map doesn't allow), is refused whole by the gateway rather than read as a guess.
 
 - **A lease is one function code 16 write of all 13 registers.** The node offers it to its controller only when the whole frame has arrived with a good CRC: the line drops a frame with a gap of more than 1.5 characters, a line error or a bad CRC before it gets that far, so a lease is applied whole or not at all, never in part. A lease the controller accepts is answered with the normal response; one it turns down with exception 03, and the reason goes in holding 115. A write of part of the block, of more than the block, or anywhere else gets exception 02 and changes nothing.
 - **The telemetry is read with function code 03**, all 36 registers or any part of them; anything outside 100 to 135, the lease block included, gets exception 02. Function code 06 gets exception 01: nothing on the node is written one register at a time.
+- **The boot block is read with function code 03**, all 27 registers or any part, and a write to it gets exception 02.
+- **A restart is one function code 16 write of all 5 registers at 300.** If the nonce is the node's current one and 304 holds 0x5253, the node answers with the normal response and then resets: through the reset register the firmware's FADT gives, if it's in I/O space, then the reset control port (0xCF9, 2 then 6), then the keyboard controller's reset (0xFE to port 0x64). Another start's nonce, or another word in 304, gets exception 03 and changes nothing; a write of part of the block gets exception 02. Asking with the nonce means a request made before a restart can't cause a second one. The gateway takes a request from the file `--node-restart` names, which the updater writes ([ota.md](ota.md)), and sends it only if the nonce is the one the node reports now.
 - **Broadcasts and other units get no reply** and change nothing. A lease counts only when it's addressed to the node, so the gateway always hears whether it took.
 - **Duration from receipt, at the node.** The node counts a lease's duration from its frame's last byte, as the line timed it, not from the end of the silence after it. The gateway relays a lease with the time it held it taken off the duration, rounded down to the millisecond, and doesn't relay one with nothing left, so the relay never stretches a lease ([leases.md](leases.md#how-long-it-holds)).
 

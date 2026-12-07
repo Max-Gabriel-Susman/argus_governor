@@ -31,6 +31,7 @@ use governor_modbus::rtu::line::{Format, Timing};
 use governor_modbus::rtu::{self, Length, MAX_ADU};
 use governor_node::config::{Battery, Config as NodeConfig, Serial as NodeSerial};
 use governor_node::field::Action;
+use governor_node::link::BootRecord;
 use governor_node::link::master::{Config, Event, Master};
 use governor_node::runtime::Runtime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -89,7 +90,7 @@ pub fn internal(boot_nonce: BootNonce, now: Instant) -> Internal {
         field: None,
         battery: Battery::Simulated,
     };
-    let runtime = Runtime::new(&config, boot_nonce, now)
+    let runtime = Runtime::new(&config, boot_nonce, BootRecord::SIMULATED, now)
         .expect("a simulated battery with no field bus is always usable");
     Arc::new(Mutex::new(runtime))
 }
@@ -380,6 +381,7 @@ pub async fn run(
     config: Config,
     clock: Clock,
     mut leases: mpsc::Receiver<Received>,
+    mut restarts: mpsc::Receiver<BootNonce>,
     events: mpsc::Sender<(Event, Instant)>,
 ) {
     let mut line = port.0;
@@ -397,6 +399,7 @@ pub async fn run(
                         Some(Received { lease, at }) => master.offer(&lease, at),
                         None => return,
                     },
+                    Some(nonce) = restarts.recv() => master.restart(nonce),
                 }
             }
         }

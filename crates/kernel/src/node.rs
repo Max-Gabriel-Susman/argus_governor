@@ -35,15 +35,17 @@ use governor_modbus::rtu::MAX_ADU;
 use governor_modbus::rtu::line::{Arrival, Event, Receiver, Timing};
 use governor_node::config::{self, Config, Direction};
 use governor_node::field::Action;
-use governor_node::link::{Battery, Plc};
+use governor_node::link::{Battery, BootRecord, Plc};
 use governor_node::runtime::Runtime;
 use governor_node::watchdog::{self as feeding, Decision, Feeder};
+use governor_platform::acpi::ResetRegister;
 use governor_platform::comports;
 use governor_platform::devices::Devices;
 use governor_platform::idt::{self, Frame};
+use governor_platform::reset;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{
-    self, Line as LineSettings, Port, PortIo, Sending, Uart16550,
+    self, BAUD_115200, COM1_BASE, Line as LineSettings, Port, PortIo, Sending, Uart16550,
 };
 
 use crate::interrupts;
@@ -58,6 +60,8 @@ struct Node {
     link: Line,
     field: Option<Line>,
     watchdog: Option<Watched>,
+    /// The FADT's reset register, for a restart the gateway asks for.
+    reset: Option<ResetRegister>,
 }
 
 /// The armed watchdog and when to feed it.
@@ -294,13 +298,15 @@ fn open(
 pub fn start(
     bytes: &[u8],
     random: Option<u64>,
+    boot: BootRecord,
     devices: &Devices,
     ports: &[Option<comports::Port>; 4],
 ) -> Result<Started, Problem> {
     let config = Config::decode(bytes).map_err(Problem::Config)?;
     let boot_nonce = BootNonce::from_random(random.ok_or(Problem::NoRandom)?);
     let now = time::now_ns();
-    let runtime = Runtime::new(&config, boot_nonce, instant(now)).map_err(Problem::Runtime)?;
+    let runtime =
+        Runtime::new(&config, boot_nonce, boot, instant(now)).map_err(Problem::Runtime)?;
     let (link_port, link) = open("COM3", ports[2], &config.link)?;
     let field = match &config.field {
         Some(f) => Some(open("COM2", ports[1], &f.serial)?),
@@ -313,6 +319,7 @@ pub fn start(
             link,
             field: field.map(|(_, line)| line),
             watchdog: None,
+            reset: devices.reset,
         })
     });
     // COM3 and COM2 may share an IRQ with each other or with COM1 (QEMU
@@ -494,6 +501,48 @@ pub async fn link() {
         if let Some(len) = send {
             transmit(Which::Link, &reply[..len]).await;
         }
+        // A restart the gateway asked for, now its answer has left: the
+        // machine resets, as at a power cut, and the loader chooses the
+        // kernel again. The battery's own heartbeat timeout covers the
+        // output meanwhile, as for any stop of the node.
+        if with_node(|n| n.runtime.restart_requested()) {
+            restart();
+        }
+    }
+}
+
+/// Resets the machine, with a line on COM1 saying how.
+fn restart() -> ! {
+    let register = with_node(|n| n.reset);
+    // Nothing more may run: interrupts off, so neither the control step, a
+    // watchdog feed nor another task comes between this and the reset.
+    // SAFETY: masking interrupts only stops handlers.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // SAFETY: COM1's owner, the status task, can't run again: this task
+    // never yields and interrupts stay masked. The panic handler takes the
+    // port over the same way.
+    let mut com1 = Uart16550::new(unsafe { PortIo::new(COM1_BASE) }, BAUD_115200);
+    let _ = match register {
+        Some(r) => writeln!(
+            SerialWriter(&mut com1),
+            "The gateway asked for a restart: resetting through the FADT's reset register, {:#x} to port {:#x}",
+            r.value,
+            r.port
+        ),
+        None => writeln!(
+            SerialWriter(&mut com1),
+            "The gateway asked for a restart: resetting through port 0xcf9, as the FADT has no reset register"
+        ),
+    };
+    // SAFETY: the chipset's and the keyboard controller's ports belong to
+    // no driver here, and nothing needs to run afterwards.
+    unsafe {
+        reset::reset(register, || {
+            let start = time::now_ns();
+            while time::now_ns().saturating_sub(start) < 50_000_000 {
+                core::hint::spin_loop();
+            }
+        })
     }
 }
 
