@@ -26,6 +26,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 4.1 Build tool | `cargo xtask` builds the loader and an empty kernel for their own targets and lays out the ESP | Done |
 | H0 Retarget | The Supermicro box: a Goldmont CPU model and 8 GB in QEMU, KVM and TCG runs, separate QEMU and hardware images | Done |
 | H1.1 Inventory, part 1 | CPUID, the memory map, the ACPI root pointer and the legacy COM ports, printed over serial | Done |
+| H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Built, checked in QEMU under TCG, not run on the box: the [ACPI and PCI lines](#hardware-inventory), with unit and property tests, the same lines from `scripts/linux-report.sh` held to the loader's by tests, a scan behind two PCIe root ports in `scripts/ci.sh`, and the two commands with tests on recorded mount tables and adapter names. Not run under KVM here, and the box's reports in `docs/inventory/` predate these lines |
 | H2 First boot on the box | The hardware image on the Supermicro box, its inventory compared line by line with QEMU's | Done: the box's [inventory](docs/inventory/box.txt) and Linux's [report](docs/inventory/box-linux.txt) from the same box agree on every line they share, but for the RSDP's address, which [depends on the boot](#hardware-inventory); what else the first boot found is under [Target hardware](#target-hardware) |
 | CI | `scripts/ci.sh` on every push: formatting, lints, unit and property tests, a scan for instructions the box lacks, both images booted under TCG, the dependency policy, and the outage drill | Done |
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done, with the store [thinning new samples](#store-and-forward) as it fills rather than refusing them, also property-tested |
@@ -39,7 +40,6 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a report from the wrong site's certificate, a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's updates wait for milestone 6 |
 | 4d Remote access | Short SSH certificates for one site and one role, an outbound tunnel to a relay, the PLC only through a grant that names it, a reaper for sessions that outlive their grant, and revocation through the update channel, with the threat model | Built, checked in CI's container, not run on the box or a real relay: `governor_access` and `governor_reaper` ([docs/remote-access.md](docs/remote-access.md#as-built)), the gateway's sshd, the tunnel and the reaper's units in `deploy/`, and the access drill (`scripts/access-drill.sh`) through grants for the PLC and a shell, refused certificates, a grant running out mid-session, the relay going away and back, and a revocation carried by the updater |
 | Specs | How the node's loader is authenticated | Open: [docs/ota.md](docs/ota.md#how-the-loader-is-authenticated) |
-| H1.2 to H1.4 Inventory, part 2 | The ACPI tables and a PCI scan, then `cargo xtask usb` and `cargo xtask console` for the box | Planned |
 | 4.2 Kernel loading | The loader loads the kernel image into memory | Planned |
 | 4.3 Handoff | The loader exits boot services and jumps to the kernel, passing the memory map | Planned |
 | 4.4 Embassy in the kernel | The executor and the hello task move into the kernel | Planned |
@@ -179,8 +179,11 @@ argus_governor/
 │   ├── platform/               governor_platform: hardware access, for the loader and the kernel
 │   │   └── src/
 │   │       ├── lib.rs
+│   │       ├── acpi.rs             the ACPI tables: root pointer, checksums, MADT, HPET, MCFG, FADT, TPM2
 │   │       ├── cpuid.rs            what CPUID says: vendor, model, feature flags, TSC leaf
 │   │       ├── inventory.rs        the hardware inventory printed at boot
+│   │       ├── pci.rs              the PCI scan through ECAM: IDs, classes and BAR sizes
+│   │       ├── phys.rs             physical memory access, refused past what the CPU addresses
 │   │       ├── port.rs             x86 I/O port access
 │   │       ├── serial.rs           SerialPort trait and the write!/writeln! adapter
 │   │       └── serial/
@@ -348,7 +351,7 @@ argus_governor/
 │   │   └── test_*.py           the tests, on a fake clock
 │   └── upstream/               governor_upstream: a stand-in for the primary host
 │       └── src/main.rs
-└── xtask/                      the build tool: builds both crates and lays out the ESPs
+└── xtask/                      the build tool: builds both crates, lays out the ESPs, fills a stick, opens the console
     └── src/main.rs
 ```
 
@@ -385,6 +388,8 @@ cargo run                    # build the QEMU image and boot it in QEMU, under K
 cargo xtask run --tcg        # the same under TCG: slower, but strict about instructions
 cargo xtask run --release    # the same, optimized
 cargo xtask build            # build both images, the QEMU one and the hardware one
+cargo xtask usb DIR          # put the hardware image on the FAT32 stick mounted at DIR (On the box, below)
+cargo xtask console          # the box's serial console, logged (On the box, below)
 cargo xtask help             # the commands and options
 ```
 
@@ -419,7 +424,21 @@ inventory:
   tsc: CPUID 0x15: crystal 0 Hz, ratio 0/0, no frequency
   memory: 8191 MiB of RAM, 8185 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 125 map entries
   acpi: RSDP at 0x7fb7d014
+  acpi tables: APIC FACP HPET MCFG WAET, checksums good
+  local apic: at 0xfee00000, APIC IDs 0 1 2 3
+  ioapic: 0 at 0xfec00000 from GSI 0
+  irq overrides: 0 to GSI 2, 5 to GSI 5 level high, 9 to GSI 9 level high, 10 to GSI 10 level high, 11 to GSI 11 level high
+  hpet: at 0xfed00000
+  ecam: at 0xb0000000, segment 0, buses 0 to 255
+  pm timer: port 0x608, 24 bits
+  tpm2: no table
+  wdat: no table
   com ports: 0x3f8 yes, 0x2f8 no, 0x3e8 no, 0x2e8 no
+  pci: 4 functions, no I210
+  pci 00:00.0: 8086:29c0, class 06.00.00
+  pci 00:1f.0: 8086:2918, class 06.01.00
+  pci 00:1f.2: 8086:2922, class 01.06.01, BAR4 io 0x6040 32 bytes, BAR5 mem32 0xc0000000 4 KiB
+  pci 00:1f.3: 8086:2930, class 0c.05.00, BAR4 io 0x6000 64 bytes
 Hello from an Embassy task
 qemu-run: PASS
 ```
@@ -452,7 +471,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 5. the [Sparkplug end-to-end run](#the-stand-in-hosts-sparkplug-mode) (`scripts/sparkplug-e2e.sh`);
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
-8. both images booted under TCG: the QEMU image must report success, and the hardware image must reach its Embassy task and halt;
+8. both images booted under TCG: the QEMU image must report success, again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes, and the hardware image must reach its Embassy task and halt;
 9. the dependency policy in `deny.toml` (`cargo deny`);
 10. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 11. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
@@ -547,7 +566,9 @@ The [Sparkplug rules](#sparkplug-b) have ten, in `crates/sparkplug/tests/propert
 
 The [MQTT client](#the-mqtt-client) has five, in `crates/mqtt/tests/properties.rs`, 1,000 cases each. For the codec: any packet of the eleven kinds reads back as itself, with whatever follows it left alone, and every prefix of it reads as incomplete; and no input, random bytes or a good packet cut short and with bytes flipped, makes it panic. For the client: random bytes fed to it, before or after its CONNACK, never make it panic, and it either reads them as packets or ends the session. For the session: random sequences of up to 120 steps (connecting, with the test broker accepting, refusing or saying nothing; publishes at QoS 0 and 1; subscriptions; the broker acknowledging any packet waiting, sending messages at QoS 0 and 1, some marked as resends, and answering PINGREQs or not; time passing, with the timers run at each deadline on the way; lost connections and disconnects), beside a plain model of what the session should be holding. Packet identifiers are never 0 and never one still waiting; every QoS 1 publish ends exactly once, acknowledged or reported undelivered, and every one is reported before the session's end; every incoming QoS 1 message gets exactly one PUBACK, with its identifier; the in-flight limit refuses exactly when the model is full; while connected, the client is never quiet for longer than the keepalive, and never goes longer than the keepalive without hearing from the broker unless a PINGREQ is out; and an unanswered PINGREQ or a missing CONNACK ends the session exactly when its timeout says, and nothing else ends it but what the step asked for.
 
-When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/core/tests/link.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions`, `crates/input/tests/properties.proptest-regressions`, `crates/sparkplug/tests/properties.proptest-regressions` or `crates/mqtt/tests/properties.proptest-regressions`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
+The [ACPI lines](#hardware-inventory) have three, in `crates/platform/src/acpi.rs`. Up to six tables of random bytes, under the signatures the inventory reads, always give its nine lines, without a panic or a read past a table's end, 256 cases a run; changing any one byte of a well-formed table makes its checksum come out wrong, 256 cases; and 32 sets of random tables, some well-formed and some not, written out as Linux names them in `/sys/firmware/acpi/tables`, give the same lines from `scripts/linux-report.sh --acpi-lines` as from the loader's code, byte for byte.
+
+When a property fails, proptest shrinks the failing sequence to a short one, prints it, and saves its seed beside the test, in `crates/core/tests/properties.proptest-regressions`, `crates/core/tests/link.proptest-regressions`, `crates/gateway/src/store.proptest-regressions`, `sim/upstream/src/setpoints.proptest-regressions`, `crates/intent/tests/properties.proptest-regressions`, `crates/input/tests/properties.proptest-regressions`, `crates/sparkplug/tests/properties.proptest-regressions`, `crates/mqtt/tests/properties.proptest-regressions`, `crates/access/proptest-regressions/reaper.txt` or `crates/platform/proptest-regressions/acpi.txt`. Commit that file: proptest runs saved cases first, so a bug it found once stays found.
 
 ## The PLC's trip
 
@@ -1049,15 +1070,27 @@ After the bare-metal greeting, the loader prints what the machine says about its
 | `tsc` | CPUID leaf 0x15 | all zeros under TCG | `CPUID 0x15: crystal 19200000 Hz, ratio 249/3, so 1593600000 Hz`, the 1593.6 MHz Linux detects too |
 | `memory` | the memory map ExitBootServices returns | 8191 MiB of RAM, ending at 0x280000000 | `8018 MiB of RAM, 8014 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 38 map entries`: the same top of RAM as QEMU's |
 | `acpi` | the UEFI configuration table | the RSDP's address | `RSDP at 0x79cb6000`, which depends on the boot (below) |
+| `acpi tables` | the XSDT (or the RSDT, on ACPI 1.0) and each table it lists, with every checksum | `APIC FACP HPET MCFG WAET, checksums good` | not run yet |
+| `local apic`, `ioapic`, `irq overrides` | the MADT: the local APIC's address, each enabled CPU's APIC ID, each IOAPIC's address and first GSI, and the interrupt source overrides with their trigger and polarity | APIC IDs 0 to 3, the IOAPIC at 0xfec00000, IRQ 0 to GSI 2, and 5, 9, 10 and 11 level-triggered | not run yet |
+| `hpet` | the HPET table's base address | `at 0xfed00000` | not run yet |
+| `ecam` | the MCFG's regions: where PCI configuration space is memory-mapped | `at 0xb0000000, segment 0, buses 0 to 255` | not run yet |
+| `pm timer` | the FADT's PM timer block and its width | `port 0x608, 24 bits` | not run yet |
+| `tpm2` | the TPM2 table's start method | `no table` | not run yet: the SLB9665 should give `start method 6, the FIFO (TIS) interface` |
+| `wdat` | whether there is a WDAT, the firmware's watchdog description | `no table` | not run yet |
 | `com ports` | the scratch register test at 0x3F8, 0x2F8, 0x3E8 and 0x2E8 | `0x3f8` only | all four: `0x3f8 yes, 0x2f8 yes, 0x3e8 yes, 0x2e8 yes` |
+| `pci` | a scan of every bus the MCFG gives, through ECAM: each function's IDs, class and BARs, with each BAR's size found by writing ones to it with decoding off, then putting it back | 4 functions, `no I210` | not run yet: it should say `2 I210s` |
 
 Under TCG, QEMU drops the model's tsc-deadline and x2apic flags, and QEMU 6.2 also sha and rdseed. Under KVM, a flag is missing only if KVM can't provide it on your CPU, and QEMU warns about that at startup. With this model, neither accelerator reports an invariant TSC.
 
 On the box, Linux reads the same values as the loader on every line they share ([docs/inventory/box-linux.txt](docs/inventory/box-linux.txt), from an Ubuntu 22.04 live session), except the RSDP's address, which depends on the boot. The live session, started with both sticks plugged in, found the RSDP at 0x79cb8000. Ubuntu on the box's SSD, started with the same devices as the loader's run, found it at 0x79cb6000, where the loader did. Linux sorts memory its own way, 8010 MiB of System RAM and 4 MiB of ACPI memory, but RAM ends at 0x280000000 for it too.
 
+The ACPI lines read the tables through a small accessor for physical memory, which the loader can use because the firmware's page tables map memory one to one; it refuses addresses beyond what CPUID says the CPU can address. Each table's length is checked against its header before anything in it is read, and an entry that runs past its table ends the list with a note, so a broken table prints a line rather than stopping the loader.
+
+The PCI scan writes to configuration space only to size BARs: it turns off the function's memory and I/O decoding (not a host bridge's, which would cut off the CPU), writes all ones to each BAR, reads back the size, and puts the BAR and the command register back as they were. It reads functions 1 to 7 only when function 0 says it has them. CI checks it behind two PCIe root ports, with a virtio device's 64-bit BAR on one and an e1000e on the other, as the box's I210s sit behind root ports.
+
 Free memory includes what boot services used, the firmware's stack among it, which the loader still runs on. The scratch register test reads and writes only register 7 of each UART, which no driver uses, so COM1 keeps working while the loader prints through it.
 
-`scripts/inventory.sh` takes the inventory out of a console log, without the firmware's terminal escape sequences, so two runs compare with diff. `docs/inventory/qemu-tcg.txt` is the inventory under TCG with Ubuntu 22.04's QEMU 6.2, to compare the box's with, and `docs/inventory/box.txt` is the box's own, from its first boot. `scripts/linux-report.sh` prints what Linux sees on the same machine; its `cpu`, `hypervisor`, `has`, `lacks`, `tsc`, `acpi` and `com ports` lines use the inventory's format, so the loader and Linux can be checked against each other line by line. `docs/inventory/box-linux.txt` is its report from the box.
+`scripts/inventory.sh` takes the inventory out of a console log, without the firmware's terminal escape sequences, so two runs compare with diff. `docs/inventory/qemu-tcg.txt` is the inventory under TCG with Ubuntu 22.04's QEMU 6.2, to compare the box's with, and `docs/inventory/box.txt` is the box's own, from its first boot. `scripts/linux-report.sh` prints what Linux sees on the same machine; its closing block has every inventory line but `memory` in the inventory's format, so the loader and Linux can be checked against each other line by line. Its ACPI lines decode the tables Linux copies to `/sys/firmware/acpi/tables` with the same layouts as the loader, and tests hold the two to the same output on built tables and on random bytes; above them it prints Linux's own view (the CPUs' APIC IDs, the IOAPIC, HPET and ECAM in `/proc/iomem`, the PM timer in `/proc/ioports`, and the overrides in the kernel log) to compare by eye. Its `pci` lines come from Linux's own scan in sysfs, so they are an independent check of the loader's. Linux never checks the RSDP's checksum, so that one is the loader's alone. `docs/inventory/box-linux.txt` is its report from the box, from before the ACPI and PCI lines existed, like `docs/inventory/box.txt`.
 
 ## On the box
 
@@ -1065,17 +1098,16 @@ Firmware keys: DEL opens setup, F11 the boot menu, F12 a PXE boot.
 
 1. In setup, confirm the CPU is an Atom x5-E3940 and 8 GB is detected, and write down the BIOS version and what setup reports about the TPM.
 2. Set: boot mode UEFI; Secure Boot off, for development; console redirection on COM1, the connector labeled COM4, at 115200 8N1; COM1 in RS-232 mode at 3F8h/IRQ4; the watchdog off.
-3. Build the hardware image and copy it to a USB stick that is already FAT32-formatted and mounted, with `scripts/linux-report.sh` beside it for step 6. Nothing in this repo formats a stick or writes to a block device.
+3. Plug in a USB stick that is already FAT32-formatted, let the desktop mount it, and copy the hardware image onto it, with `scripts/linux-report.sh` beside it for step 6:
 
    ```bash
-   cargo xtask build --release
-   cp -r target/boot/hardware/release/esp/EFI /media/$USER/<stick>/
-   cp scripts/linux-report.sh /media/$USER/<stick>/
-   sync
+   cargo xtask usb /media/$USER/<stick>
    ```
 
-4. With the null-modem cable in the connector labeled COM4, open the console on the dev box, with a log. The adapter's name is in `ls /dev/serial/by-id/`, something like `usb-FTDI_FT232R_USB_UART_<serial>-if00-port0`: `picocom -b 115200 --logfile box-console.log /dev/serial/by-id/<adapter>`. picocom adds to a log that already exists, so give each boot a new one. It doesn't echo what you type, and Ctrl-A then Ctrl-X quits it. If the port is permission-denied, run `sudo usermod -aG dialout "$USER"` and log in again.
-5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh box-console.log | diff docs/inventory/qemu-tcg.txt -`, or with the first boot's: `scripts/inventory.sh box-console.log | diff docs/inventory/box.txt -`, where only the memory line and the RSDP's address may differ, with what's plugged in.
+   It builds the release image, then copies `EFI/BOOT/BOOTX64.EFI`, `EFI/governor/kernel.elf` and `linux-report.sh` onto the stick and flushes them. It refuses a path that isn't a mount point, a filesystem that isn't vfat, a read-only mount, and this machine's own ESP (`/boot/efi`, `/efi`, `/boot`, or the same partition mounted elsewhere). Nothing in this repo formats a stick or writes to a block device. Unmount the stick from the file manager before you pull it.
+
+4. With the null-modem cable in the connector labeled COM4, open the console on the dev box: `cargo xtask console`. It finds the adapter in `/dev/serial/by-id/`, never by a ttyUSB number, which changes from boot to boot, and opens it at 115200 8N1 with picocom, or tio if there is no picocom, logging to a new `console-<date>-<time>.log` here (`--log FILE` names it, and it refuses one that exists). With more than one adapter, give `--adapter` part of the right one's name. picocom doesn't echo what you type, and Ctrl-A then Ctrl-X quits it; in tio it's Ctrl-T then Q. If the port is permission-denied, it says to run `sudo usermod -aG dialout "$USER"` and log in again.
+5. Boot the stick from the F11 menu. With console redirection on, the firmware sends its console output to HDMI and to the serial terminal, so the first greeting shows on both. The second goes to the first serial port the firmware lists, normally COM1; if it's missing, it went out another COM port. Everything after ExitBootServices shows on serial only. At the end the loader halts, and the box sits with the output on the terminal until you power it off. Then compare its inventory with QEMU's: `scripts/inventory.sh console-<date>-<time>.log | diff docs/inventory/qemu-tcg.txt -`, or with the first boot's: `scripts/inventory.sh console-<date>-<time>.log | diff docs/inventory/box.txt -`, where the memory line and the RSDP's address may differ, with what's plugged in, and the ACPI and PCI lines are new since the first boot.
 6. For Linux's view of the same machine, boot an Ubuntu 22.04 live session from another stick, with the hardware image's stick plugged in too, and run the script step 3 put on it: `sudo bash /media/ubuntu/<stick>/linux-report.sh | tee /media/ubuntu/<stick>/linux-report.txt`.
 7. Plug a cable into each I210 port and check for link. Linux calls the left jack eno1 and the right one eno2.
 
@@ -1208,8 +1240,7 @@ The firmware started its built-in UEFI shell instead of the stick. Type `map -r`
 
 [docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7 and the boot work before them. The pieces, in short:
 
-- The rest of the hardware inventory: the ACPI tables and a PCI scan (H1.2 and H1.3).
-- The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE. Then `cargo xtask usb` and `cargo xtask console`, and PXE from the dev box over a direct cable to one I210 port.
+- The kernel embedded in the loader with `include_bytes!`, so one `BOOTX64.EFI` boots the same way from QEMU, a USB stick and PXE, and PXE from the dev box over a direct cable to one I210 port.
 - A time driver on the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET, wake-ups through the local APIC timer, and both 8259 PICs masked.
 - An I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later) or `e1000e` on older QEMU.
 - RS-485 on COM2, and the TPM, an SLB9665 TPM 2.0, through the firmware's EFI_TCG2 protocol first, after its firmware update.

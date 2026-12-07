@@ -6,4 +6,18 @@ inventory:
   tsc: CPUID 0x15: crystal 0 Hz, ratio 0/0, no frequency
   memory: 8191 MiB of RAM, 8185 MiB free (6143 MiB above 4 GiB), RAM ends at 0x280000000, 125 map entries
   acpi: RSDP at 0x7fb7d014
+  acpi tables: APIC FACP HPET MCFG WAET, checksums good
+  local apic: at 0xfee00000, APIC IDs 0 1 2 3
+  ioapic: 0 at 0xfec00000 from GSI 0
+  irq overrides: 0 to GSI 2, 5 to GSI 5 level high, 9 to GSI 9 level high, 10 to GSI 10 level high, 11 to GSI 11 level high
+  hpet: at 0xfed00000
+  ecam: at 0xb0000000, segment 0, buses 0 to 255
+  pm timer: port 0x608, 24 bits
+  tpm2: no table
+  wdat: no table
   com ports: 0x3f8 yes, 0x2f8 no, 0x3e8 no, 0x2e8 no
+  pci: 4 functions, no I210
+  pci 00:00.0: 8086:29c0, class 06.00.00
+  pci 00:1f.0: 8086:2918, class 06.01.00
+  pci 00:1f.2: 8086:2922, class 01.06.01, BAR4 io 0x6040 32 bytes, BAR5 mem32 0xc0000000 4 KiB
+  pci 00:1f.3: 8086:2930, class 0c.05.00, BAR4 io 0x6000 64 bytes

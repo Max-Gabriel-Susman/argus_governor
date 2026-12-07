@@ -64,4 +64,4 @@ The TPM measures the image only alongside something that checks the measurement:
 
 The driver is developed against QEMU's `igb` device (QEMU 8.0 and later), which has the same igb-family registers and advanced descriptors as the I210, with what differs behind a trait: device IDs, the NVM, the PHY's bring-up and the queue count (the I210 has 4 transmit and 4 receive queues). QEMU 6.2, Ubuntu 22.04's, has no `igb`, so those tests run with a newer QEMU.
 
-**What exists for it.** `governor_modbus` frames Modbus TCP (MBAP) messages today, without an allocator, and the gateway uses it over a tokio stream, so the node's side is the same codec over a different stream. The PCI scan that finds the I210s (H1.3) comes first.
+**What exists for it.** `governor_modbus` frames Modbus TCP (MBAP) messages today, without an allocator, and the gateway uses it over a tokio stream, so the node's side is the same codec over a different stream. The PCI scan (H1.3) lists the I210s with their BARs; it is built and checked in QEMU, not yet run on the box.
