@@ -55,7 +55,7 @@ pub const FEATURES: [Feature; 16] = [
     flag("movbe", 1, Register::Ecx, 22),
     flag("aes", 1, Register::Ecx, 25),
     flag("sha", 7, Register::Ebx, 29),
-    flag("rdrand", 1, Register::Ecx, 30),
+    RDRAND,
     flag("rdseed", 7, Register::Ebx, 18),
     flag("avx", 1, Register::Ecx, 28),
     flag("avx2", 7, Register::Ebx, 5),
@@ -68,6 +68,8 @@ pub const FEATURES: [Feature; 16] = [
     INVARIANT_TSC,
 ];
 
+/// RDRAND, the hardware random number generator, for the node's boot nonce.
+pub const RDRAND: Feature = flag("rdrand", 1, Register::Ecx, 30);
 /// The local APIC's x2APIC mode, where its registers are MSRs.
 pub const X2APIC: Feature = flag("x2apic", 1, Register::Ecx, 21);
 /// The local APIC timer's TSC-deadline mode.

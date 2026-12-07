@@ -31,4 +31,5 @@ pub mod phys;
 pub mod pic;
 pub mod port;
 pub mod qemu;
+pub mod random;
 pub mod serial;
