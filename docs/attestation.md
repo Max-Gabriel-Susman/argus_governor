@@ -30,6 +30,8 @@ The TCG PC Client Platform Firmware Profile leaves PCRs 8 to 15 to the operating
 
 PCR 7 is the firmware's record of the Secure Boot state: whether it's on, and the PK, KEK, db and dbx it holds. Pinned, it says the box booted with Secure Boot on and our own keys enrolled. It changes when the keys do, so it's pinned after enrollment, not before.
 
+A firmware update can change it too, as can turning Secure Boot off or enrolling other keys, and with `--attest-require` every start after that is refused. To pin it again: start the gateway with `--attest` and `--attest-key` but without `--attest-pcr7` or `--attest-require`, read `pcr7` from the health file's unpinned verdict at the next start, check that the change is one you made, and pass the new value back with `--attest-require`.
+
 ### The attestation key
 
 A primary key under the endorsement hierarchy: ECC P-256, a restricted signing key, ECDSA with SHA-256, the attributes fixedTPM, fixedParent, sensitiveDataOrigin, userWithAuth, restricted and sign. A primary key is derived from the hierarchy's seed and its template, so the same TPM makes the same key at every start, and the loader keeps nothing: no key file, no NV index. Restricted means the TPM signs with it only what it produced itself, so it can't be made to sign a forged quote.

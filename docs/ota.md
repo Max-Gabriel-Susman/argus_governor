@@ -51,17 +51,17 @@ Considered, and why not:
 
 ## Decision 2: the node's image path and its A/B
 
-**Decided: netboot from the Level 3 host, with the two slots kept there.**
+**Decided: netboot from the Level 3 host, with the two slots kept there.** Built, checked in QEMU under TCG, not run on the box: [as built](#the-nodes-kernel) says where the build differs from this design.
 
 The box has no disk in the main configuration. Its firmware boots over PXE from the Level 3 host, on a direct cable to its first I210 with DHCP and TFTP served on that one adapter only. What it fetches is a small loader, which changes rarely. From milestone 6, when the kernel is split from the loader again, the loader fetches the kernel and its detached signature over the same TFTP server, through the firmware's network stack while boot services are still up, checks the signature against the node release key built into the loader, checks the kernel's security version against the lowest it has confirmed, and only then exits boot services and jumps.
 
-The two slots are two kernels on the Level 3 host, and the TFTP root serves one of them, through a symlink switched by rename. The updater runs the trial: it switches the symlink, asks the node to restart over the serial link (a register the node serves, planned with milestone 5's register map), and waits for the node to report the new kernel's version and good health over the same link. If that doesn't come within the deadline, it switches the symlink back and asks again. A kernel that hangs before it can serve the link is reset by the Super I/O's watchdog, which the loader arms before it jumps, and boots whatever the symlink serves by then.
+The two slots are two kernels on the Level 3 host's TFTP root, and a `try` file beside them, switched by rename, names the one to boot first. The updater runs the trial: it points `try` at the new slot, asks the node to restart over the serial link (a register the node serves), and waits for the node to report the new kernel's version and good health over the same link. If that doesn't come within the deadline, it points `try` back and asks again. A kernel that hangs before it can serve the link is reset by the watchdog the loader arms before it jumps to a kernel on trial, and boots whatever `try` names by then.
 
 The lowest confirmed security version lives in a UEFI variable the loader keeps, with boot-services access only, so nothing running after the handoff can lower it. The updater marks a kernel confirmed by writing a file beside it in the slot. On its next boot the loader raises the variable to that kernel's security version. Faking that file can only raise the floor to a real release's version, which blocks a fallback but runs nothing unsigned.
 
 ### While the Level 3 host is down
 
-The node can't boot while the Level 3 host is down: nothing answers its PXE requests. A node that's already running keeps running, but its leases come through the gateway on that host, so they stop, and the node's own lease timeout takes its output to 0 W within the lease's duration plus the ramp. A node that restarts while the host is down doesn't come up at all, so nothing on the box commands the battery or writes its heartbeat. Then the battery's own heartbeat timeout holds it at 0 W: its controller ramps to 0 W by itself once the heartbeat stops changing, with the PLC's watchdog behind it. That's the fail-safe behavior, and it's the same outcome as a lapsed lease: the site loses its output, never its limits. The outage drill shows the heartbeat timeout on the simulated battery today; the node isn't built, so nothing has shown it with the node.
+The node can't boot while the Level 3 host is down: nothing answers its PXE requests. A node that's already running keeps running, but its leases come through the gateway on that host, so they stop, and the node's own lease timeout takes its output to 0 W within the lease's duration plus the ramp. A node that restarts while the host is down doesn't come up at all, so nothing on the box commands the battery or writes its heartbeat. Then the battery's own heartbeat timeout holds it at 0 W: its controller ramps to 0 W by itself once the heartbeat stops changing, with the PLC's watchdog behind it. That's the fail-safe behavior, and it's the same outcome as a lapsed lease: the site loses its output, never its limits. The outage drill shows the heartbeat timeout on the simulated battery, with the node killed in QEMU; nothing has shown a node that can't boot because the host is down.
 
 Whether the box's firmware keeps retrying the network boot by itself once the host is back, or stops at its boot menu, is to be checked on the box. Until it is, assume the node needs a power cycle after a host outage that outlasted its PXE attempts.
 
@@ -145,9 +145,26 @@ The formats:
 - **The gateway's slots**: `/opt/governor/a`, `/opt/governor/b` and the symlink `/opt/governor/current`, switched by making a new symlink beside it and renaming it over.
 - **The health file** the gateway writes with `--health`, from its main task: its pid, the time, whether it's ready, whether its link is streaming, and when a record was last acknowledged. A trial counts the gateway healthy when the file is under 3 s old, from the process systemd runs, ready, streaming, with a record acknowledged since the switch. Its `node` part says what the node reported: its boot nonce, which kernel it booted (built in, slot a or slot b, a fallback or not, its version, security version and floor), how old its last telemetry is, and what became of the last restart asked of it (sent, taken, refused, unanswered, or stale when the request named a start that had already ended). With `--node-restart PATH`, the gateway takes a file holding the node's boot nonce from PATH and asks the node to start again ([the register map](register-map.md#the-link-between-the-gateway-and-the-node)).
 
+### The node's kernel
+
+Given `--node-root DIR` (the `governor` directory in the Level 3 host's TFTP root), `--node-key FILE` (the node release key's public half) and `--node-restart FILE` (the file the gateway takes restart requests from, its own `--node-restart`), the updater offers the node part at each check and takes the node's kernel through the same states as the gateway's, with a trial of its own (`Phase::NodeTrial` in `machine.rs`, the slots in `node.rs`):
+
+- **The bundle** holds `kernel.elf` and `kernel.sig`. Beyond TUF's checks, the updater checks the signature against the node release key and requires its version and security version to be the targets list's, so the loader's check and the updater's agree before anything reaches a slot.
+- **The install** goes in the slot `try` doesn't name, its `confirmed` mark taken away first, so a kernel is never confirmed before its trial.
+- **The switch** points `try` at the new slot and leaves the gateway a restart request naming the boot nonce the node reports now, so a request can't restart a later start.
+- **The trial** passes once the node reports a new start, from the new slot at the new version, with fresh telemetry, for the whole hold. Then the slot gets its `confirmed` mark, and the loader raises its floor when it next boots it. A new start of any other kernel rolls back at once, and so does the deadline passing with no new start. While the node is still on the start the switch was made under, the request is made again when the gateway says it went unanswered, and every `--node-reask` seconds otherwise.
+- **A rollback** points `try` back at the confirmed slot, or takes it away when there is none (then the loader boots its built-in kernel), and asks for a restart again.
+
+The node's report comes through the gateway's health file: its `node` part above.
+
+### Where attestation fits
+
+The gateway can also check the node's start with the TPM ([docs/attestation.md](attestation.md)): its `--attest DIR` is the TFTP root's `governor` directory, where it reads both slots' kernels to know what PCR 12 should hold and leaves the nonce for the next start. An update changes a slot's kernel, so the next start's PCR 12 matches the new kernel, which the gateway then reads from the slot; a start of a kernel in neither slot is refused.
+
 Where the build differs from the design above, or leaves something out:
 
-- **The node's half isn't built**: the kernel's detached signature, the TFTP slots and the loader's floor wait for milestone 6.
+- **The node's slots are switched by a `try` file**, not a symlink, so the same tree works on a stick with no symlinks, and the loader reads one small file instead of following a link over TFTP ([docs/signed-boot.md](signed-boot.md#which-kernel-boots)).
+- **The trial's watchdog is the one the kernel would take**: the Super I/O's when it answers, the firmware's WDAT otherwise, and none on a machine with neither, where a kernel that hangs waits for a power cycle ([docs/signed-boot.md](signed-boot.md#a-kernel-on-trial)).
 - **The maintenance window is in UTC** (`--window HH:MM-HH:MM`), a time of day with no weekdays.
 - **TLS session resumption is off for a key in the TPM**, so every connection costs a TPM signature. With resumption on, a site whose PCRs had changed kept its sessions.
 - **The host OS has no trial.** A snapshot bundle is confirmed once `apt-snapshot.sh` succeeds; apt has no rollback (decision 3).
@@ -165,4 +182,16 @@ Where the build differs from the design above, or leaves something out:
 
 Before the first case, a report for bench-1 posted with bench-2's certificate gets 403 and isn't recorded, and one with no certificate doesn't get past TLS.
 
-Each case is judged from the sites' reports in `reports.jsonl`, the server's log and the slots. The node's half follows with milestone 6.
+Each case is judged from the sites' reports in `reports.jsonl`, the server's log and the slots.
+
+### The node update drill
+
+`scripts/node-update-drill.sh`, run by `scripts/ci.sh`, PASS or FAIL. One site, bench-1, the canary ring: an update server, and an updater supervising a gateway that talks to the node over COM3. The node is the QEMU image under TCG, netbooted from a TFTP root whose `governor` directory is the updater's `--node-root`, so what the updater writes is what the loader reads at the node's next start. QEMU gets a WDAT for q35's TCO watchdog and lets a reset reboot the guest. The node starts on 0.9.0 (security version 1) in slot a, confirmed. Five cases:
+
+1. **Good**: 0.10.0 (security version 2) goes into slot b, `try` names b, and the node is asked to restart. It boots b on trial, with the watchdog armed for it, reports the new start for the whole hold, and b is confirmed.
+2. **Another key**: 0.11.0, signed by another key, is refused before it reaches a slot and reported bad; `try` still names b and no restart is asked for.
+3. **Below the floor**: 0.12.0 at security version 1, after 0.10.0 raised the floor to 2, is refused and never downloaded.
+4. **Never starts its node**: 0.13.0, built without a node configuration, boots and never reports. At the deadline the updater points `try` back at b and reports it rolled back; the watchdog armed for the trial resets the node, and the loader boots b again, now raising its floor to 2.
+5. **Hangs**: 0.14.0 starts its node and hangs it 5 s later. Its own watchdog resets it, it boots again while `try` still names it and hangs again, and at the deadline it's rolled back and the next reset boots b.
+
+Each case is judged from the server's reports, the updater's log, the slots and `try`, the gateway's health file and the node's console. The watchdog in cases 4 and 5 is QEMU's emulation of the chipset's TCO, not the box's Super I/O.

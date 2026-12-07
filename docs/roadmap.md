@@ -1,6 +1,6 @@
 # Milestones 5 to 7
 
-**The boot work before milestone 5 is built, checked in QEMU and not run on the box; milestones 5, 6 and 7 are planned, but for the kernel's split from the loader, built with the boot work.** It says what milestones 5, 6 and 7 move where, what has to be true of the boot before any of them, and what milestone 5's serial links have to get right. Each section names what already exists that it builds on. Figures marked "to start" are starting points that a test or a measurement on the bench sets.
+**The boot work before milestone 5, milestone 5 and milestone 6 are built, checked in QEMU and not run on the box; milestone 7 is planned.** It says what milestones 5, 6 and 7 move where, what has to be true of the boot before any of them, and what milestone 5's serial links have to get right. Each section names what already exists that it builds on. Figures marked "to start" are starting points that a test or a measurement on the bench sets.
 
 Until milestone 5 the gateway, a Linux service, was also the site controller: it ran `governor_core` and drove the simulated battery over Modbus TCP. The three milestones move control onto the Supermicro box as a bare-metal node and leave the gateway as the uplink and the store. Milestone 5's serial links are built and checked in QEMU, with the gateway relaying leases to the node; none of it has run on the box.
 
@@ -54,11 +54,11 @@ The node clamps every setpoint to the limits built into its image, exactly as th
 
 **What moves.** The kernel leaves the loader: relocation, the handoff of the memory map and the boot information, and Embassy's executor in the kernel instead of the loader. That part is built, with the boot work above. The loader checks an Ed25519 signature on the kernel before it jumps, with A/B fallback to the previous kernel.
 
-That's verified kernel loading, and it's rooted in Secure Boot only once the box has keys of our own enrolled. Until then, anyone who can write the boot medium can replace the loader that does the checking, and this document doesn't claim otherwise. [docs/ota.md](ota.md) decides the image path (netboot from the gateway's host, which serves the slot to try and falls back if the node doesn't report healthy over the serial link in time) and leaves how the loader is authenticated open.
+Built, checked in QEMU under TCG, not run on the box: [docs/signed-boot.md](signed-boot.md), with the updater's node trial and its drill ([docs/ota.md](ota.md#the-nodes-kernel)). That's verified kernel loading, and it's rooted in Secure Boot only once the box has keys of our own enrolled. Secure Boot with our own keys is built and checked in QEMU ([docs/secure-boot.md](secure-boot.md)); enrolling on the box waits for its BIOS 2.0 update, and until then anyone who can write the boot medium can replace the loader that does the checking, and this document doesn't claim otherwise. [docs/ota.md](ota.md) decides the image path: netboot from the gateway's host, which serves the slot to try and falls back if the node doesn't report healthy over the serial link in time.
 
 The TPM measures the image only alongside something that checks the measurement: a key sealed to expected PCR values, or a remote attestation quote. A measurement nothing checks proves nothing. Built as a quote: the loader measures the kernel into PCR 12 and has the TPM quote PCRs 7 and 12 over a nonce the gateway left, and the gateway checks it and can withhold leases from a start that fails ([docs/attestation.md](attestation.md)), checked in QEMU with swtpm and not run on the box.
 
-**What exists for it.** The kernel is split from the loader (above), and `cargo xtask netboot` stages the image for a PXE boot, with the bench's dnsmasq in `deploy/netboot/` ([docs/netboot.md](netboot.md)). The signature, the A/B fallback and Secure Boot are what's left.
+**What's left for the box.** Its PXE boot from the bench's dnsmasq, its flash keeping the floor across a power cut, its Super I/O's watchdog resetting a kernel on trial, Secure Boot enrolled after the BIOS update, and its TPM's quote checked by the gateway: each is on the checkoff list.
 
 ## Milestone 7: networking on bare metal
 

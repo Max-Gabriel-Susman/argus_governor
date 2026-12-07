@@ -175,7 +175,7 @@ With `--input-node`, it also takes the decoder adapter's steps over the broker, 
 
 ## Updates
 
-The updater, `governor_updater`, and the update server, `governor_fleet` ([docs/ota.md](ota.md)). The update drill (`scripts/update-drill.sh`, in CI) runs the server and two sites as plain processes on loopback; nothing here has run under systemd on a real host.
+The updater, `governor_updater`, and the update server, `governor_fleet` ([docs/ota.md](ota.md)). The update drill (`scripts/update-drill.sh`, in CI) runs the server and two sites as plain processes on loopback, and the node update drill (`scripts/node-update-drill.sh`, in CI) one site with the node netbooted in QEMU under TCG; nothing here has run under systemd on a real host or on the box.
 
 | Failure | Noticed by | What the updater does | Shown by |
 | --- | --- | --- | --- |
@@ -192,6 +192,11 @@ The updater, `governor_updater`, and the update server, `governor_fleet` ([docs/
 | A new updater binary that fails to start | systemd: three failures in two minutes | Starts the previous binary (`governor-updater-previous.service`) | `scripts/deploy-check.sh` checks that the units name each other; not run on a real host |
 | A release promoted before the ring ahead has run it | `promote`, against the sites' reports | Refuses the promote | update drill, case 4; `a_release_moves_one_ring_at_a_time_behind_its_confirmations` (fleet) |
 | A host OS snapshot date the archive can't serve | `apt-get update` fails | Puts the previous date's sources back; the updater marks that snapshot bad and reports it | run by hand in an Ubuntu 22.04 container; `scripts/deploy-check.sh` checks that a malformed date is refused |
+| A node kernel signed by another key, or whose signature gives another version or security version than the targets list | the updater's check against the node release key and the target, before it reaches a slot | Marks it bad and reports it; the slots and `try` are untouched and no restart is asked for | node update drill, case 2; `a_bundle_is_taken_only_with_the_keys_signature_and_the_targets_versions` (updater) |
+| A node kernel below the security floor | its security version, from the targets list | Never downloads it | node update drill, case 3; `a_node_kernel_below_the_floor_is_refused` (updater) |
+| A new node kernel that never starts its node, or hangs it | no new start from the new slot held through the hold, by the deadline; the node's report in the gateway's health file | Points `try` back at the confirmed slot, asks for a restart, reports it rolled back; the watchdog the loader armed for the trial, or the kernel's own, resets the node into the confirmed slot | node update drill, cases 4 and 5 (QEMU's TCO, not the box's Super I/O); `a_node_that_never_starts_the_new_kernel_rolls_back_at_the_deadline` (updater) |
+| The node starts some other kernel during a trial | its report names another slot or version | Rolls back at once | `a_node_that_started_another_kernel_rolls_back_at_once` (updater) |
+| A restart request that goes unanswered, or a node still on its old start | the gateway's health file: the restart's outcome, and the boot nonce | Asks again when the gateway says it went unanswered, and every `--node-reask` seconds otherwise; a request names its start, so it can't restart a later one | `a_node_still_on_its_old_start_is_asked_again` (updater); `scripts/node-restart-check.sh` (a stale request dropped) |
 
 ## The gateway under systemd
 
@@ -216,6 +221,17 @@ The access service, the gateway's sshd, the tunnel and the reaper ([docs/remote-
 | The uplink drops, or the relay restarts | ssh's `ServerAliveInterval` and `ExitOnForwardFailure` | autossh builds the tunnel again, within about 30 s of the relay coming back | access drill, check 9 (the relay's sshd stopped and started) |
 | The record is written by two commands at once, or edited by hand out of order | the lock on `grants.jsonl`, and replaying it | One waits for the other; a record that doesn't follow on is refused and nothing is signed | `a_record_that_doesnt_follow_on_is_refused` (access) |
 | The reaper stops | systemd: it's bound to the gateway's sshd (`BindsTo=`) and restarted | Restarted, and on start it reads the last 8 hours of sshd's log, the longest a grant can run, so no open session is missed | not run under systemd yet |
+
+## The node's start
+
+The loader's choice of kernel ([docs/signed-boot.md](signed-boot.md)), Secure Boot ([docs/secure-boot.md](secure-boot.md)) and the attestation ([docs/attestation.md](attestation.md), whose own table has its refusals). Checked in QEMU under TCG; nothing here has run on the box.
+
+| Failure | Noticed by | What happens | Shown by |
+| --- | --- | --- | --- |
+| A slot's kernel changed after it was signed, signed by another key, or below the floor | the loader's signature check and the floor | It's skipped with its reason on COM1, and the other slot, then the built-in kernel, boots; if none passes, nothing boots and the loader ends with each reason | `scripts/signed-boot-check.sh`; `a_bad_slot_falls_back_to_the_other`, `below_the_floor_never_boots_however_it_is_signed` (boot) |
+| The floor variable holds something that isn't a floor | its length and attributes | Nothing boots until it's cleared by hand, since any floor the loader picked could be a downgrade | `the_floor_variable` (boot) |
+| A loader that isn't signed by our db key, once Secure Boot is enrolled | the firmware | The firmware refuses to start it | `scripts/secure-boot-check.sh` (unsigned, altered and other-key loaders) |
+| A start the TPM's quote doesn't verify: another kernel, another Secure Boot state, an old nonce, or no TPM | the gateway's `--attest` check | Logged and put in the health file; with `--attest-require`, every lease is withheld from that start, so the node's own limits take its output to 0 | `scripts/attest-check.sh`; `each_check_refuses_what_it_is_for` (gateway) |
 
 ## Not handled yet
 

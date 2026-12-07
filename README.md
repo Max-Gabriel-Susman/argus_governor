@@ -37,9 +37,10 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to, and a project export written by hand (the tags, the Perspective view and the alarms for state of charge, the lease and the PLC's trip), checked against the repository but not yet imported. The gateway's Sparkplug uplink is in, but untried against Ignition |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
 | PLC trip | The PLC's trip in Structured Text: a stale heartbeat or a contactor that disagrees with its command drops the battery's enable and opens the contactor, latched until a local reset | Built for the Arduino Opta under OpenPLC v4, checked compiled, and an earlier version built in the editor and uploaded to the Opta, where on the bench it started in TRIPPED, a reset with the heartbeat healthy took it to RUNNING through I1's feedback, and the register map matched (coil 0 and discrete input 0 answering, as the board's firmware has them); the timings, the soak and the current version's button and held-off outputs are still to be checked on the board: [`plc/governor_plc`](#the-plcs-trip), an editor project compiled with STruC++ the way OpenPLC Editor 4.4.0 does and driven through every row of [its state table](docs/register-map.md#its-states) on a stepped clock by `scripts/ci.sh`; a PLC stand-in that runs that compiled program on the real clock behind Modbus TCP and RTU, and drill 2 in the outage drill, where the gateway dies and the stand-in trips on its own, over JSON lines and over Sparkplug, both run by `scripts/ci.sh`; and for the Opta, its RTU server beside TCP, the workstation's udev rules, an optional missing-pulse output, a hang test, and the acceptance test as steps with a soak script that passes against the stand-in ([docs/opta.md](docs/opta.md)). The acceptance test on the board (milestone 5b) comes next |
-| 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a report from the wrong site's certificate, a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's updates wait for milestone 6 |
+| 4c Updates and deployment | The gateway under systemd, its updater with TUF metadata, slots, a trial and rollback, an update server with rollout rings, host OS updates from an archive snapshot, and the site's key in the TPM | Built, checked in CI's container, not run on the box: `governor_updater` and `governor_fleet` ([docs/ota.md](docs/ota.md#as-built)), with the update drill (`scripts/update-drill.sh`) through a report from the wrong site's certificate, a forged targets list, expired metadata, a changed bundle, a resumed download, the canary ring first, a rollback and the security floor; the units in `deploy/` ([docs/deployment.md](docs/deployment.md)), checked by `systemd-analyze verify`; the TPM key checked against swtpm (`scripts/tpm-check.sh`). The node's kernel goes through the same updater (milestone 6 below) |
 | 4d Remote access | Short SSH certificates for one site and one role, an outbound tunnel to a relay, the PLC only through a grant that names it, a reaper for sessions that outlive their grant, and revocation through the update channel, with the threat model | Built, checked in CI's container, not run on the box or a real relay: `governor_access` and `governor_reaper` ([docs/remote-access.md](docs/remote-access.md#as-built)), the gateway's sshd, the tunnel and the reaper's units in `deploy/`, and the access drill (`scripts/access-drill.sh`) through grants for the PLC and a shell, refused certificates, a grant running out mid-session, the relay going away and back, and a revocation carried by the updater |
-| Specs | How the node's loader is authenticated | Open: [docs/ota.md](docs/ota.md#how-the-loader-is-authenticated) |
+| Secure Boot | The loader checked by the firmware: UEFI Secure Boot with the project's own platform key, key exchange key and db, made offline, enrolled by an app of our own, and the loader signed with the db key | Built, checked in QEMU under TCG, not enrolled on the box: [docs/secure-boot.md](docs/secure-boot.md), `scripts/secure-boot-keys.sh` for the keys, `governor_enroll` for setup mode, `cargo xtask sign-loader`, and `scripts/secure-boot-check.sh` in `scripts/ci.sh`, which enrolls test keys into OVMF's Secure Boot build and shows a signed loader booting and unsigned, altered and other-key loaders refused. Enrolling on the box waits for its BIOS 2.0 update. [docs/ota.md](docs/ota.md#how-the-loader-is-authenticated) had left this open |
+| Attestation | The TPM's word for what the node booted: the kernel measured into PCR 12, a quote of PCRs 7 and 12 over the gateway's nonce, checked at the gateway, and leases withheld from a start that isn't verified | Built, checked in QEMU under TCG with swtpm, not run on the box: [docs/attestation.md](docs/attestation.md), the loader's measurement and quote through EFI_TCG2 with an ECC P-256 key (the box's TPM has the ROCA flaw), the node's attestation block on the link, the gateway's `--attest` check with its two pins and `--attest-require`, and `scripts/attest-check.sh` in `scripts/ci.sh` |
 | Boot before milestone 5 | Our own GDT, TSS (an IST stack for double faults) and IDT, whose handlers print the vector, error code, RIP and CR2 on COM1; our own page tables and stack in loader data, devices uncached; reserved, ACPI NVS and runtime-services memory never handed out | Built, checked in QEMU under TCG, not run on the box: the [boot](#how-it-boots), with unit tests on the tables' bits, and fault drills in `scripts/ci.sh`, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), each ending in its line from our own IDT |
 | 4.2 Kernel loading | The kernel carried inside the loader with `include_bytes!`, copied into loader-code pages and relocated before ExitBootServices | Built, checked in QEMU under TCG, not run on the box: an ELF loader for static position-independent kernels, with unit tests on made-up images (segments, permissions, relocations and what it refuses), its relocations counted in the boot log |
 | 4.3 Handoff | The loader jumps to the kernel on its own stack and page tables, handing over a `Handoff`: the boot information and the memory map | Built, checked in QEMU under TCG, not run on the box: `governor_proto`'s `Handoff`, with a magic number and version the kernel checks, and its tests |
@@ -48,7 +49,8 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | COM ports from ACPI | COM1 to COM4's addresses and IRQs from the ACPI namespace, COM3 and COM4 sharing IRQ 7, routed through the I/O APIC | Built, checked in QEMU under TCG, not run on the box: a scan of the DSDT and SSDTs for 16550s with its tests, and a boot with COM3 away from its legacy address, found where QEMU's DSDT puts it. A `_CRS` written as a method, which the box's may be, is counted, not read |
 | Netboot | The image over PXE from the workstation: `cargo xtask netboot`, dnsmasq on a dedicated adapter, and a unit bound to it | Built, checked in QEMU and in CI's container, not run on the workstation or the box: [docs/netboot.md](docs/netboot.md), a PXE boot from QEMU's own TFTP server in `scripts/ci.sh`, and dnsmasq run with the bench's config on a veth pair, its DHCP offers and TFTP checked |
 | 5 Control on the node | The core on bare-metal Embassy, with Modbus RTU to the gateway on COM3 and to the field on COM2, the 16550 with parity and RTU's timing, the control step in the timer's interrupt, and a watchdog as the backstop | Built, checked in QEMU under TCG, not run on the box: the node as Embassy tasks in the kernel, the gateway's [link to it](#the-nodes-link) and the node's field bus, each with its rules apart from its I/O and unit and property tests; the node in QEMU under the [outage drill](#the-outage-drill), driving the battery simulator over RTU on a simulated field bus with each profile; the [KVM option](#the-kvm-option); and the [watchdog](#the-watchdog), the firmware's reset of a hung node checked against QEMU's TCO by `scripts/watchdog-check.sh`. RS-485 on COM2, the line's timing on real wires, the Super I/O's watchdog and JWD1 wait for the box |
-| 6 and 7 The node's updates and network | The kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md). The kernel's split from the loader, which the roadmap put in milestone 6, is built (the boot rows above); the node's updates are not |
+| 6 The node's updates | The kernel signed and checked by the loader, two slots with a fallback, the security floor, netboot from the Level 3 host with both slots there, and the updater taking the node's kernel through a trial | Built, checked in QEMU under TCG, not run on the box: [docs/signed-boot.md](docs/signed-boot.md) (the kernel signed with Ed25519 at build time, the loader's choice between the slots and its built-in kernel, the floor in a UEFI variable, and the watchdog armed for a kernel on trial), the node's [boot block and restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node), the updater's [node trial](docs/ota.md#the-nodes-kernel), and three checks in `scripts/ci.sh`: `signed-boot-check.sh`, `node-restart-check.sh` and the [node update drill](docs/ota.md#the-node-update-drill), where a good kernel is confirmed, a forged one and one below the floor are refused, and a kernel that never starts its node and one that hangs are rolled back, the node reset by QEMU's TCO each time. The box's PXE boot, its flash keeping the floor and its Super I/O's watchdog are on the checkoff list |
+| 7 The node's network | An I210 driver with Modbus TCP and no OS | Planned: described in [docs/roadmap.md](docs/roadmap.md) |
 | DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
 
 Next: the node on the box: COM2's RS-485 check, RTU's timing on the real lines and the watchdog's reset through JWD1. Then milestone 6, the node's updates.
@@ -110,8 +112,11 @@ argus_governor/
 │   ├── boot/                   governor_boot: signed kernels and which one boots, without I/O (docs/signed-boot.md)
 │   │   └── src/
 │   │       ├── signature.rs        the detached signature: its format, the Ed25519 check and the signing
-│   │       ├── choice.rs           the slots' order, each verdict, the security floor and its variable
+│   │       ├── choice.rs           the slots' order, each verdict, the security floor and its variable, and the trial
+│   │       ├── secure_boot.rs      Secure Boot's variables: signed variable files, the enrollment order and its refusals
+│   │       ├── tpm.rs              TPM 2.0 commands and replies for the measurement and the quote, and the quote's parts
 │   │       └── bin/governor_sign.rs  makes the node release key, signs and checks a kernel
+│   ├── enroll/                 governor_enroll (x86_64-unknown-uefi): writes our own Secure Boot keys in setup mode (docs/secure-boot.md)
 │   ├── core/                   governor_core: the site controller's logic, without I/O
 │   │   ├── src/
 │   │   │   ├── lib.rs
@@ -130,6 +135,7 @@ argus_governor/
 │   ├── gateway/                governor_gateway: the Linux service at the site
 │   │   └── src/
 │   │       ├── main.rs             the service: leases relayed to the node, its telemetry read back, a sample every second
+│   │       ├── attest.rs           the node's attestation checked: the quote, the pins, the nonces kept in the netboot root
 │   │       ├── clock.rs            the clock the links and the node inside the gateway share, which counts through a suspend
 │   │       ├── health.rs           the site's health report: the lease, the backlog, replays and thinning
 │   │       ├── link.rs             the JSON-lines link to the primary host: the I/O the core's link rules ask for
@@ -171,6 +177,9 @@ argus_governor/
 │   │       ├── kernel.rs           the kernel: chosen from the slots or its own image, checked, copied into loader code and relocated
 │   │       ├── medium.rs           the boot medium it came from, a disk or a TFTP server, read for the slots
 │   │       ├── floor.rs            the security floor's UEFI variable, read and raised
+│   │       ├── watchdog.rs         the watchdog armed for a kernel on trial, the Super I/O's or the firmware's
+│   │       ├── secure_boot.rs      whether the firmware checked this loader: SecureBoot and SetupMode
+│   │       ├── tpm.rs              the kernel measured into PCR 12 through EFI_TCG2, and the quote over the gateway's nonce
 │   │       ├── memory.rs           the pages it takes before ExitBootServices: tables, stack, the map
 │   │       ├── firmware_serial.rs  SerialPort over the UEFI Serial I/O protocol
 │   │       ├── halt.rs             how the hardware image stops: cli; hlt
@@ -269,6 +278,7 @@ argus_governor/
 │   │   ├── src/
 │   │   │   ├── main.rs             the command line, and the I/O the update's states ask for
 │   │   │   ├── machine.rs          the update's states, without I/O: the state, the time and an input in, actions out
+│   │   │   ├── node.rs             the node's kernel slots on the TFTP root, a node bundle's check, and the node's report
 │   │   │   ├── check.rs            the TUF client: root, timestamp, snapshot, targets and rollout, checked in order
 │   │   │   ├── metadata.rs         TUF's metadata, and what the site trusts
 │   │   │   ├── canonical.rs        canonical JSON, what signatures are made over
@@ -319,6 +329,7 @@ argus_governor/
 │       └── netboot.sh                      installs them, and refuses an adapter on a real network
 ├── docs/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
+│   ├── attestation.md          the node's attestation: the measurement, the quote, the gateway's check and the lease gate
 │   ├── deployment.md           the units, the network, the state disk, host OS updates and the TPM key
 │   ├── dnp3.md                 DNP3: how store-and-forward would map onto it, planned, no code
 │   ├── netboot.md              the node's image over PXE: the xtask command, QEMU, dnsmasq on the bench
@@ -334,7 +345,9 @@ argus_governor/
 │   ├── references.md           public specifications and documents the code follows
 │   ├── register-map.md         the register map: the battery's, simulated, and the PLC's trip
 │   ├── remote-access.md        remote access and the threat model: the specification, and as built
-│   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist, planned
+│   ├── roadmap.md              milestones 5 to 7, the UEFI handoff and the RTU checklist
+│   ├── secure-boot.md          Secure Boot with our own keys: making them, enrolling them, signing the loader
+│   ├── signed-boot.md          signed kernels, the A/B choice, the security floor and the trial's watchdog
 │   └── sparkplug.md            Sparkplug B: the topics, birth and death, the session rules, the metrics and site health
 ├── plc/                        the PLC's trip, for the Arduino Opta under OpenPLC v4
 │   ├── governor_plc/           the OpenPLC Editor project: the program, its task, the board and the Modbus server
@@ -393,14 +406,19 @@ argus_governor/
 │   ├── tpm-check.sh            the site key in a TPM, against swtpm: its policy, a TLS handshake, a changed PCR
 │   ├── update-drill.sh         an update server and two sites through every case docs/ota.md lists
 │   ├── access-drill.sh         remote access on loopback: grants, refusals, the reaper, an outage, a revocation
+│   ├── attest-check.sh         the node's attestation in QEMU with swtpm: the quote verified, refused and the lease withheld
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
 │   ├── node-kvm-check.sh       the KVM option's launch script without KVM: its refusals, its command line, and a boot under TCG
 │   ├── node-restart-check.sh   the gateway's restart request in QEMU: a stale one dropped, the node's own taken and the node booted again
+│   ├── node-update-drill.sh    the updater taking the node's kernel through five cases, with the node netbooted in QEMU
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
 │   ├── plc-defines.sh          compares the editor's comms block for the Opta with the one the project states
 │   ├── outage-drill.sh         the host and the gateway through five failures, the last with the node in QEMU on a simulated field bus, then both promises, the node's timing and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link; with --plc, drill 2, the PLC tripping on its own
 │   ├── qemu-run.sh             boots an ESP directory (or with --netboot a TFTP root) in QEMU and maps the exit code
+│   ├── qemu-wdat.py            writes a WDAT for q35's TCO watchdog, for the checks that reset the node
+│   ├── secure-boot-check.sh    our own keys enrolled into OVMF's Secure Boot build: a signed loader boots, the others don't
+│   ├── secure-boot-keys.sh     makes the project's PK, KEK and db keys and their signed variable files, offline
 │   ├── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
 │   ├── signed-boot-check.sh    the loader's choice of signed kernel in QEMU: the slots, the fallbacks, the floor, over TFTP too
 │   └── watchdog-check.sh       the node's watchdog in QEMU: fed while healthy, and a hung node reset by q35's TCO
@@ -478,20 +496,23 @@ Expected output of `cargo xtask run --tcg` with Ubuntu 22.04's QEMU 6.2, without
 
 ```text
 xtask: qemu ESP ready at target/boot/qemu/debug/esp
-  EFI/BOOT/BOOTX64.EFI        2870784 bytes, with the kernel inside (2477232 bytes)
+  EFI/BOOT/BOOTX64.EFI        5356032 bytes, with the kernel inside (4639952 bytes)
+  the kernel signed as version 0.1.0, security version 1, by this checkout's development key (not for a site)
 qemu-run: TCG by request: every instruction is checked against Denverton-v2.
-BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 Hello, Atom! (UEFI)
 Hello, Atom! (UEFI)
 Hello from bare metal: boot services exited
 Our own GDT, TSS and IDT are loaded, with double faults on their own stack
 Our own page tables are loaded: 17 ranges, 5 of them devices (uncached), in 20 tables at 0x7e0dd000; only code is executable
+Secure Boot is off: the firmware is in setup mode, with no platform key
 The security floor: 0, as no floor was ever set
 Kernel slots: from the disk the loader came from; no try file, so only the built-in kernel
   the built-in kernel: boots: version 0.1.0, security version 1
 The kernel's signature holds: the built-in kernel, version 0.1.0, security version 1, by the node release key
-The kernel is loaded: 248 KiB at 0x7e08a000, 855 relocations applied, entry at 0x7e09b390
+The kernel is loaded: 648 KiB at 0x7e026000, 2315 relocations applied, entry at 0x7e0487b0
+No TPM 2.0 through the firmware: the kernel isn't measured
 Running on our own stack: 64 KiB at 0x7e0cd000, with an unmapped guard page below it
 inventory:
   cpu: GenuineIntel, family 6, model 0x5f, stepping 1: Intel Atom Processor (Denverton)
@@ -499,7 +520,7 @@ inventory:
   has: sse4.2 popcnt movbe aes rdrand
   lacks: sha rdseed avx avx2 fma bmi1 bmi2 lzcnt x2apic tsc-deadline invariant-tsc
   tsc: CPUID 0x15: crystal 0 Hz, ratio 0/0, no frequency
-  memory: 8191 MiB of RAM, 8180 MiB free (6141 MiB above 4 GiB), RAM ends at 0x280000000, 127 map entries
+  memory: 8191 MiB of RAM, 8177 MiB free (6138 MiB above 4 GiB), RAM ends at 0x280000000, 127 map entries
   acpi: RSDP at 0x7fb7d014
   acpi tables: APIC FACP HPET MCFG WAET, checksums good
   local apic: at 0xfee00000, APIC IDs 0 1 2 3
@@ -516,21 +537,21 @@ inventory:
   pci 00:1f.0: 8086:2918, class 06.01.00
   pci 00:1f.2: 8086:2922, class 01.06.01, BAR4 io 0x6040 32 bytes, BAR5 mem32 0xc0000000 4 KiB
   pci 00:1f.3: 8086:2930, class 0c.05.00, BAR4 io 0x6000 64 bytes
-Handing over to the kernel at 0x7e09b390
-Hello from the kernel: 248 KiB at 0x7e08a000, handed 127 memory regions, page tables at 0x7e0dd000 and a 64 KiB stack at 0x7e0cd000
+Handing over to the kernel at 0x7e0487b0
+Hello from the kernel: 648 KiB at 0x7e026000, handed 127 memory regions, page tables at 0x7e0dd000 and a 64 KiB stack at 0x7e0cd000
 This kernel is the built-in kernel: version 0.1.0, security version 1, security floor 0
-Frames to hand out: 8180 MiB of free RAM; never handed out: 262656 KiB reserved, 2024 KiB ACPI NVS, 3608 KiB runtime services, 5208 KiB the loader's
+Frames to hand out: 8177 MiB of free RAM; never handed out: 262656 KiB reserved, 2024 KiB ACPI NVS, 3608 KiB runtime services, 8036 KiB the loader's
 COM ports: COM1 at 0x3f8 on IRQ 4 (ACPI's COM1), COM2 none, COM3 none, COM4 none
 Interrupts: both 8259s masked, local APIC 0 (version 0x14) in xAPIC mode; the I/O APIC routes IRQ 4 (GSI 4) to 0x24, IRQ 3 (GSI 3) to 0x23 masked, IRQ 7 (GSI 7) to 0x27 masked, the rest masked
-Time: CPUID leaf 0x15 gives no TSC frequency; the HPET (100.000 MHz, 64-bit) measures it at 2091.686 MHz; the TSC isn't invariant. The clock is the HPET at 100.000 MHz; wake-ups come from the local APIC timer in one-shot mode at 996.072 MHz, measured against the HPET
+Time: CPUID leaf 0x15 gives no TSC frequency; the HPET (100.000 MHz, 64-bit) measures it at 2291.409 MHz; the TSC isn't invariant. The clock is the HPET at 100.000 MHz; wake-ups come from the local APIC timer in one-shot mode at 996.390 MHz, measured against the HPET
 COM1's IRQ 4 arrived through the I/O APIC at vector 0x24
-Hello from an Embassy task, after four 25 ms timers that took 102061 us by the kernel's clock, with the CPU halted 4 times while it waited
+Hello from an Embassy task, after four 25 ms timers that took 102512 us by the kernel's clock, with the CPU halted 4 times while it waited
 qemu-run: PASS
 ```
 
 `cargo run` prints the same without the `TCG by request` line, except that under KVM the inventory's hypervisor, feature and TSC lines differ, as [Hardware inventory](#hardware-inventory) describes.
 
-The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The next lines are the loader moving off everything the firmware left: its own descriptor tables and page tables, which kernel it chose and why ([docs/signed-boot.md](docs/signed-boot.md): the security floor, the medium's slots, each candidate's verdict and the signature that holds), that kernel copied and relocated, and its own stack; then the inventory. From `Hello from the kernel` on, the kernel runs: it reports what it was handed and which kernel it is, which memory it will and won't hand out, where the COM ports are, how interrupts are routed and which clock it keeps time with, shows COM1's interrupt arriving, and runs an Embassy task that waits on four 25 ms timers in turn with the CPU halted. [How it boots](#how-it-boots) has each step. Under KVM the Time line differs (the TSC is measured at the host's rate, and on a host with an invariant TSC and `QEMU_CPU_FLAGS=+invtsc` it becomes the clock, with TSC-deadline wake-ups).
+The first greeting goes to the UEFI console (ConOut), which the firmware routes to COM1 through its terminal driver. The second goes through the firmware's Serial I/O protocol. The third is written after ExitBootServices, straight to the 16550's registers. The next lines are the loader moving off everything the firmware left: its own descriptor tables and page tables, whether the firmware checked it ([Secure Boot](docs/secure-boot.md)), which kernel it chose and why ([docs/signed-boot.md](docs/signed-boot.md): the security floor, the medium's slots, each candidate's verdict and the signature that holds), that kernel copied and relocated, its measurement into the TPM ([docs/attestation.md](docs/attestation.md); QEMU has none unless swtpm is attached), and its own stack; then the inventory. From `Hello from the kernel` on, the kernel runs: it reports what it was handed and which kernel it is, which memory it will and won't hand out, where the COM ports are, how interrupts are routed and which clock it keeps time with, shows COM1's interrupt arriving, and runs an Embassy task that waits on four 25 ms timers in turn with the CPU halted. [How it boots](#how-it-boots) has each step. Under KVM the Time line differs (the TSC is measured at the host's rate, and on a host with an invariant TSC and `QEMU_CPU_FLAGS=+invtsc` it becomes the clock, with TSC-deadline wake-ups).
 
 ### Exit status
 
@@ -558,14 +579,14 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 8. both images booted under TCG: the QEMU image must report success, with its Embassy task's four 25 ms timers run out on the HPET clock and each woken by the APIC timer (the CPU halted at least four times, so every interrupt was ended), once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
 9. the [KVM option](#the-kvm-option)'s launch script (`scripts/node-kvm-check.sh`): its refusals, the command line it prints, its `prepare` against a stand-in for sysfs, and the hardware image with a node configuration booted through it under TCG, with a gateway hearing the node on COM3;
-10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL; then the loader's [choice of signed kernel](docs/signed-boot.md) (`scripts/signed-boot-check.sh`): the slots, the fallbacks, the security floor kept across boots, and the slots over TFTP; and the gateway's [restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node) (`scripts/node-restart-check.sh`): a stale one dropped, and the node's own taken, the node reset and booted again;
+10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL; then the loader's [choice of signed kernel](docs/signed-boot.md) (`scripts/signed-boot-check.sh`): the slots, the fallbacks, the security floor kept across boots, and the slots over TFTP; the gateway's [restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node) (`scripts/node-restart-check.sh`): a stale one dropped, and the node's own taken, the node reset and booted again; [Secure Boot](docs/secure-boot.md) with test keys enrolled into OVMF's Secure Boot build (`scripts/secure-boot-check.sh`): the enrollment app's refusals, a signed loader booting and unsigned, altered and other-key loaders refused; and the node's [attestation](docs/attestation.md) with swtpm (`scripts/attest-check.sh`): the measurement, an unpinned quote, a wrong PCR 7, a verified start before and after a restart, a nonce replaced after the loader read it, the key's name against tpm2-tools', and a node with no TPM, with the leases withheld where they must be;
 11. the dependency policy in `deny.toml` (`cargo deny`);
 12. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 13. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
 14. drill 2, [the PLC tripping on its own](#drill-2-the-plc-trips-on-its-own) (`scripts/outage-drill.sh --plc`);
 15. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
 16. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
-17. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
+17. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`), then the [node update drill](docs/ota.md#the-node-update-drill) (`scripts/node-update-drill.sh`), with the node netbooted in QEMU under TCG;
 18. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, the serial ports visible to the units that open them, the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's, and the [netboot server](docs/netboot.md#whats-checked-where): its refusals, and dnsmasq's DHCP offers and TFTP answers on a veth pair, which skips without CAP_NET_ADMIN except in CI;
 19. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
 20. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
@@ -585,7 +606,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The Sparkplug session](#the-sparkplug-sessions-states): down, connecting, waiting for the host and born, in `crates/sparkplug/src/session.rs`. The gateway runs it unless `--uplink json` says otherwise.
 - [The host's side of the session](#the-hosts-side-of-the-session): each node unknown, born, or not born with a rebirth asked for, in `crates/sparkplug/src/host.rs`.
 - [The MQTT client's session](#the-mqtt-client): down, waiting for the CONNACK and connected, in `crates/mqtt/src/client.rs`, run over a stream by `crates/mqtt/src/connection.rs`. The gateway, the stand-in host and the decoder adapter use it for their Sparkplug links.
-- [An update](docs/ota.md#the-updates-states): from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state, in `crates/updater/src/machine.rs`, for the gateway and the host OS. The node's kernel follows with milestone 6.
+- [An update](docs/ota.md#the-updates-states): from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state, in `crates/updater/src/machine.rs`, for the gateway, the host OS and the node's kernel, which has a trial of its own.
 - [A grant](docs/remote-access.md#as-built): requested, active, ended or revoked, replayed from the record in `crates/access/src/ledger.rs`, which refuses an approval twice, after a revocation, or out of order.
 - [The reaper's sessions](docs/remote-access.md#the-reaper): watched from the accepted line until the grant's end or its revocation, each ended once, in `crates/access/src/reaper.rs`, with no I/O; `governor_reaper` follows sshd's log and ends the processes.
 - [The watchdog's feeding](#the-watchdog): feeding, waiting and starving, in `governor_node::watchdog`, with no I/O; the node's control step acts on it.

@@ -1,6 +1,6 @@
 # Signed kernels and the A/B choice
 
-**Built: the loader reads the slots from its boot medium, checks each kernel's signature and keeps the floor, checked in QEMU under TCG from a disk and over TFTP, and not run on the box.** Milestone 6's loader checks an Ed25519 signature over the kernel before it jumps, and chooses between two slots of kernels with a fallback. This page says what a signed kernel is, which kernel boots, and how the security floor rises. The rules are in `crates/boot`, with no I/O, so the loader, the build machine's signing command and the updater share them.
+**Built: the loader reads the slots from its boot medium, checks each kernel's signature, keeps the floor and arms the watchdog for a kernel on trial, checked in QEMU under TCG from a disk and over TFTP, and not run on the box.** Milestone 6's loader checks an Ed25519 signature over the kernel before it jumps, and chooses between two slots of kernels with a fallback. This page says what a signed kernel is, which kernel boots, and how the security floor rises. The rules are in `crates/boot`, with no I/O, so the loader, the build machine's signing command and the updater share them.
 
 ## A signed kernel
 
@@ -50,6 +50,16 @@ Two odd states:
 - **The variable holds something that isn't a floor** (another length, other attributes). Only code running before a handoff can write it, so this is a bug or a loader that isn't ours. Nothing boots until it's cleared by hand, because any floor the loader picked could be a downgrade.
 
 The loader reads the floor before it chooses and raises it, if the chosen kernel raises it, before it leaves the firmware: after that, with boot-services access only, the variable is out of its reach too.
+
+## A kernel on trial
+
+A slot without `confirmed` beside it boots on trial: the updater has switched to it and is waiting to hear from it. A new kernel that hangs before its node starts, or never starts it, never arms the node's watchdog, and the updater can't restart a node that doesn't answer, so its rollback would wait for a power cycle. So before the loader jumps to a kernel on trial it arms the watchdog the kernel would have taken, for 60 s: the box's NCT6106D when it answers, the firmware's WDAT otherwise, as the kernel chooses. A kernel that starts its node arms the same watchdog for its own timeout, which takes over. One that doesn't is reset, and the loader then boots what `try` names by then: the same slot while the trial lasts, the confirmed one once the updater has rolled it back. A confirmed slot and the built-in kernel boot without it, as a bench build that only boots and halts must. With no watchdog to arm, the loader says so and boots the kernel anyway, unwatched:
+
+```text
+The kernel is on trial: the watchdog is armed for it, the firmware's (WDAT), 100 counts (60000 ms)
+```
+
+The chipset's TCO, behind the WDAT under QEMU, resets at its second timeout, so there the reset comes twice the timeout after. The node update drill ([docs/ota.md](ota.md#the-node-update-drill)) shows both a kernel that never starts its node and one that hangs being reset this way and rolled back.
 
 ## How it's checked
 
