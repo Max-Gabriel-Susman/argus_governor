@@ -1,0 +1,442 @@
+use std::boxed::Box;
+use std::vec::Vec;
+
+use governor_core::lease::{IssuerId, LeaseStatus};
+use governor_core::units::{Vars, Watts};
+use governor_modbus::Pdu;
+use governor_modbus::rtu::line::Format;
+use governor_modbus::{Exception, WRITE_MULTIPLE_REGISTERS};
+use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
+
+use super::*;
+use crate::config::{Battery as Wired, Config as NodeConfig, Serial};
+use crate::runtime::Runtime;
+use crate::site;
+
+const NONCE: BootNonce = BootNonce(0x0000_1234_5678_9ABC);
+
+fn at(ms: u64) -> Instant {
+    Instant::from_millis(ms)
+}
+
+fn config() -> Config {
+    Config::new(Format::rtu(19_200))
+}
+
+fn node(now: Instant) -> Runtime {
+    let wired = NodeConfig {
+        link: Serial::rtu(19_200),
+        field: None,
+        battery: Wired::Simulated,
+    };
+    Runtime::new(&wired, NONCE, now).unwrap()
+}
+
+fn lease(sequence: u32, watts: i32, duration_ms: u64) -> Lease {
+    Lease {
+        issuer: site::HOST,
+        boot_nonce: NONCE,
+        sequence,
+        setpoint: Watts(watts),
+        reactive: Vars(0),
+        duration: Duration::from_millis(duration_ms),
+    }
+}
+
+/// The master's next frame at `now`, split, or where it waits.
+fn next(master: &mut Master, now: Instant) -> Result<(u8, Vec<u8>), Instant> {
+    let mut out = [0; MAX_ADU];
+    match master.poll(now, &mut out) {
+        Action::Send(len) => {
+            let (address, pdu) = rtu::split(&out[..len]).unwrap();
+            Ok((address, pdu.to_vec()))
+        }
+        Action::Wait(until) => Err(until),
+    }
+}
+
+/// The node's reply to a frame, as the line would hand it to the master.
+fn answer(node: &mut Runtime, frame: &(u8, Vec<u8>), now: Instant) -> Option<(u8, Vec<u8>)> {
+    let mut out = [0; MAX_ADU];
+    let n = node.link_frame(frame.0, &frame.1, now, &mut out)?;
+    let (address, pdu) = rtu::split(&out[..n]).unwrap();
+    Some((address, pdu.to_vec()))
+}
+
+fn events(master: &mut Master) -> Vec<Event> {
+    core::iter::from_fn(|| master.next_event()).collect()
+}
+
+/// One whole exchange at `now`: the master's request, the node's reply,
+/// and the events it left.
+fn exchange(master: &mut Master, node: &mut Runtime, now: Instant) -> Vec<Event> {
+    let frame = next(master, now).expect("a request to send");
+    if let Some((address, pdu)) = answer(node, &frame, now) {
+        master.received(address, &pdu);
+    }
+    events(master)
+}
+
+fn telemetry(events: &[Event]) -> Option<Telemetry> {
+    events.iter().rev().find_map(|e| match e {
+        Event::Telemetry(t) => Some(*t),
+        _ => None,
+    })
+}
+
+#[test]
+fn it_reads_the_telemetry_at_once_and_then_once_a_period() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    let got = exchange(&mut master, &mut node, at(0));
+    let t = telemetry(&got).expect("the telemetry");
+    assert_eq!(t.boot_nonce, NONCE);
+    assert_eq!(t.lease, LeaseStatus::NeverHeld);
+    assert_eq!(master.boot_nonce(), Some(NONCE));
+    assert_eq!(next(&mut master, at(10)), Err(at(200)));
+    assert_eq!(next(&mut master, at(199)), Err(at(200)));
+    assert!(telemetry(&exchange(&mut master, &mut node, at(200))).is_some());
+}
+
+#[test]
+fn a_lease_is_relayed_with_the_time_it_was_held_taken_off() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    master.offer(&lease(1, 2000, 6000), at(50));
+    let frame = next(&mut master, at(80)).unwrap();
+    assert_eq!(frame.0, UNIT);
+    let Ok(Request::WriteMultipleRegisters { address, values }) = Request::decode(&frame.1) else {
+        panic!("a write of the lease block, not {:?}", frame.1);
+    };
+    assert_eq!(address, LEASE);
+    let mut words = [0; LEASE_LEN];
+    values.copy_to(&mut words).unwrap();
+    let sent = super::super::decode_lease(&words).unwrap();
+    assert_eq!(sent.duration, Duration::from_millis(5970));
+    let reply = answer(&mut node, &frame, at(80)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(events(&mut master), [Event::Accepted { sequence: 1 }]);
+    // The node holds it 5970 ms from when it came off its wire: no longer
+    // than the gateway would have.
+    match node.telemetry(at(80)).lease {
+        LeaseStatus::Valid { remaining, .. } => {
+            assert_eq!(remaining, Duration::from_millis(5970))
+        }
+        other => panic!("a valid lease, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_refused_lease_comes_with_the_controllers_reason_from_the_telemetry() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    master.offer(&lease(5, 2000, 6000), at(10));
+    assert_eq!(
+        exchange(&mut master, &mut node, at(10)),
+        [Event::Accepted { sequence: 5 }]
+    );
+    // The same sequence again is stale: exception 3, then the read at once.
+    master.offer(&lease(5, 2000, 6000), at(20));
+    assert_eq!(exchange(&mut master, &mut node, at(20)), []);
+    let got = exchange(&mut master, &mut node, at(21));
+    assert_eq!(
+        got[0],
+        Event::Refused {
+            sequence: 5,
+            why: Some(Rejected::StaleSequence)
+        }
+    );
+    assert!(telemetry(&got).is_some());
+    // A lease quoting another nonce, and one from another issuer.
+    for (sequence, wrong, why) in [
+        (
+            6,
+            Lease {
+                boot_nonce: BootNonce(7),
+                ..lease(6, 1000, 6000)
+            },
+            Rejected::WrongBootNonce,
+        ),
+        (
+            7,
+            Lease {
+                issuer: IssuerId(9),
+                ..lease(7, 1000, 6000)
+            },
+            Rejected::WrongIssuer,
+        ),
+    ] {
+        master.offer(&wrong, at(30));
+        assert_eq!(exchange(&mut master, &mut node, at(30)), []);
+        assert_eq!(
+            exchange(&mut master, &mut node, at(31))[0],
+            Event::Refused {
+                sequence,
+                why: Some(why)
+            }
+        );
+    }
+}
+
+#[test]
+fn a_write_refused_for_its_address_is_refused_without_a_reason() {
+    let mut master = Master::new(config(), at(0));
+    master.offer(&lease(1, 2000, 6000), at(0));
+    next(&mut master, at(0)).unwrap();
+    let mut pdu = [0; 2];
+    Response::Exception(Exception {
+        function: WRITE_MULTIPLE_REGISTERS,
+        code: ExceptionCode::IllegalDataAddress,
+    })
+    .encode(&mut pdu)
+    .unwrap();
+    master.received(UNIT, &pdu);
+    assert_eq!(
+        events(&mut master),
+        [Event::Refused {
+            sequence: 1,
+            why: None
+        }]
+    );
+}
+
+#[test]
+fn a_lease_with_nothing_left_is_never_sent() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    master.offer(&lease(1, 2000, 300), at(10));
+    // Held for 300 ms: nothing of it left, so the next request is the
+    // periodic read.
+    let frame = next(&mut master, at(310)).unwrap();
+    assert!(matches!(
+        Request::decode(&frame.1),
+        Ok(Request::ReadHoldingRegisters { .. })
+    ));
+    assert_eq!(events(&mut master), [Event::Expired { sequence: 1 }]);
+}
+
+#[test]
+fn a_write_whose_reply_was_lost_is_settled_by_the_telemetry() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    // The node takes the write, but its reply never arrives.
+    master.offer(&lease(3, 2000, 6000), at(10));
+    let frame = next(&mut master, at(10)).unwrap();
+    assert!(answer(&mut node, &frame, at(10)).is_some());
+    // 35 bytes at 19200 8E1 (about 20 ms) and then the 250 ms timeout.
+    let Err(deadline) = next(&mut master, at(11)) else {
+        panic!("waiting for the reply");
+    };
+    assert_eq!(
+        deadline,
+        at(10).saturating_add(Duration::from_nanos(35 * 572_917) + config().timeout)
+    );
+    let got = exchange(&mut master, &mut node, deadline);
+    assert_eq!(got[0], Event::Accepted { sequence: 3 });
+    assert_eq!(master.timeouts(), 1);
+    // A write that never reached the node at all.
+    master.offer(&lease(4, 2000, 6000), at(400));
+    next(&mut master, at(400)).unwrap();
+    let got = exchange(&mut master, &mut node, at(700));
+    assert_eq!(got[0], Event::Unconfirmed { sequence: 4 });
+    assert_eq!(master.timeouts(), 2);
+}
+
+#[test]
+fn a_new_lease_waits_for_the_last_to_be_settled() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut node, at(0));
+    master.offer(&lease(3, 2000, 6000), at(10));
+    next(&mut master, at(10)).unwrap();
+    master.offer(&lease(4, 2500, 6000), at(100));
+    // The timeout passes: the read that settles lease 3 goes before lease 4.
+    let frame = next(&mut master, at(300)).unwrap();
+    assert!(matches!(
+        Request::decode(&frame.1),
+        Ok(Request::ReadHoldingRegisters { .. })
+    ));
+    let reply = answer(&mut node, &frame, at(300)).unwrap();
+    master.received(reply.0, &reply.1);
+    assert_eq!(events(&mut master)[0], Event::Unconfirmed { sequence: 3 });
+    assert_eq!(
+        exchange(&mut master, &mut node, at(301)),
+        [Event::Accepted { sequence: 4 }]
+    );
+}
+
+#[test]
+fn a_new_boot_nonce_says_the_node_started_again() {
+    let mut first = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    exchange(&mut master, &mut first, at(0));
+    let wired = NodeConfig {
+        link: Serial::rtu(19_200),
+        field: None,
+        battery: Wired::Simulated,
+    };
+    let mut second = Runtime::new(&wired, BootNonce(99), at(150)).unwrap();
+    assert_eq!(
+        exchange(&mut master, &mut second, at(200)),
+        [Event::Restarted {
+            was: NONCE,
+            now: BootNonce(99)
+        }]
+    );
+    assert_eq!(master.boot_nonce(), Some(BootNonce(99)));
+}
+
+#[test]
+fn frames_for_another_unit_or_unasked_for_are_strays() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    let frame = next(&mut master, at(0)).unwrap();
+    let reply = answer(&mut node, &frame, at(0)).unwrap();
+    master.received(UNIT + 1, &reply.1);
+    assert_eq!(master.strays(), 1);
+    master.received(reply.0, &reply.1);
+    assert!(telemetry(&events(&mut master)).is_some());
+    master.received(reply.0, &reply.1);
+    assert_eq!(master.strays(), 2);
+}
+
+#[test]
+fn a_reply_that_isnt_one_or_a_block_the_map_doesnt_allow_is_a_fault() {
+    let mut node = node(at(0));
+    let mut master = Master::new(config(), at(0));
+    // A write's answer to a read.
+    next(&mut master, at(0)).unwrap();
+    let mut pdu = [0; 5];
+    let n = Response::WriteMultipleRegisters {
+        address: LEASE,
+        quantity: LEASE_LEN as u16,
+    }
+    .encode(&mut pdu)
+    .unwrap();
+    master.received(UNIT, &pdu[..n]);
+    assert!(matches!(
+        events(&mut master)[..],
+        [Event::Fault(Fault::Protocol(_))]
+    ));
+    // A block of another version.
+    let mut words = node.telemetry(at(0)).encode();
+    words[0] = 2;
+    next(&mut master, at(500)).unwrap();
+    let mut pdu = [0; 2 + 2 * TELEMETRY_LEN];
+    let n = Response::ReadHoldingRegisters {
+        values: Registers::Words(&words),
+    }
+    .encode(&mut pdu)
+    .unwrap();
+    master.received(UNIT, &pdu[..n]);
+    assert_eq!(
+        events(&mut master),
+        [Event::Fault(Fault::Odd(Odd {
+            address: TELEMETRY,
+            value: 2
+        }))]
+    );
+    let _ = &mut node;
+}
+
+/// What each step of the random run does to the exchange in flight.
+#[derive(Clone, Copy, Debug)]
+enum Fate {
+    /// The request and the reply both arrive.
+    Through,
+    /// The request is lost.
+    LostRequest,
+    /// The node acts on the request, and its reply is lost.
+    LostReply,
+}
+
+fn fate() -> impl Strategy<Value = Fate> {
+    prop_oneof![
+        6 => Just(Fate::Through),
+        1 => Just(Fate::LostRequest),
+        1 => Just(Fate::LostReply),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+        ..ProptestConfig::default()
+    })]
+
+    /// Leases offered at random, some stale, with requests and replies lost
+    /// at random: no lease is settled more often than it was offered, the
+    /// master says a lease was accepted only when the node's controller
+    /// took it, and gives a reason for a refusal only when the node refused.
+    #[test]
+    fn every_lease_gets_one_true_outcome(
+        steps in proptest::collection::vec((fate(), proptest::option::of(0_u32..12), 1_u64..120), 1..120),
+    ) {
+        let mut node = node(at(0));
+        let mut master = Master::new(config(), at(0));
+        let mut now = 0_u64;
+        let mut offered: Vec<u32> = Vec::new();
+        // The sequences the node's controller took, once for each time.
+        let mut taken: Vec<u32> = Vec::new();
+        let mut refusals = 0_u32;
+        let mut settled: Vec<u32> = Vec::new();
+        for (fate, offer, wait) in steps {
+            now += wait;
+            node.step(at(now));
+            if let Some(sequence) = offer {
+                master.offer(&lease(sequence, 1000, 6000), at(now));
+                offered.push(sequence);
+            }
+            if let Ok(frame) = next(&mut master, at(now)) {
+                let reply = match fate {
+                    Fate::LostRequest => None,
+                    Fate::Through | Fate::LostReply => answer(&mut node, &frame, at(now)),
+                };
+                let t = node.telemetry(at(now));
+                if matches!(Request::decode(&frame.1), Ok(Request::WriteMultipleRegisters { .. }))
+                    && !matches!(fate, Fate::LostRequest)
+                {
+                    match t.last_offer {
+                        Some(Ok(())) => taken.push(t.last_sequence.unwrap()),
+                        _ => refusals += 1,
+                    }
+                }
+                if let (Fate::Through, Some((address, pdu))) = (fate, reply) {
+                    master.received(address, &pdu);
+                }
+            }
+            for event in events(&mut master) {
+                match event {
+                    Event::Accepted { sequence } => {
+                        prop_assert!(taken.contains(&sequence), "{sequence} accepted but never taken: {taken:?}");
+                        settled.push(sequence);
+                    }
+                    Event::Refused { sequence, why } => {
+                        // A reason comes only from a refusal at the node.
+                        prop_assert!(why.is_some(), "{sequence} refused with no reason");
+                        prop_assert!(refusals > 0, "{sequence} refused, but the node refused nothing");
+                        settled.push(sequence);
+                    }
+                    Event::Expired { sequence } | Event::Unconfirmed { sequence } => settled.push(sequence),
+                    Event::Restarted { .. } | Event::Fault(_) => {
+                        prop_assert!(false, "unexpected {event:?}");
+                    }
+                    Event::Telemetry(t) => prop_assert_eq!(t.boot_nonce, NONCE),
+                }
+            }
+        }
+        // No lease settled more often than it was offered. (A lease replaced
+        // while it waited to go out is never sent, and settles nothing.)
+        for sequence in &settled {
+            let times = settled.iter().filter(|s| s == &sequence).count();
+            let offers = offered.iter().filter(|s| s == &sequence).count();
+            prop_assert!(times <= offers, "{sequence} settled {times} times for {offers} offers");
+        }
+    }
+}
