@@ -16,6 +16,8 @@ governor_node = { workspace = true }
 # The Sparkplug B uplink, the default (given --certs DIR): its rules, and MQTT
 # over TLS.
 governor_sparkplug = { workspace = true }
+# The DNP3 outstation's rules, for the DNP3 uplink (--uplink dnp3).
+governor_dnp3 = { workspace = true }
 # The TPM quote's layout, for checking the node's attestation (--attest).
 governor_boot = { workspace = true }
 # ECDSA P-256 and SHA-256 for that check: ring, which the workspace has for

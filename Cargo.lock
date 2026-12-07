@@ -446,6 +446,7 @@ dependencies = [
  "getrandom 0.4.3",
  "governor_boot",
  "governor_core",
+ "governor_dnp3",
  "governor_modbus",
  "governor_mqtt",
  "governor_node",

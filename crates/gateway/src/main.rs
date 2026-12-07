@@ -6,10 +6,13 @@
 //! the gateway, with a simulated battery; `--node` reaches one over RTU on a
 //! TCP stream (QEMU's COM3) or a serial port. It reaches the primary host
 //! over Sparkplug B through a broker unless `--uplink json` asks for the
-//! JSON-lines link.
+//! JSON-lines link, or `--uplink dnp3` for a DNP3 master, which takes
+//! telemetry and gives no leases ([`dnp3`]).
 //!
-//!     cargo run -p governor_gateway -- [--uplink sparkplug|json] [--upstream ADDRESS]
+//!     cargo run -p governor_gateway -- [--uplink sparkplug|json|dnp3] [--upstream ADDRESS]
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
+//!         [--dnp3 dial:ADDRESS|listen:ADDRESS|DEVICE] [--dnp3-address N]
+//!         [--dnp3-master N] [--dnp3-baud BAUD] [--dnp3-parity N|E|O]
 //!         [--site NAME] [--store PATH] [--capacity SAMPLES]
 //!         [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
 //!         [--node-parity E|O|N] [--health PATH] [--node-restart PATH]
@@ -20,6 +23,7 @@
 
 mod attest;
 mod clock;
+mod dnp3;
 mod health;
 mod link;
 mod node;
@@ -69,9 +73,13 @@ const WAITING: Duration = Duration::from_secs(5);
 /// stands.
 const REPORT: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstream ADDRESS]
+const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json|dnp3] [--upstream ADDRESS]
                         [--broker ADDRESS] [--certs DIR] [--group ID]
-                        [--primary-host ID] [--site NAME] [--store PATH]
+                        [--primary-host ID]
+                        [--dnp3 dial:ADDRESS|listen:ADDRESS|DEVICE]
+                        [--dnp3-address N] [--dnp3-master N]
+                        [--dnp3-baud BAUD] [--dnp3-parity N|E|O]
+                        [--site NAME] [--store PATH]
                         [--capacity SAMPLES]
                         [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
                         [--node-parity E|O|N] [--health PATH]
@@ -80,7 +88,9 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
                         [--attest-require]
        governor_gateway --store-layouts
   --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
-              (the default), or json, JSON lines over TCP to the host
+              (the default); json, JSON lines over TCP to the host; or dnp3,
+              the site as a DNP3 outstation to a master, for telemetry only:
+              no lease comes over DNP3, so the node holds the battery at 0 W
   --upstream  with --uplink json, the primary host, or its stand-in
               (default 127.0.0.1:7420)
   --broker    with Sparkplug, the broker's IP address and port
@@ -90,6 +100,19 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
   --group     with Sparkplug, the Sparkplug group (default bench)
   --primary-host  with Sparkplug, the host whose STATE must say online
               before the site is born and takes leases (default host)
+  --dnp3      with DNP3, where the master is: dial:ADDRESS, the site connects
+              to it (an IP address and port); listen:ADDRESS, the site waits
+              for it on a loopback address, for a tunnel that ends here (a
+              new connection replaces the old); or a serial device on this
+              host, such as /dev/ttyUSB0 (required)
+  --dnp3-address
+              with DNP3, the outstation's link address (default 1024)
+  --dnp3-master
+              with DNP3, the master's link address (default 1)
+  --dnp3-baud with a serial device for DNP3, the line's speed (default 19200)
+  --dnp3-parity
+              with a serial device for DNP3, the parity, with one stop bit:
+              N (the default), E or O
   --site      this site's name, sent in each birth, and its Sparkplug edge
               node ID (default bench-1)
   --store     the telemetry store, made if it isn't there (default telemetry.db)
@@ -163,6 +186,15 @@ enum UplinkOptions {
         upstream: String,
     },
     Sparkplug(SparkplugOptions),
+    Dnp3(Dnp3Options),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Dnp3Options {
+    endpoint: dnp3::Endpoint,
+    /// The outstation's link address, and the master's.
+    address: u16,
+    master: u16,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -179,6 +211,7 @@ struct SparkplugOptions {
 enum Uplink {
     Json(Link),
     Sparkplug(sparkplug::Uplink),
+    Dnp3(dnp3::Uplink),
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -207,7 +240,7 @@ async fn main() -> ExitCode {
     // The certificates are read at the start, so a missing or broken one
     // stops the gateway at once rather than failing every connection.
     let tls = match &options.uplink {
-        UplinkOptions::Json { .. } => None,
+        UplinkOptions::Json { .. } | UplinkOptions::Dnp3(_) => None,
         UplinkOptions::Sparkplug(sparkplug) => {
             let file = |name: &str| sparkplug.certs.join(name);
             let site = &options.site;
@@ -408,6 +441,23 @@ async fn main() -> ExitCode {
         (UplinkOptions::Sparkplug(_), None) => {
             unreachable!("the certificates are read whenever the uplink is Sparkplug")
         }
+        (UplinkOptions::Dnp3(options), _) => {
+            info!(
+                endpoint = %options.endpoint,
+                address = options.address,
+                master = options.master,
+                "the uplink is DNP3, for telemetry only: no lease reaches the node, which holds the battery at 0 W"
+            );
+            Uplink::Dnp3(dnp3::Uplink::new(
+                options.endpoint,
+                options.address,
+                options.master,
+                clock,
+                sample_rx,
+                lease_tx,
+                health,
+            ))
+        }
         (UplinkOptions::Json { upstream }, _) => Uplink::Json(Link {
             upstream,
             site: options.site,
@@ -435,6 +485,7 @@ async fn main() -> ExitCode {
                     match link {
                         Uplink::Json(link) => runtime.block_on(link.run(telemetry)),
                         Uplink::Sparkplug(uplink) => runtime.block_on(uplink.run(telemetry)),
+                        Uplink::Dnp3(uplink) => runtime.block_on(uplink.run(telemetry)),
                     }
                     let _ = done_tx.send(());
                 })
@@ -846,6 +897,46 @@ fn attested(
     ))
 }
 
+/// Where `--dnp3` says the master is.
+fn parse_dnp3(text: &str) -> Result<dnp3::Endpoint, String> {
+    let address = |text: &str| {
+        text.parse::<SocketAddr>()
+            .map_err(|e| format!("--dnp3: {text}: {e} (an IP address and port)"))
+    };
+    if let Some(text) = text.strip_prefix("dial:") {
+        return address(text).map(dnp3::Endpoint::Dial);
+    }
+    if let Some(text) = text.strip_prefix("listen:") {
+        let address = address(text)?;
+        if !address.ip().is_loopback() {
+            return Err(format!(
+                "--dnp3: listen:{address}: a loopback address only (127.0.0.1 or [::1]): the site accepts no connection from outside, so a master reaches a listener through a tunnel that ends here"
+            ));
+        }
+        return Ok(dnp3::Endpoint::Listen(address));
+    }
+    if text.starts_with('/') {
+        return Ok(dnp3::Endpoint::Serial {
+            path: PathBuf::from(text),
+            format: dnp3::SERIAL,
+        });
+    }
+    Err(format!(
+        "--dnp3: dial:ADDRESS, listen:ADDRESS or a serial device's path, not {text}"
+    ))
+}
+
+/// A DNP3 link address from `flag`: not one of the reserved addresses, and
+/// not a broadcast address.
+fn parse_dnp3_address(flag: &str, text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .ok()
+        .filter(|&a| governor_dnp3::link::valid_destination(a) && !governor_dnp3::link::is_broadcast(a))
+        .ok_or(format!(
+            "{flag}: {text}: a link address from 0 to 65519 (0xFFF0 and up are reserved or broadcast)"
+        ))
+}
+
 fn parse_node(text: &str) -> Result<Wire, String> {
     if text == "internal" {
         return Ok(Wire::Internal);
@@ -887,10 +978,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     let mut attest_require = false;
     let mut node_baud = None;
     let mut node_parity = None;
-    // Sparkplug unless `--uplink json` says otherwise. `--upstream` alone
+    // Sparkplug unless `--uplink` says otherwise. `--upstream` alone
     // doesn't choose JSON lines: it's refused, so a command line written
     // before Sparkplug was the default fails at once, saying what to add.
-    let mut sparkplug = true;
+    let mut uplink = "sparkplug";
+    let mut dnp3_endpoint = None;
+    let mut dnp3_address = None;
+    let mut dnp3_master = None;
+    let mut dnp3_baud = None;
+    let mut dnp3_parity = None;
     let mut upstream = None;
     let mut broker = None;
     let mut certs = None;
@@ -905,11 +1001,36 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--uplink" => {
-                sparkplug = match value()?.as_str() {
-                    "json" => false,
-                    "sparkplug" => true,
-                    other => return Err(format!("--uplink: json or sparkplug, not {other}")),
+                uplink = match value()?.as_str() {
+                    "json" => "json",
+                    "sparkplug" => "sparkplug",
+                    "dnp3" => "dnp3",
+                    other => {
+                        return Err(format!("--uplink: sparkplug, json or dnp3, not {other}"));
+                    }
                 }
+            }
+            "--dnp3" => dnp3_endpoint = Some(parse_dnp3(&value()?)?),
+            "--dnp3-address" => {
+                dnp3_address = Some(parse_dnp3_address("--dnp3-address", &value()?)?)
+            }
+            "--dnp3-master" => dnp3_master = Some(parse_dnp3_address("--dnp3-master", &value()?)?),
+            "--dnp3-baud" => {
+                let text = value()?;
+                dnp3_baud = Some(
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|baud| BAUDS.contains(baud))
+                        .ok_or(format!("--dnp3-baud: {text}: one of {BAUDS:?}"))?,
+                )
+            }
+            "--dnp3-parity" => {
+                dnp3_parity = Some(match value()?.as_str() {
+                    "N" => Parity::None,
+                    "E" => Parity::Even,
+                    "O" => Parity::Odd,
+                    other => return Err(format!("--dnp3-parity: N, E or O, not {other}")),
+                })
             }
             "--upstream" => upstream = Some(value()?),
             "--broker" => {
@@ -1023,7 +1144,53 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         }
         None => {}
     }
-    if sparkplug {
+    let dnp3_given = dnp3_endpoint.is_some()
+        || dnp3_address.is_some()
+        || dnp3_master.is_some()
+        || dnp3_baud.is_some()
+        || dnp3_parity.is_some();
+    if uplink != "dnp3" && dnp3_given {
+        return Err("--dnp3 and the options with it go with --uplink dnp3".into());
+    }
+    if uplink == "dnp3" {
+        if upstream.is_some()
+            || broker.is_some()
+            || certs.is_some()
+            || group.is_some()
+            || primary_host.is_some()
+        {
+            return Err(
+                "--upstream, --broker, --certs, --group and --primary-host don't go with --uplink dnp3"
+                    .into(),
+            );
+        }
+        let mut endpoint = dnp3_endpoint
+            .ok_or("--uplink dnp3 needs --dnp3 dial:ADDRESS, listen:ADDRESS or DEVICE")?;
+        match &mut endpoint {
+            dnp3::Endpoint::Serial { format, .. } => {
+                format.baud = dnp3_baud.unwrap_or(format.baud);
+                format.parity = dnp3_parity.unwrap_or(format.parity);
+            }
+            _ if dnp3_baud.is_some() || dnp3_parity.is_some() => {
+                return Err(
+                    "--dnp3-baud and --dnp3-parity go with a serial device for --dnp3".into(),
+                );
+            }
+            _ => {}
+        }
+        let address = dnp3_address.unwrap_or(dnp3::ADDRESS);
+        let master = dnp3_master.unwrap_or(dnp3::MASTER);
+        if address == master {
+            return Err(format!(
+                "--dnp3-address and --dnp3-master are both {address}: the outstation and the master need addresses of their own"
+            ));
+        }
+        options.uplink = UplinkOptions::Dnp3(Dnp3Options {
+            endpoint,
+            address,
+            master,
+        });
+    } else if uplink == "sparkplug" {
         if upstream.is_some() {
             return Err(
                 "--upstream goes with --uplink json (the uplink is Sparkplug unless --uplink json says otherwise)"
@@ -1276,7 +1443,7 @@ mod tests {
             let e = options(args).err().unwrap();
             assert!(e.contains(why), "{args:?}: {e}");
         };
-        refused(&["--uplink", "mqtt"], "json or sparkplug");
+        refused(&["--uplink", "mqtt"], "sparkplug, json or dnp3");
         refused(&["--uplink", "sparkplug"], "needs --certs");
         refused(
             &["--uplink", "sparkplug", "--certs", "c", "--upstream", "x:1"],
@@ -1432,6 +1599,138 @@ mod tests {
         refused(
             &["--attest", "r", "--attest-require", "--attest-pcr7", &pcr7],
             "needs --attest-key and --attest-pcr7",
+        );
+    }
+
+    #[test]
+    fn the_dnp3_uplink_takes_a_master_to_dial_a_loopback_listener_or_a_serial_port() {
+        let dnp3 = |args: &[&str]| match options(args).unwrap().unwrap().uplink {
+            UplinkOptions::Dnp3(options) => options,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            dnp3(&["--uplink", "dnp3", "--dnp3", "dial:192.0.2.7:20000"]),
+            Dnp3Options {
+                endpoint: dnp3::Endpoint::Dial("192.0.2.7:20000".parse().unwrap()),
+                address: dnp3::ADDRESS,
+                master: dnp3::MASTER,
+            }
+        );
+        let o = dnp3(&[
+            "--uplink",
+            "dnp3",
+            "--dnp3",
+            "listen:127.0.0.1:20000",
+            "--dnp3-address",
+            "10",
+            "--dnp3-master",
+            "3",
+        ]);
+        assert_eq!(
+            o.endpoint,
+            dnp3::Endpoint::Listen("127.0.0.1:20000".parse().unwrap())
+        );
+        assert_eq!((o.address, o.master), (10, 3));
+        let o = dnp3(&[
+            "--uplink",
+            "dnp3",
+            "--dnp3",
+            "/dev/ttyUSB0",
+            "--dnp3-baud",
+            "9600",
+            "--dnp3-parity",
+            "E",
+        ]);
+        assert_eq!(
+            o.endpoint,
+            dnp3::Endpoint::Serial {
+                path: "/dev/ttyUSB0".into(),
+                format: Format {
+                    baud: 9600,
+                    parity: Parity::Even,
+                    stop_bits: 1,
+                },
+            }
+        );
+        let o = dnp3(&["--uplink", "dnp3", "--dnp3", "/dev/ttyUSB0"]);
+        assert_eq!(
+            o.endpoint,
+            dnp3::Endpoint::Serial {
+                path: "/dev/ttyUSB0".into(),
+                format: dnp3::SERIAL,
+            }
+        );
+    }
+
+    #[test]
+    fn the_dnp3_options_are_refused_where_they_don_t_fit() {
+        let refused = |args: &[&str], says: &str| match options(args) {
+            Err(e) => assert!(e.contains(says), "{args:?}: {e}"),
+            Ok(_) => panic!("{args:?} was taken"),
+        };
+        refused(&["--uplink", "dnp3"], "needs --dnp3");
+        refused(
+            &["--uplink", "dnp3", "--dnp3", "listen:0.0.0.0:20000"],
+            "a loopback address only",
+        );
+        refused(
+            &["--uplink", "dnp3", "--dnp3", "listen:192.0.2.1:20000"],
+            "a loopback address only",
+        );
+        refused(&["--uplink", "dnp3", "--dnp3", "20000"], "not 20000");
+        refused(
+            &["--uplink", "json", "--dnp3", "dial:127.0.0.1:20000"],
+            "go with --uplink dnp3",
+        );
+        refused(
+            &["--certs", "c", "--dnp3-address", "10"],
+            "go with --uplink dnp3",
+        );
+        refused(
+            &[
+                "--uplink",
+                "dnp3",
+                "--dnp3",
+                "dial:127.0.0.1:20000",
+                "--certs",
+                "c",
+            ],
+            "don't go with --uplink dnp3",
+        );
+        refused(
+            &[
+                "--uplink",
+                "dnp3",
+                "--dnp3",
+                "dial:127.0.0.1:20000",
+                "--dnp3-baud",
+                "9600",
+            ],
+            "go with a serial device",
+        );
+        for reserved in ["65520", "65533", "65535", "70000", "x"] {
+            refused(
+                &[
+                    "--uplink",
+                    "dnp3",
+                    "--dnp3",
+                    "dial:127.0.0.1:20000",
+                    "--dnp3-address",
+                    reserved,
+                ],
+                "a link address",
+            );
+        }
+        refused(
+            &[
+                "--uplink",
+                "dnp3",
+                "--dnp3",
+                "dial:127.0.0.1:20000",
+                "--dnp3-master",
+                "1024",
+            ],
+            "are both 1024",
         );
     }
 }

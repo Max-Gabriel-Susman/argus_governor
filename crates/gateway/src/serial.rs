@@ -1,5 +1,6 @@
-//! A serial port for Modbus RTU: opened raw, at the line's speed and
-//! character format, and read and written through tokio without blocking.
+//! A serial port for Modbus RTU, and for DNP3 when it's the uplink: opened
+//! raw, at the line's speed and character format, and read and written
+//! through tokio without blocking.
 //! The termios settings are POSIX's (`termios(3)`); nothing here is
 //! specific to one adapter.
 
