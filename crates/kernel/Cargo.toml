@@ -25,6 +25,7 @@ embassy-time-queue-utils = { workspace = true }
 static_cell = { workspace = true }
 governor_core = { workspace = true }
 governor_modbus = { workspace = true }
+governor_nic = { workspace = true }
 governor_node = { workspace = true }
 governor_platform = { workspace = true }
 governor_proto = { workspace = true }

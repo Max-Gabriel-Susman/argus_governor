@@ -14,8 +14,12 @@
 //! the control step and the hardware watchdog (src/watchdog.rs), and then
 //! runs for good.
 //!
-//! Without one, with the `qemu` feature the run ends through isa-debug-exit;
-//! without it, as on the real box, the kernel halts.
+//! With the port check asked for instead (fw_cfg under QEMU, GOVERNOR_NIC
+//! in a bench build), the kernel brings up the igb devices it finds and runs
+//! the check on each (src/nic.rs) until each is told to stop.
+//!
+//! Without either, with the `qemu` feature the run ends through
+//! isa-debug-exit; without it, as on the real box, the kernel halts.
 
 #![no_std]
 #![no_main]
@@ -23,6 +27,7 @@
 mod executor;
 mod halt;
 mod interrupts;
+mod nic;
 mod node;
 mod panic;
 #[cfg(feature = "qemu")]
@@ -42,6 +47,7 @@ use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
 use governor_platform::frames::Kept;
 use governor_platform::idt::Frame;
+use governor_platform::pci::EcamConfig;
 use governor_platform::phys::IdentityMapped;
 use governor_platform::random;
 use governor_platform::serial::SerialWriter;
@@ -271,6 +277,67 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
             Err(problem) => panic!("the node can't start: {problem}"),
         }
     });
+    // The port check, if this run or this image asks for it.
+    #[cfg(feature = "qemu")]
+    let check_ports = qemu::port_check();
+    #[cfg(not(feature = "qemu"))]
+    let check_ports = option_env!("GOVERNOR_NIC").is_some();
+    let mut ports: [Option<nic::Port>; nic::MAX_PORTS] = [const { None }; nic::MAX_PORTS];
+    let mut port_count = 0;
+    if check_ports {
+        if node.is_some() {
+            panic!("the port check and the node don't run together yet");
+        }
+        let Some(ecam) = devices.ecam else {
+            panic!("the port check needs PCI configuration space, and there's no MCFG");
+        };
+        let config = EcamConfig::new(&physical, ecam);
+        let mut found = [None; nic::MAX_PORTS];
+        let total = nic::find(&config, &mut found);
+        for f in found.into_iter().flatten() {
+            let model = match f.model {
+                Ok(model) => model,
+                Err(unsupported) => {
+                    let _ = writeln!(
+                        SerialWriter(&mut com1),
+                        "The igb device at {} (device {:#06x}) isn't driven: it's {}",
+                        f.at,
+                        unsupported.device,
+                        unsupported.why
+                    );
+                    continue;
+                }
+            };
+            // interrupts::init refused an APIC ID over 255.
+            match nic::start(&config, f.at, model, port_count, setup.apic_id as u8) {
+                Ok(port) => {
+                    let _ = writeln!(
+                        SerialWriter(&mut com1),
+                        "{}",
+                        nic::Started {
+                            index: port_count,
+                            at: f.at,
+                            port: &port,
+                        }
+                    );
+                    ports[port_count] = Some(port);
+                    port_count += 1;
+                }
+                Err(problem) => panic!("port {port_count} at {} didn't come up: {problem}", f.at),
+            }
+        }
+        if total > nic::MAX_PORTS {
+            let _ = writeln!(
+                SerialWriter(&mut com1),
+                "{} more igb devices are left alone",
+                total - nic::MAX_PORTS
+            );
+        }
+        if port_count == 0 {
+            panic!("the port check found no igb device to check");
+        }
+    }
+
     if let Some(started) = &node {
         let _ = writeln!(SerialWriter(&mut com1), "{started}");
         time::control_every(governor_node::site::PERIOD);
@@ -297,9 +364,22 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
             "Stall drill: this run hangs the node on purpose, with {stall}"
         );
     }
+    let then = if with_node {
+        Then::Node
+    } else if port_count > 0 {
+        Then::Ports(port_count)
+    } else {
+        Then::End
+    };
     executor::run(
         move |spawner| {
-            spawner.spawn(hello(com1, spawner, with_node).unwrap());
+            spawner.spawn(hello(com1, spawner, then).unwrap());
+            for (index, port) in ports.into_iter().enumerate() {
+                if let Some(port) = port {
+                    // A pool of two, for the two ports.
+                    spawner.spawn(nic::reflect(port, index).unwrap());
+                }
+            }
             if with_node {
                 // Each task has a pool of one, and each is spawned once.
                 spawner.spawn(node::link().unwrap());
@@ -311,7 +391,11 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
                 }
             }
         },
-        move || !with_node && HELLO_DONE.load(Ordering::Acquire),
+        move || match then {
+            Then::End => HELLO_DONE.load(Ordering::Acquire),
+            Then::Node => false,
+            Then::Ports(_) => nic::done(),
+        },
     );
 
     finish()
@@ -356,9 +440,10 @@ static HELLO_DONE: AtomicBool = AtomicBool::new(false);
 /// shows each interrupt was ended: without the end of interrupt, the local
 /// APIC holds back the next one and the task never finishes.
 ///
-/// With the node, COM1 then moves on to the node's status line.
+/// With the node, COM1 then moves on to the node's status line; with the
+/// port check, to its report.
 #[embassy_executor::task]
-async fn hello(mut com1: Uart16550<PortIo>, spawner: Spawner, with_node: bool) {
+async fn hello(mut com1: Uart16550<PortIo>, spawner: Spawner, then: Then) {
     let halts = executor::halts();
     let start = Instant::now();
     for _ in 0..4 {
@@ -371,9 +456,22 @@ async fn hello(mut com1: Uart16550<PortIo>, spawner: Spawner, with_node: bool) {
         Times(executor::halts() - halts),
     );
     HELLO_DONE.store(true, Ordering::Release);
-    if with_node {
-        spawner.spawn(node::status(com1).unwrap());
+    match then {
+        Then::End => {}
+        Then::Node => spawner.spawn(node::status(com1).unwrap()),
+        Then::Ports(count) => spawner.spawn(nic::report(com1, count).unwrap()),
     }
+}
+
+/// What the kernel goes on to after `hello`, and when its run ends.
+#[derive(Clone, Copy)]
+enum Then {
+    /// Nothing: the run ends after `hello`.
+    End,
+    /// The node, for good.
+    Node,
+    /// The port check on this many ports, until each is told to stop.
+    Ports(usize),
 }
 
 /// A count of times, as "once" or "3 times".

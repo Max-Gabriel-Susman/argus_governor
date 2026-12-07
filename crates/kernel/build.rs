@@ -9,7 +9,8 @@
 //!
 //! It also checks GOVERNOR_STALL, which src/main.rs reads with
 //! `option_env!`, so a bench build that's meant to hang its node on purpose
-//! fails here with a typo rather than at boot on the box.
+//! fails here with a typo rather than at boot on the box. GOVERNOR_NIC, the
+//! bench build's port check (src/nic.rs), gets the same treatment.
 
 use std::env;
 use std::fs;
@@ -18,6 +19,12 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo::rerun-if-env-changed=GOVERNOR_NODE_CONFIG");
     println!("cargo::rerun-if-env-changed=GOVERNOR_STALL");
+    println!("cargo::rerun-if-env-changed=GOVERNOR_NIC");
+    if let Some(nic) = env::var_os("GOVERNOR_NIC")
+        && nic != "reflect"
+    {
+        panic!("GOVERNOR_NIC is reflect, not {}", nic.to_string_lossy());
+    }
     if let Some(stall) = env::var_os("GOVERNOR_STALL") {
         let stall = stall.to_string_lossy();
         let good = stall.split_once(':').is_some_and(|(how, after)| {

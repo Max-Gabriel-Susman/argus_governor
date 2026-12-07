@@ -92,3 +92,24 @@ pub fn stall() -> Option<governor_platform::drill::Stall> {
         Err(bad) => panic!("{STALL_FILE}: {bad}"),
     }
 }
+
+/// fw_cfg's file that asks for the port check.
+const NIC_FILE: &str = "opt/governor/nic";
+
+/// Whether the run asks for the port check (src/nic.rs): `opt/governor/nic`
+/// says `reflect`. Anything else in it ends the run, as in time_limits().
+pub fn port_check() -> bool {
+    use governor_platform::fw_cfg::FwCfg;
+
+    // SAFETY: as in drill().
+    let registers = unsafe { governor_platform::fw_cfg::PortIo::new() };
+    let mut text = [0u8; 16];
+    let length = FwCfg::probe(registers)
+        .and_then(|mut fw_cfg| fw_cfg.read_file(NIC_FILE, &mut text))
+        .unwrap_or(0);
+    match text.get(..length).map(|t| t.trim_ascii()) {
+        Some(b"") => false,
+        Some(b"reflect") => true,
+        _ => panic!("{NIC_FILE} says something other than reflect"),
+    }
+}
