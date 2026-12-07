@@ -98,7 +98,7 @@ The battery also holds its output to its ratings (5000 W, 2200 var, set by optio
 
 ### What the gateway writes and reads
 
-With `--battery modbus`, the gateway reads the same profile as the simulator (`crates/gateway/src/profile.rs`; the link is in `modbus.rs`). It needs the points `w`, `var` and `soc` to read, and `wset`, `varset`, `heartbeat` and `enable` to write; a profile without one of them, or with one of a type it can't read (int16, uint16, enum16, int32 and uint32 are what it takes, and `w`, `var`, `wset` and `varset`, which go either way, must be int16 or int32, since an unsigned register would hold every charge or absorb at 0), is refused before the gateway starts. Where a point sits at two addresses, as SunSpec's state of charge does in 713 and 802, it uses the first.
+With `--battery modbus`, the gateway reads the same profile as the simulator (`crates/node/src/profile.rs`, which the node will use too; the link is in `crates/gateway/src/modbus.rs`). It needs the points `w`, `var` and `soc` to read, and `wset`, `varset`, `heartbeat` and `enable` to write; a profile without one of them, or with one of a type it can't read (int16, uint16, enum16, int32 and uint32 are what it takes, and `w`, `var`, `wset` and `varset`, which go either way, must be int16 or int32, since an unsigned register would hold every charge or absorb at 0), is refused before the gateway starts. Where a point sits at two addresses, as SunSpec's state of charge does in 713 and 802, it uses the first.
 
 | When | Writes and reads, in order | SunSpec | Awkward |
 | --- | --- | --- | --- |

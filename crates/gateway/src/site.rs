@@ -10,7 +10,7 @@ use governor_core::units::{Soc, Watts};
 
 use crate::battery::SimBattery;
 use crate::modbus;
-use crate::profile::Measured;
+use governor_node::profile::Measured;
 
 /// The primary host's issuer ID, the only one whose leases count.
 pub const HOST: IssuerId = IssuerId(1);

@@ -1,6 +1,6 @@
 //! A battery behind its own controller, over Modbus TCP (`--battery modbus`):
 //! on the bench, the battery simulator in `sim/battery`. The register map
-//! comes from a device profile (see `profile.rs`).
+//! comes from a device profile (see `governor_node::profile`).
 //!
 //! Two ends. The control loop holds a `Battery`: each step it asks for the
 //! controller's output and advances the heartbeat, and it takes the state of
@@ -35,7 +35,8 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::clock::Clock;
-use crate::profile::{Map, Measured, Profile, ProfileError, Read, Unreadable, Write};
+use governor_node::profile::json::Named;
+use governor_node::profile::{Map, Measured, Profile, Read, ResolveError, Unreadable, Write};
 
 /// How long one request may take before the connection counts as dead.
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -128,7 +129,7 @@ pub enum Error {
     Protocol(governor_modbus::Error),
     Exception(u16, ExceptionCode),
     TimedOut,
-    Profile(ProfileError),
+    Profile(ResolveError),
     Unreadable(Unreadable),
 }
 
@@ -210,7 +211,7 @@ impl Context {
 async fn write(ctx: &mut Context, w: &Write) -> Result<(), Error> {
     ctx.call(Request::WriteMultipleRegisters {
         address: w.address,
-        values: Registers::Words(&w.words),
+        values: Registers::Words(w.words()),
     })
     .await
     .map(|_| ())
@@ -284,18 +285,12 @@ pub async fn exchange(ctx: &mut Context, map: &Map, command: Command) -> Result<
 
 /// The link: connects, and exchanges every `period` until something fails,
 /// then connects again. Runs until the gateway stops.
-pub async fn run(
-    address: SocketAddr,
-    profile: Profile,
-    clock: Clock,
-    period: Duration,
-    ends: Ends,
-) {
+pub async fn run(address: SocketAddr, profile: Named, clock: Clock, period: Duration, ends: Ends) {
     let Ends { commands, readings } = ends;
     // Each streak of failures is logged once.
     let mut failing = false;
     loop {
-        match connect(address, &profile).await {
+        match connect(address, &profile.profile).await {
             Ok((mut ctx, map)) => {
                 info!(%address, profile = %profile.name, "battery connected, enabled and its setpoints unlocked");
                 failing = false;
@@ -336,7 +331,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use crate::profile;
+    use governor_node::profile::json as profile;
 
     const SUNSPEC: &str = include_str!("../../../profiles/sunspec.json");
     const AWKWARD: &str = include_str!("../../../profiles/vendor-awkward.json");
@@ -474,7 +469,7 @@ pub(crate) mod tests {
         let state = Arc::new(Mutex::new(sunspec_device()));
         let address = device(state.clone()).await;
         let profile = profile::parse(SUNSPEC).unwrap();
-        let (mut ctx, map) = connect(address, &profile).await.unwrap();
+        let (mut ctx, map) = connect(address, &profile.profile).await.unwrap();
         {
             let s = state.lock().unwrap();
             let writes: Vec<u16> = s.writes.iter().map(|(a, _)| *a).collect();
@@ -493,7 +488,7 @@ pub(crate) mod tests {
         let state = Arc::new(Mutex::new(awkward_device()));
         let address = device(state.clone()).await;
         let profile = profile::parse(AWKWARD).unwrap();
-        let (mut ctx, map) = connect(address, &profile).await.unwrap();
+        let (mut ctx, map) = connect(address, &profile.profile).await.unwrap();
         let command = Command {
             beat: 9,
             output_mw: 2_500_000,
@@ -532,7 +527,7 @@ pub(crate) mod tests {
         let state = Arc::new(Mutex::new(device_state));
         let address = device(state.clone()).await;
         let profile = profile::parse(AWKWARD).unwrap();
-        let (mut ctx, map) = connect(address, &profile).await.unwrap();
+        let (mut ctx, map) = connect(address, &profile.profile).await.unwrap();
         let e = exchange(&mut ctx, &map, Command::default())
             .await
             .unwrap_err();
@@ -551,7 +546,7 @@ pub(crate) mod tests {
         let state = Arc::new(Mutex::new(device_state));
         let address = device(state).await;
         let profile = profile::parse(SUNSPEC).unwrap();
-        let (mut ctx, map) = connect(address, &profile).await.unwrap();
+        let (mut ctx, map) = connect(address, &profile.profile).await.unwrap();
         let e = exchange(&mut ctx, &map, Command::default())
             .await
             .unwrap_err();
@@ -571,7 +566,7 @@ pub(crate) mod tests {
         let state = Arc::new(Mutex::new(device_state));
         let address = device(state.clone()).await;
         let profile = profile::parse(SUNSPEC).unwrap();
-        let e = connect(address, &profile).await.err().unwrap();
+        let e = connect(address, &profile.profile).await.err().unwrap();
         assert!(matches!(e, Error::Profile(_)), "{e}");
         assert!(state.lock().unwrap().writes.is_empty(), "nothing enabled");
     }
@@ -583,7 +578,7 @@ pub(crate) mod tests {
         let state = Arc::new(Mutex::new(device_state));
         let address = device(state.clone()).await;
         let profile = profile::parse(SUNSPEC).unwrap();
-        let e = connect(address, &profile).await.err().unwrap();
+        let e = connect(address, &profile.profile).await.err().unwrap();
         assert!(
             matches!(e, Error::Protocol(governor_modbus::Error::Mismatch)),
             "{e}"
@@ -598,7 +593,7 @@ pub(crate) mod tests {
         drop(listener);
         let profile = profile::parse(SUNSPEC).unwrap();
         assert!(matches!(
-            connect(address, &profile).await,
+            connect(address, &profile.profile).await,
             Err(Error::Connect(_))
         ));
     }

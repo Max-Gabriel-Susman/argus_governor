@@ -1,0 +1,19 @@
+[package]
+name = "governor_node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The device profile's JSON form, which the gateway reads from `profiles/`.
+# The node takes the same profile in a binary form, with no allocator.
+json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+governor_core = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

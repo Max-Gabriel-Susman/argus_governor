@@ -129,7 +129,6 @@ argus_governor/
 │   │       ├── health.rs           the site's health report: the lease, the backlog, replays and thinning
 │   │       ├── link.rs             the JSON-lines link to the primary host: the I/O the core's link rules ask for
 │   │       ├── modbus.rs           a battery over Modbus TCP: the link to it, and the heartbeat
-│   │       ├── profile.rs          a device profile as register writes and readings, without I/O
 │   │       ├── service.rs          systemd's notify protocol and the health file the updater reads
 │   │       ├── site.rs             the site's limits, and the core driving the battery
 │   │       ├── sparkplug.rs        the Sparkplug B uplink: the session's I/O over MQTT and TLS
@@ -188,6 +187,12 @@ argus_governor/
 │   │       ├── mosquitto.conf      that mosquitto's config, with the port filled in by the test
 │   │       ├── properties.rs       property tests for the codec and the session
 │   │       └── tls.rs              the TLS client against a server in the test, certificates from openssl
+│   ├── node/                   governor_node: the node's rules for its serial links, without I/O
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── list.rs             a short list kept in place, without an allocator
+│   │       ├── profile.rs          a device profile as register writes and readings, and its binary form
+│   │       └── profile/json.rs     the profile's JSON file, for the gateway (the json feature)
 │   ├── platform/               governor_platform: hardware access, for the loader and the kernel
 │   │   └── src/
 │   │       ├── lib.rs
@@ -734,7 +739,7 @@ cargo run -p governor_upstream -- --reactive 1500
 cargo run -p governor_gateway -- --uplink json --battery modbus --profile profiles/vendor-awkward.json
 ```
 
-The link to the battery is a task of its own, `modbus::run` in `crates/gateway/src/modbus.rs`, working through `profile.rs`, which has no I/O. When it connects it reads the scale-factor registers from the battery (never the profile's copy of them), then writes the enable, SunSpec 704's gates if the map has them (`WSetEna` and `VarSetEna` on, `WSetMod` in watts, `VarSetMod` in vars), and the write enable if the map has one. Then every 100 ms it writes the setpoints, then the heartbeat, and reads back the output, the reactive output and the state of charge. One request goes at a time, each under a transaction identifier one up from the last, and its response must carry that identifier and the profile's unit and answer the request (the same function code, as many registers as were asked for, the write echoed). A request that fails, is refused, gets an answer that isn't Modbus or isn't its own, or takes over 500 ms drops the connection, logged once per outage, and the link connects again a second later, enabling and unlocking again. Setpoints are rounded to the nearest step of the register's scale, halves away from zero as the simulator rounds, and held to what the register can carry.
+The link to the battery is a task of its own, `modbus::run` in `crates/gateway/src/modbus.rs`, working through `governor_node::profile` (`crates/node/src/profile.rs`), which has no I/O. When it connects it reads the scale-factor registers from the battery (never the profile's copy of them), then writes the enable, SunSpec 704's gates if the map has them (`WSetEna` and `VarSetEna` on, `WSetMod` in watts, `VarSetMod` in vars), and the write enable if the map has one. Then every 100 ms it writes the setpoints, then the heartbeat, and reads back the output, the reactive output and the state of charge. One request goes at a time, each under a transaction identifier one up from the last, and its response must carry that identifier and the profile's unit and answer the request (the same function code, as many registers as were asked for, the write echoed). A request that fails, is refused, gets an answer that isn't Modbus or isn't its own, or takes over 500 ms drops the connection, logged once per outage, and the link connects again a second later, enabling and unlocking again. Setpoints are rounded to the nearest step of the register's scale, halves away from zero as the simulator rounds, and held to what the register can carry.
 
 The control loop asks for the controller's output at every step, with the heartbeat one up, so the heartbeat counts control steps, not the link's exchanges: if the control loop stops, the heartbeat stops changing whatever the link is doing, and the battery's own timeout takes it to 0 W and 0 var by itself. The controller takes the state of charge from the latest reading, and only while it's at most 500 ms old. Without one, as before the first reading or once the battery stops answering, the state of charge is unknown, and dispatch takes the output to 0 at the ramp limit, so the setpoints the battery is asked for fall to 0 even before its heartbeat runs out. The status line adds what the battery reads, `the battery reads 3000 W and 1500 var`, or `the battery isn't answering`. Telemetry still carries the output the controller asked for, and the last state of charge read (0 before the first reading).
 

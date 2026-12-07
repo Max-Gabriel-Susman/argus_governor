@@ -190,6 +190,7 @@ cargo clippy --package governor_platform --target x86_64-unknown-none -- -D warn
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_node --target x86_64-unknown-none -- -D warnings
 
 step "Tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel --all-features

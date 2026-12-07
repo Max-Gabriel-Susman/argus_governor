@@ -22,7 +22,6 @@ mod health;
 mod link;
 mod modbus;
 mod plc;
-mod profile;
 mod service;
 mod site;
 mod sparkplug;
@@ -239,7 +238,9 @@ async fn main() -> ExitCode {
         Some(ModbusOptions { address, profile }) => {
             let parsed = std::fs::read_to_string(&profile)
                 .map_err(|e| e.to_string())
-                .and_then(|text| profile::parse(&text).map_err(|e| e.to_string()));
+                .and_then(|text| {
+                    governor_node::profile::json::parse(&text).map_err(|e| e.to_string())
+                });
             let map = match parsed {
                 Ok(map) => map,
                 Err(e) => {
@@ -248,7 +249,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            info!(%address, profile = %map.name, unit = map.unit_id, "driving the battery over Modbus TCP");
+            info!(%address, profile = %map.name, unit = map.profile.unit_id, "driving the battery over Modbus TCP");
             let (battery, ends) = modbus::Battery::new();
             tokio::spawn(modbus::run(address, map, clock, PERIOD, ends));
             Site::with_modbus(boot_nonce, clock.now(), battery)

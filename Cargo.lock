@@ -411,6 +411,7 @@ dependencies = [
  "governor_core",
  "governor_modbus",
  "governor_mqtt",
+ "governor_node",
  "governor_sparkplug",
  "governor_uplink",
  "libc",
@@ -486,6 +487,16 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "governor_node"
+version = "0.1.0"
+dependencies = [
+ "governor_core",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

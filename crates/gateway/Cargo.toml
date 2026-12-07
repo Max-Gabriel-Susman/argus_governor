@@ -10,6 +10,8 @@ governor_core = { workspace = true }
 governor_uplink = { workspace = true }
 # The battery link's Modbus TCP, over a tokio stream (--battery modbus).
 governor_modbus = { workspace = true }
+# The battery's register map, from its device profile's JSON.
+governor_node = { workspace = true, features = ["json"] }
 # The Sparkplug B uplink, the default (given --certs DIR): its rules, and MQTT
 # over TLS.
 governor_sparkplug = { workspace = true }

@@ -24,6 +24,9 @@
 #   crates/mqtt       the MQTT 3.1.1 client Sparkplug needs: the packets and
 #                     the client's session, with no I/O, and behind features,
 #                     the task that runs it over a stream, and TLS
+#   crates/node       the node's rules for its serial links, with no I/O: the
+#                     battery's register map from a device profile, and
+#                     both ends of the link between the gateway and the node
 #   crates/updater    governor_updater, the site's updater (docs/ota.md): TUF
 #                     metadata, bundles and the update's states, with no I/O,
 #                     and the process that downloads, installs and rolls back
@@ -46,6 +49,7 @@ members = [
     "crates/kernel",
     "crates/modbus",
     "crates/mqtt",
+    "crates/node",
     "crates/platform",
     "crates/proto",
     "crates/sparkplug",
@@ -141,6 +145,7 @@ governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
 governor_modbus = { path = "crates/modbus" }
 governor_mqtt = { path = "crates/mqtt" }
+governor_node = { path = "crates/node" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }
 governor_sparkplug = { path = "crates/sparkplug" }
