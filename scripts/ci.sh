@@ -41,8 +41,10 @@
 #      project compiled and checked, the PLC stand-in (plc/standin.py)
 #      checked on the compiled program, and the acceptance soak
 #      (plc/soak.py) against the stand-in;
-#      and the outage drill's checkers on canned lines, passing and made to
-#      fail (scripts/drill-checks-test.sh);
+#      the outage drill's checkers on canned lines, passing and made to
+#      fail (scripts/drill-checks-test.sh); and the guard that fails the run
+#      when a step leaves QEMU running, against stand-ins
+#      (scripts/qemu-guard-test.sh);
 #   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in
 #      host and the gateway, each in its Sparkplug mode, through the bench's
 #      broker: the site born, a lease arriving, telemetry acknowledged, a
@@ -190,6 +192,10 @@
 #      place and put them back, as in CI's throwaway container. Not root
 #      or no OpenSSH also SKIP, unless ACCESS_DRILL_STRICT is 1, as in CI.
 #
+# Between steps, and after the last, the run fails if a step left QEMU
+# running (scripts/qemu-guard.sh). QEMUs running before ci.sh started are
+# left alone, so a guest of your own doesn't stop it.
+#
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace,
 # systemd (for systemd-analyze, which runs without systemd running),
@@ -210,7 +216,18 @@ target="${CARGO_TARGET_DIR:-target}"
 export QEMU_TIMEOUT="${QEMU_TIMEOUT:-120}"
 halt_timeout="${HALT_TIMEOUT:-30}"
 
+# Each step must stop the QEMUs it starts: one left running fails the run at
+# the next step, naming the step that left it (scripts/qemu-guard.sh). QEMUs
+# already running when ci.sh starts are left alone.
+source scripts/qemu-guard.sh
+qemu_guard_start
+current_step=
+
 step() {
+    if [[ -n "$current_step" ]]; then
+        qemu_guard_check "$current_step"
+    fi
+    current_step=$1
     printf '\n==> %s\n' "$1"
 }
 
@@ -288,6 +305,9 @@ scripts/plc-check.sh compile
 
 step "The outage drill's checkers"
 scripts/drill-checks-test.sh
+
+step "The guard against a QEMU left running"
+scripts/qemu-guard-test.sh
 
 step "Sparkplug end to end"
 scripts/sparkplug-e2e.sh
@@ -600,5 +620,6 @@ scripts/tpm-check.sh
 
 step "Remote access drill"
 scripts/access-drill.sh
+qemu_guard_check "$current_step"
 
 printf '\nci: all checks passed\n'
