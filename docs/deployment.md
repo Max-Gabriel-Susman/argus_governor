@@ -74,7 +74,7 @@ systemctl daemon-reload
 systemctl enable --now governor-sshd governor-reaper governor-tunnel
 ```
 
-On the relay, the tunnel's key goes in with its port (`governor_access tunnel-key --site bench-1 --port 10001 --key id_ed25519.pub`), and the site joins the relay's principals file (`governor_access relay-principals --sites FILE`). `fleet/relay/sshd_config.example` is the relay's sshd_config, and `fleet/ssh_config.example` the operator's client config.
+On the relay, the tunnel's key goes in with its port (`governor_access tunnel-key --site bench-1 --port 10001 --key id_ed25519.pub`), and the site joins the relay's principals file (`governor_access relay-principals --sites FILE`). `fleet/relay/sshd_config.example` is the relay's sshd_config, and `fleet/ssh_config.example` the operator's client config. On the bench the relay is a board on the home network with no port forwarded to it; [docs/remote-access.md](remote-access.md#the-benchs-relay) says why, and how to open one for a demonstration and close it again.
 
 The site's TLS certificate for the update server must name the site (`/CN=bench-1`, as `scripts/make-certs.sh` writes it): the server takes a report only from the site its certificate names.
 

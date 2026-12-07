@@ -132,6 +132,16 @@ Decisions the build made:
 
 Where the build differs from the first draft: both roles' certificates carry port forwarding (see [Roles](#roles)); allowed forwards aren't logged (see the record above); and the revocation list rides in the rollout, not as a target (see [Revocation](#revocation)).
 
+## The bench's relay
+
+On the bench the relay runs on a small Linux board on the home network that already runs other services, and the router forwards no port to it. The box's tunnel and the operator both reach it on the LAN, so nothing on the internet can reach the relay or, through it, the site.
+
+The board keeps its own sshd on port 22 for its owner, so the relay's runs beside it as a second sshd on port 2022, with the example config's `Port` changed and a `PidFile` of its own. The relay's config allows only its `tunnel` and `operator` accounts, which is right for the relay and would lock the owner out if it replaced the board's own. The tunnel's `tunnel.env` then has `RELAY_HOST` set to the board's LAN address and `RELAY_PORT=2022`, and the operator's client config has the same address as the relay's `HostName` and `Port 2022`.
+
+That's a tradeoff, taken on purpose for a bench: the relay shares a host with other software, so a flaw in that software is a way to the relay's sshd and its host key. What that gets an attacker is bounded. The relay holds no CA key (signing happens at the access service), the operator's client checks each site's host certificate end to end, and the gateway's sshd checks the operator's certificate itself, so a relay taken over can refuse, drop or delay sessions, and see who connects when, but can't let anyone into a site or read a session. A fleet would give the relay a host of its own.
+
+For a demonstration from outside, forward one port on the router to the board's port 2022 for the demonstration only, and remove the forward afterward. While it's open, the relay's sshd is on the internet: it takes public keys only (the operators' certificates and the sites' registered tunnel keys), refuses passwords, and lets neither account run a command, so the forward exposes nothing else on the board.
+
 ## The drill
 
 `scripts/access-drill.sh`, run by `scripts/ci.sh`, PASS or FAIL, as root, all on loopback. The access service, the relay's sshd from the example, the gateway's sshd from `deploy/ssh/sshd_config`, the tunnel with the unit's own command line, the reaper, and stand-ins for the PLC and for something else on the field network (simulated: each answers with its name). Operators connect as `fleet/ssh_config.example` says, through the relay. In order:
