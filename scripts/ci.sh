@@ -48,8 +48,11 @@
 #   5. the Sparkplug end-to-end run (scripts/sparkplug-e2e.sh): the stand-in
 #      host and the gateway, each in its Sparkplug mode, through the bench's
 #      broker: the site born, a lease arriving, telemetry acknowledged, a
-#      command followed, and both leaving cleanly on Ctrl-C; and the
-#      gateway's DNP3 outstation against opendnp3's master, pinned in
+#      command followed, and both leaving cleanly on Ctrl-C; the model
+#      predictive dispatch (scripts/mpc-check.sh): the stand-in host
+#      planning from a profile and leasing the gateway over JSON lines,
+#      each lease one step's, the plan looking ahead and the site following
+#      it uncut; and the gateway's DNP3 outstation against opendnp3's master, pinned in
 #      scripts/dnp3-requirements.txt and installed in the same venv
 #      (scripts/dnp3-check.sh): over a loopback listener, dialing out, and
 #      on a serial line of two pseudo-terminals, each record's events
@@ -311,6 +314,9 @@ scripts/qemu-guard-test.sh
 
 step "Sparkplug end to end"
 scripts/sparkplug-e2e.sh
+
+step "Model predictive dispatch"
+scripts/mpc-check.sh
 
 step "DNP3 against an independent master"
 scripts/dnp3-check.sh
