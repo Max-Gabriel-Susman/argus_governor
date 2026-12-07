@@ -10,6 +10,11 @@
 //! - [`link`]: the link between the gateway and the node over COM3, with
 //!   the node as the Modbus RTU slave: the lease block the gateway writes,
 //!   the telemetry block it reads, and the node's side of both.
+//! - [`field`]: the field bus on COM2, with the node as its master, and the
+//!   timing budget it keeps.
+//! - [`config`]: how the node is wired, in a checked binary form.
+//! - [`runtime`]: all of it together, between the node's I/O: the control
+//!   step, the link's frames and the field bus's.
 //! - [`site`]: the settings that come with the build, the battery's limits
 //!   among them, for the node and the gateway alike.
 //! - [`sim`]: the simulated battery, for a bench with no battery.
@@ -31,6 +36,7 @@ pub mod link;
 mod list;
 pub mod plc;
 pub mod profile;
+pub mod runtime;
 pub mod sim;
 pub mod site;
 
