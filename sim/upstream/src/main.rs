@@ -5,7 +5,8 @@
 //!     cargo run -p governor_upstream -- [--uplink json|sparkplug] [--listen ADDRESS]
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--host-id ID]
 //!         [--input-node ID] [--setpoint WATTS] [--reactive VARS] [--duration MS] [--record PATH]
-//!         [--commands ADDRESS]
+//!         [--commands ADDRESS] [--dispatch fixed|mpc] [--step MS] [--lease-margin MS]
+//!         [--horizon STEPS] [--capacity-wh WH] [--soc-margin PERMILLE] [--profile PATH]
 //!     cargo run -p governor_upstream -- send COMMAND --to ADDRESS
 //!     cargo run -p governor_upstream -- watch [--broker ADDRESS] --certs DIR [--client ID] [--group ID]
 //!
@@ -21,6 +22,11 @@
 //! are commands too, stepped the same way. It keeps each
 //! telemetry record once, by (site, stream, sequence), and acknowledges what
 //! it has kept once a second.
+//!
+//! With --dispatch mpc the leases carry a plan instead of the held setpoints
+//! (see `mpc`, and `pace` for when each lease goes): each site's real power
+//! over a horizon of fixed steps, from its latest live record, within the
+//! node's own limits, with each lease good for one step and a margin.
 //! Each second it also logs a summary of what arrived, with the bytes each
 //! connection carried each way since the last summary, by kind, counted as
 //! the lines are read and written: the outage drill's bandwidth figures.
@@ -36,6 +42,9 @@
 //! Sparkplug topics (see `watcher`).
 
 mod commands;
+mod mpc;
+mod pace;
+mod qp;
 mod setpoints;
 mod sparkplug;
 mod watcher;
@@ -59,6 +68,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::commands::Desk;
+use crate::pace::{Leasing, Pace};
 use crate::setpoints::{Command, Held};
 
 /// The primary host's issuer ID, the only one a site takes leases from.
@@ -70,7 +80,9 @@ const ACK_PERIOD: Duration = Duration::from_secs(1);
 const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--listen ADDRESS]
                          [--broker ADDRESS] [--certs DIR] [--group ID] [--host-id ID]
                          [--input-node ID] [--setpoint WATTS] [--reactive VARS] [--duration MS]
-                         [--record PATH] [--commands ADDRESS]
+                         [--record PATH] [--commands ADDRESS] [--dispatch fixed|mpc]
+                         [--step MS] [--lease-margin MS] [--horizon STEPS]
+                         [--capacity-wh WH] [--soc-margin PERMILLE] [--profile PATH]
        governor_upstream send COMMAND --to ADDRESS
        governor_upstream watch [--broker ADDRESS] --certs DIR [--client ID] [--group ID]
   --uplink    json, sites connect with JSON lines over TCP (the default), or
@@ -93,7 +105,8 @@ const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--liste
               the commands' ranges and the rating, as with --commands.
   --setpoint  watts to offer, positive to discharge (default 3000)
   --reactive  vars to offer with them, positive to inject (default 0)
-  --duration  each lease's duration in milliseconds, at least 300 (default 6000)
+  --duration  each lease's duration in milliseconds, at least 300 (default 6000),
+              with --dispatch fixed
   --record    a file to keep records in, read back at the next start (default: none)
   --commands  a loopback address to take commands on, such as 127.0.0.1:7422
               (default: none, and no commands). Each one steps the setpoints, and
@@ -104,6 +117,28 @@ const USAGE: &str = "usage: governor_upstream [--uplink json|sparkplug] [--liste
                 reactive-down  -550 var, to 2200 var absorbing
               within a 5000 VA rating, real power first. With it, --setpoint
               and --reactive must be within those ranges and the rating.
+  --dispatch  fixed, every lease carries the held setpoints (the default), or
+              mpc, model predictive dispatch, simulated: each site's real
+              power planned over a horizon of steps from its latest live
+              record, within the node's limits, and each lease carrying one
+              step's setpoints until that step's end plus --lease-margin,
+              renewed at each third of the step. The held setpoints, or the
+              profile, are the reference. These go with it:
+  --step      the step, in milliseconds, at least 300 (default 2000)
+  --lease-margin
+              how long past its step a lease holds, in milliseconds, at least
+              100 (default 1000); with --step, at most 10000, the longest
+              lease a site takes
+  --horizon   steps planned ahead, 1 to 200 (default 30)
+  --capacity-wh
+              the battery's capacity, for the state of charge each step
+              moves (default 10000, the simulated node's)
+  --soc-margin
+              permille kept inside the site's state-of-charge floor and
+              ceiling (default 10)
+  --profile   a file of real setpoints in watts, one per step and one per
+              line, followed in a loop from the host's start in place of
+              --setpoint; not with --commands or --input-node
   send        sends one command to the host's command port at --to, and prints
               the reply; exits 0 if the command was carried out, 1 if not
   watch       subscribes to the group's node topics through the broker, as a
@@ -128,6 +163,33 @@ struct Options {
     record: Option<PathBuf>,
     /// The command port, if any: a loopback address.
     commands: Option<SocketAddr>,
+    /// With --dispatch mpc, its settings.
+    mpc: Option<MpcOptions>,
+}
+
+/// The settings of --dispatch mpc, as given (see `mpc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MpcOptions {
+    step_ms: u32,
+    margin_ms: u32,
+    horizon: usize,
+    capacity_wh: u32,
+    soc_margin: u16,
+    profile: Option<PathBuf>,
+}
+
+impl MpcOptions {
+    /// The plant these settings describe: the node's limits, and this
+    /// battery and grid.
+    fn plant(&self) -> Result<mpc::Plant, String> {
+        mpc::Plant::new(
+            governor_node::site::LIMITS,
+            self.capacity_wh,
+            Duration::from_millis(u64::from(self.step_ms)),
+            self.horizon,
+            self.soc_margin,
+        )
+    }
 }
 
 impl Options {
@@ -353,7 +415,22 @@ async fn main() -> ExitCode {
             }
         },
     };
-    let (offer, duration_ms) = (options.offer, options.duration_ms);
+    let offer = options.offer;
+    let leasing = match &options.mpc {
+        None => Leasing::Fixed {
+            duration_ms: options.duration_ms,
+        },
+        Some(mpc) => match mpc_config(mpc) {
+            Ok(config) => Leasing::Mpc {
+                config: Arc::new(config),
+                origin: tokio::time::Instant::now(),
+            },
+            Err(e) => {
+                eprintln!("governor_upstream: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let takes_commands = options.takes_commands();
     // Whichever way sites reach the host, set up before anything starts, so
     // a mistake stops it at once.
@@ -416,7 +493,7 @@ async fn main() -> ExitCode {
                 input = options.input_node.as_ref().map(Id::as_str),
                 setpoint_w = offer.setpoint_w,
                 setpoint_var = offer.setpoint_var,
-                duration_ms,
+                dispatch = leasing.describe(),
                 commands = desk.is_some(),
                 "the sites are Sparkplug B edge nodes"
             );
@@ -424,7 +501,7 @@ async fn main() -> ExitCode {
             let host = sparkplug::Host {
                 options,
                 tls,
-                duration_ms,
+                leasing,
                 offers,
                 desk,
                 streams,
@@ -450,7 +527,7 @@ async fn main() -> ExitCode {
         %listen,
         setpoint_w = offer.setpoint_w,
         setpoint_var = offer.setpoint_var,
-        duration_ms,
+        dispatch = leasing.describe(),
         commands = desk.is_some(),
         "waiting for sites"
     );
@@ -460,9 +537,10 @@ async fn main() -> ExitCode {
                 info!(%peer, "site connected");
                 let streams = Arc::clone(&streams);
                 let offers = offers.clone();
+                let leasing = leasing.clone();
                 tokio::spawn(async move {
                     let (read, write) = stream.into_split();
-                    match serve(read, write, duration_ms, offers, &streams).await {
+                    match serve(read, write, &leasing, offers, &streams).await {
                         Ok(()) => info!(%peer, "site disconnected"),
                         Err(e) => warn!(%peer, "link: {e}"),
                     }
@@ -471,6 +549,27 @@ async fn main() -> ExitCode {
             Err(e) => warn!("accept: {e}"),
         }
     }
+}
+
+/// The model predictive dispatch's settings, with its profile read in.
+fn mpc_config(options: &MpcOptions) -> Result<mpc::Config, String> {
+    let profile = match &options.profile {
+        None => None,
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("--profile: {}: {e}", path.display()))?;
+            let profile = mpc::read_profile(&text)
+                .map_err(|e| format!("--profile: {}: {e}", path.display()))?;
+            Some(Arc::from(profile))
+        }
+    };
+    Ok(mpc::Config {
+        plant: options.plant()?,
+        step_ms: options.step_ms,
+        margin_ms: options.margin_ms,
+        profile,
+        stale_ms: mpc::STALE_MS,
+    })
 }
 
 /// Answers each connection to the command port, until the host stops.
@@ -496,7 +595,7 @@ async fn take_commands(listener: TcpListener, desk: Arc<Desk>) {
 async fn serve<R, W>(
     read: R,
     mut write: W,
-    duration_ms: u32,
+    leasing: &Leasing,
     mut offers: watch::Receiver<Offer>,
     streams: &Mutex<Streams>,
 ) -> io::Result<()>
@@ -539,8 +638,7 @@ where
         Some(last) => last.checked_add(1).ok_or_else(exhausted)?,
         None => 1,
     };
-    let mut renew = tokio::time::interval(Duration::from_millis(u64::from(duration_ms / 3)));
-    renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pace = Pace::new(leasing);
     let mut ack = tokio::time::interval(ACK_PERIOD);
     ack.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // What this connection has acknowledged, and what arrived since the last
@@ -552,39 +650,32 @@ where
     };
     loop {
         tokio::select! {
-            _ = renew.tick() => {
+            () = pace.due() => {
                 let offer = *offers.borrow_and_update();
+                let due = pace.lease(&site, offer);
                 let lease = FromHost::Lease {
                     issuer: ISSUER,
                     boot_nonce,
                     sequence,
-                    setpoint_w: offer.setpoint_w,
-                    setpoint_var: offer.setpoint_var,
-                    duration_ms,
+                    setpoint_w: due.setpoint_w,
+                    setpoint_var: due.setpoint_var,
+                    duration_ms: due.duration_ms,
                 };
                 // The outage drill holds the site's output against the leases
                 // the host sent: when, by the wall clock, and the boot nonce
                 // each quoted. The line comes first, so a host killed in
                 // between can only have logged a lease it didn't send, never
                 // sent one it didn't log.
-                let sent_ms = unix_ms();
-                info!(
-                    site,
-                    boot_nonce,
-                    sequence,
-                    sent_ms,
-                    setpoint_w = offer.setpoint_w,
-                    setpoint_var = offer.setpoint_var,
-                    "sending a lease"
-                );
+                pace::log_sending(&site, boot_nonce, sequence, unix_ms(), &due);
                 counts.lease_bytes += governor_uplink::send(&mut write, &lease).await? as u64;
                 counts.leases += 1;
                 sequence = sequence.checked_add(1).ok_or_else(exhausted)?;
             }
             // New setpoints: a fresh lease now, with the next renewal a third
-            // of the duration after it. Changes that come faster than this
-            // connection can send go out together, as the latest setpoints.
-            Ok(()) = offers.changed() => renew.reset_immediately(),
+            // of the duration (or of the step) after it. Changes that come
+            // faster than this connection can send go out together, as the
+            // latest setpoints.
+            Ok(()) = offers.changed() => pace.setpoints_changed(),
             _ = ack.tick() => {
                 let through = {
                     let streams = streams.lock().unwrap_or_else(PoisonError::into_inner);
@@ -636,6 +727,9 @@ where
                             Stored::New => {
                                 counts.new += 1;
                                 counts.last = Some(sample);
+                                if !replay {
+                                    pace.observe(&sample);
+                                }
                             }
                             Stored::Duplicate => {
                                 counts.duplicates += 1;
@@ -800,8 +894,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
         duration_ms: 6000,
         record: None,
         commands: None,
+        mpc: None,
     };
     let mut first = true;
+    let mut model_predictive = false;
+    let mut duration_given = false;
+    let mut mpc = MpcOptions {
+        step_ms: mpc::STEP_MS,
+        margin_ms: mpc::MARGIN_MS,
+        horizon: mpc::HORIZON,
+        capacity_wh: governor_node::site::CAPACITY_WH,
+        soc_margin: mpc::SOC_MARGIN,
+        profile: None,
+    };
+    let mut mpc_flags = Vec::new();
     let mut sparkplug = false;
     let mut listen = None;
     let mut broker = None;
@@ -848,7 +954,37 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
                     value()?.parse().map_err(|e| format!("--reactive: {e}"))?
             }
             "--duration" => {
-                options.duration_ms = value()?.parse().map_err(|e| format!("--duration: {e}"))?
+                options.duration_ms = value()?.parse().map_err(|e| format!("--duration: {e}"))?;
+                duration_given = true;
+            }
+            "--dispatch" => {
+                model_predictive = match value()?.as_str() {
+                    "fixed" => false,
+                    "mpc" => true,
+                    other => return Err(format!("--dispatch: fixed or mpc, not {other}")),
+                }
+            }
+            "--step" | "--lease-margin" | "--horizon" | "--capacity-wh" | "--soc-margin"
+            | "--profile" => {
+                let text = value()?;
+                let number = |what: &str| format!("{flag}: {text}: not {what}");
+                match flag.as_str() {
+                    "--step" => mpc.step_ms = text.parse().map_err(|_| number("a number of ms"))?,
+                    "--lease-margin" => {
+                        mpc.margin_ms = text.parse().map_err(|_| number("a number of ms"))?
+                    }
+                    "--horizon" => {
+                        mpc.horizon = text.parse().map_err(|_| number("a number of steps"))?
+                    }
+                    "--capacity-wh" => {
+                        mpc.capacity_wh = text.parse().map_err(|_| number("a number of Wh"))?
+                    }
+                    "--soc-margin" => {
+                        mpc.soc_margin = text.parse().map_err(|_| number("a permille"))?
+                    }
+                    _ => mpc.profile = Some(text.into()),
+                }
+                mpc_flags.push(flag);
             }
             "--record" => options.record = Some(value()?.into()),
             "--commands" => {
@@ -861,6 +997,33 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     }
     if options.duration_ms < 300 {
         return Err("--duration: at least 300 ms".into());
+    }
+    if model_predictive {
+        if duration_given {
+            return Err("--duration goes with --dispatch fixed: under mpc each lease runs to its step's end plus --lease-margin".into());
+        }
+        if mpc.step_ms < 300 {
+            return Err("--step: at least 300 ms".into());
+        }
+        if mpc.margin_ms < 100 {
+            return Err("--lease-margin: at least 100 ms".into());
+        }
+        let longest = governor_node::site::MAX_LEASE.as_millis();
+        if u128::from(mpc.step_ms) + u128::from(mpc.margin_ms) > longest {
+            return Err(format!(
+                "--step and --lease-margin: together at most {longest} ms, the longest lease a site takes"
+            ));
+        }
+        mpc.plant()?;
+        if mpc.profile.is_some() && (options.commands.is_some() || input_node.is_some()) {
+            return Err(
+                "--profile can't go with --commands or --input-node: the profile is the setpoint"
+                    .into(),
+            );
+        }
+        options.mpc = Some(mpc);
+    } else if let Some(flag) = mpc_flags.first() {
+        return Err(format!("{flag} goes with --dispatch mpc"));
     }
     if sparkplug {
         if listen.is_some() {
@@ -1173,6 +1336,76 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_is_fixed_unless_mpc_is_asked_for() {
+        assert_eq!(parsed(&[]).mpc, None);
+        assert_eq!(parsed(&["--dispatch", "fixed"]).mpc, None);
+        assert_eq!(
+            parsed(&["--dispatch", "mpc"]).mpc,
+            Some(MpcOptions {
+                step_ms: 2000,
+                margin_ms: 1000,
+                horizon: 30,
+                capacity_wh: 10_000,
+                soc_margin: 10,
+                profile: None,
+            })
+        );
+        let options = parsed(&[
+            "--dispatch",
+            "mpc",
+            "--step",
+            "1000",
+            "--lease-margin",
+            "400",
+            "--horizon",
+            "12",
+            "--capacity-wh",
+            "300",
+            "--soc-margin",
+            "25",
+            "--profile",
+            "/tmp/day.txt",
+        ]);
+        assert_eq!(
+            options.mpc,
+            Some(MpcOptions {
+                step_ms: 1000,
+                margin_ms: 400,
+                horizon: 12,
+                capacity_wh: 300,
+                soc_margin: 25,
+                profile: Some("/tmp/day.txt".into()),
+            })
+        );
+        assert!(parse_args(&["--dispatch", "smart"]).is_err());
+    }
+
+    #[test]
+    fn the_mpc_settings_are_checked_when_they_are_read() {
+        let mpc =
+            |more: &[&str]| parse_args(&[&["--dispatch", "mpc"][..], more].concat()).map(|_| ());
+        // Only with mpc, and --duration only without it.
+        assert!(parse_args(&["--step", "1000"]).is_err());
+        assert!(parse_args(&["--profile", "/tmp/day.txt"]).is_err());
+        assert!(mpc(&["--duration", "6000"]).is_err());
+        assert!(mpc(&["--step", "299"]).is_err());
+        assert!(mpc(&["--step", "300"]).is_ok());
+        assert!(mpc(&["--lease-margin", "99"]).is_err());
+        // A site holds no lease longer than 10 s.
+        assert!(mpc(&["--step", "9000", "--lease-margin", "1000"]).is_ok());
+        assert!(mpc(&["--step", "9001", "--lease-margin", "1000"]).is_err());
+        assert!(mpc(&["--horizon", "0"]).is_err());
+        assert!(mpc(&["--horizon", "201"]).is_err());
+        assert!(mpc(&["--capacity-wh", "0"]).is_err());
+        assert!(mpc(&["--soc-margin", "400"]).is_err());
+        assert!(mpc(&["--step", "fast"]).is_err());
+        // A profile is the setpoint, so nothing may step it.
+        let profile = ["--profile", "/tmp/day.txt"];
+        assert!(mpc(&[&profile[..], &["--commands", "127.0.0.1:7422"]].concat()).is_err());
+        assert!(mpc(&profile).is_ok());
+    }
+
+    #[test]
     fn watch_takes_the_broker_certificates_client_and_group() {
         let Ok(Invocation::Watch(options)) = parse_args(&[
             "watch",
@@ -1283,13 +1516,222 @@ mod tests {
         }
     }
 
+    /// Model predictive dispatch end to end over JSON lines, against a site
+    /// with the node's lease rules and dispatch and a 300 Wh battery, so its
+    /// state of charge moves in seconds: asked for 5000 W from 250 permille,
+    /// some 30 s of full discharge above its floor of 100. The plan holds
+    /// 5000 W while the horizon can't see the margin, then tapers onto it,
+    /// and the site's clamp never once cuts a lease's setpoint. Each lease
+    /// runs to its step's end plus the margin.
+    #[tokio::test(start_paused = true)]
+    async fn under_mpc_a_site_draining_toward_its_floor_is_never_cut_by_its_clamp() {
+        use governor_core::dispatch::Dispatch;
+        use governor_core::lease::{BootNonce, IssuerId, Lease, Leases};
+        use governor_core::units::{Soc, Vars, Watts};
+        use governor_node::site::{LEASES, LIMITS};
+
+        const CAPACITY_WH: f64 = 300.0;
+        let plant = mpc::Plant::new(LIMITS, 300, Duration::from_secs(1), 20, 10).unwrap();
+        let origin = tokio::time::Instant::now();
+        let leasing = Leasing::Mpc {
+            config: Arc::new(mpc::Config {
+                plant,
+                step_ms: 1000,
+                margin_ms: 500,
+                profile: None,
+                stale_ms: mpc::STALE_MS,
+            }),
+            origin,
+        };
+        let held = watch::Sender::new(Offer {
+            setpoint_w: 5000,
+            setpoint_var: 1000,
+        });
+        let streams = Mutex::new(Streams::default());
+        let (host, site) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(host);
+        let host = serve(read, write, &leasing, held.subscribe(), &streams);
+        let site = async {
+            let (read, mut write) = tokio::io::split(site);
+            let birth = FromSite::Birth {
+                site: "bench-1".into(),
+                boot_nonce: 77,
+                last_lease_sequence: None,
+                stream: 9,
+                lost: 0,
+            };
+            governor_uplink::send(&mut write, &birth).await.unwrap();
+            let mut receiver = Receiver::new(BufReader::new(read));
+            let clock = || {
+                governor_core::time::Instant::from_millis(
+                    tokio::time::Instant::now()
+                        .duration_since(origin)
+                        .as_millis() as u64,
+                )
+            };
+            let mut leases = Leases::new(LEASES, BootNonce(77));
+            let mut dispatch = Dispatch::new(LIMITS, clock());
+            let mut energy_wh = CAPACITY_WH * 0.250;
+            let soc =
+                |energy_wh: f64| Soc::from_permille((energy_wh / CAPACITY_WH * 1000.0) as u16);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let (mut ticks, mut sequence, mut cuts) = (0u32, 0u64, 0u32);
+            let (mut lowest, mut most) = (1000u16, 0i32);
+            let mut sent = Vec::new();
+            while ticks < 600 {
+                tokio::select! {
+                    message = receiver.next::<FromHost>() => {
+                        let Some(FromHost::Lease { sequence, setpoint_w, setpoint_var, duration_ms, .. }) =
+                            message.unwrap()
+                        else {
+                            continue;
+                        };
+                        let at = tokio::time::Instant::now().duration_since(origin).as_millis() as u64;
+                        sent.push((at, setpoint_w, duration_ms));
+                        let lease = Lease {
+                            issuer: IssuerId(1),
+                            boot_nonce: BootNonce(77),
+                            sequence,
+                            setpoint: Watts(setpoint_w),
+                            reactive: Vars(setpoint_var),
+                            duration: Duration::from_millis(u64::from(duration_ms)),
+                        };
+                        leases.offer(&lease, clock()).unwrap();
+                    }
+                    _ = tick.tick() => {
+                        ticks += 1;
+                        let now = clock();
+                        let soc_now = soc(energy_wh);
+                        let setpoint = leases.setpoint(now);
+                        if let Some(setpoint) = setpoint
+                            && dispatch.target(Some(setpoint), Some(soc_now)) != setpoint
+                        {
+                            cuts += 1;
+                        }
+                        let output = dispatch.step(now, setpoint, leases.reactive(now), Some(soc_now));
+                        energy_wh -= f64::from(output.0) * 0.1 / 3600.0;
+                        lowest = lowest.min(soc(energy_wh).permille());
+                        most = most.max(output.0);
+                        if ticks % 5 == 0 {
+                            sequence += 1;
+                            let sample = Sample {
+                                time_ms: u64::from(ticks) * 100,
+                                output_w: output.0,
+                                output_var: dispatch.reactive_output().0,
+                                soc_permille: soc(energy_wh).permille(),
+                                lease_w: setpoint.map(|w| w.0),
+                                lease_var: leases.reactive(now).map(|v| v.0),
+                            };
+                            let message = FromSite::Telemetry { stream: 9, sequence, replay: false, lost: 0, sample };
+                            governor_uplink::send(&mut write, &message).await.unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(cuts, 0, "the clamp cut a planned setpoint");
+            assert_eq!(most, 5000, "it did discharge hard");
+            assert!(lowest > 100, "the floor was never reached: {lowest}");
+            let end = soc(energy_wh).permille();
+            assert!((105..=125).contains(&end), "ends near the margin: {end}");
+            // Before the first sample there is nothing to plan from.
+            assert_eq!(sent[0], (0, 0, 1500));
+            for &(at, _, duration_ms) in &sent {
+                let step_end = (at / 1000 + 1) * 1000;
+                assert_eq!(at + u64::from(duration_ms), step_end + 500, "{at} ms");
+            }
+            // Three a step.
+            assert!((178..=182).contains(&sent.len()), "{} leases", sent.len());
+            drop(write);
+        };
+        let (served, ()) = tokio::join!(host, site);
+        served.unwrap();
+    }
+
+    /// Under model predictive dispatch the host plans from the site's live
+    /// records only: a replay is old news. Steps of a second.
+    #[tokio::test(start_paused = true)]
+    async fn under_mpc_a_replayed_record_is_not_planned_from() {
+        let plant = mpc::Plant::new(
+            governor_node::site::LIMITS,
+            10_000,
+            Duration::from_secs(1),
+            5,
+            10,
+        )
+        .unwrap();
+        let origin = tokio::time::Instant::now();
+        let leasing = Leasing::Mpc {
+            config: Arc::new(mpc::Config {
+                plant,
+                step_ms: 1000,
+                margin_ms: 500,
+                profile: None,
+                stale_ms: mpc::STALE_MS,
+            }),
+            origin,
+        };
+        let held = watch::Sender::new(Offer {
+            setpoint_w: 3000,
+            setpoint_var: 0,
+        });
+        let streams = Mutex::new(Streams::default());
+        let (host, site) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(host);
+        let host = serve(read, write, &leasing, held.subscribe(), &streams);
+        let site = async {
+            let mut site = Site::connect(site).await;
+            let next = async |site: &mut Site| loop {
+                if let FromHost::Lease {
+                    setpoint_w,
+                    duration_ms,
+                    ..
+                } = site.receiver.next::<FromHost>().await.unwrap().unwrap()
+                {
+                    let at = tokio::time::Instant::now()
+                        .duration_since(origin)
+                        .as_millis();
+                    return (at, setpoint_w, duration_ms);
+                }
+            };
+            assert_eq!(next(&mut site).await, (0, 0, 1500));
+            // The record says 3000 W at 496 permille, as a replay.
+            send_record(&mut site.write, 9, 1, true).await;
+            for _ in 0..2 {
+                next(&mut site).await;
+            }
+            assert_eq!(
+                next(&mut site).await,
+                (1000, 0, 1500),
+                "the replay changed nothing"
+            );
+            send_record(&mut site.write, 9, 2, false).await;
+            for _ in 0..2 {
+                next(&mut site).await;
+            }
+            assert_eq!(
+                next(&mut site).await,
+                (2000, 3000, 1500),
+                "planned from the live one"
+            );
+            drop(site.write);
+        };
+        let (served, ()) = tokio::join!(host, site);
+        served.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_command_changes_the_next_lease_at_once() {
         let desk = Desk::new(Held::new(3000, 1500).unwrap());
         let streams = Mutex::new(Streams::default());
         let (host, site) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(host);
-        let host = serve(read, write, 6000, desk.watch(), &streams);
+        let host = serve(
+            read,
+            write,
+            &Leasing::Fixed { duration_ms: 6000 },
+            desk.watch(),
+            &streams,
+        );
         let site = async {
             let mut site = Site::connect(site).await;
             let (sequence, w, var, first) = site.lease().await;
@@ -1350,7 +1792,16 @@ mod tests {
             let (stream, _) = sites.accept().await.unwrap();
             let (read, write) = stream.into_split();
             let streams = Mutex::new(Streams::default());
-            serve(read, write, 60_000, offers, &streams).await
+            serve(
+                read,
+                write,
+                &Leasing::Fixed {
+                    duration_ms: 60_000,
+                },
+                offers,
+                &streams,
+            )
+            .await
         });
 
         let link = tokio::net::TcpStream::connect(sites_at).await.unwrap();
@@ -1491,7 +1942,13 @@ mod tests {
         });
         let (host, site) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(host);
-        let host = serve(read, write, 3300, fixed.subscribe(), &streams);
+        let host = serve(
+            read,
+            write,
+            &Leasing::Fixed { duration_ms: 3300 },
+            fixed.subscribe(),
+            &streams,
+        );
         let site = async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut read, mut write) = tokio::io::split(site);
@@ -1537,7 +1994,13 @@ mod tests {
         });
         let (host, site) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(host);
-        let host = serve(read, write, 3300, fixed.subscribe(), &streams);
+        let host = serve(
+            read,
+            write,
+            &Leasing::Fixed { duration_ms: 3300 },
+            fixed.subscribe(),
+            &streams,
+        );
         let site = async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut read, mut write) = tokio::io::split(site);

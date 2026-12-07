@@ -10,6 +10,9 @@ governor_uplink = { workspace = true }
 # The Sparkplug mode (--uplink sparkplug): the host's side of the rules, MQTT
 # over TLS, and the core's Instant for the MQTT task's clock.
 governor_core = { workspace = true }
+# For --dispatch mpc: the node's limits and battery, the same constants its
+# dispatch clamps to, as the plan's constraints.
+governor_node = { workspace = true }
 governor_sparkplug = { workspace = true }
 governor_mqtt = { workspace = true, features = ["tls"] }
 rustls = { workspace = true }

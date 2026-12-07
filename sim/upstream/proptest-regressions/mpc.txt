@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e19e773dc528813ec8e75c2537c9e2709d991598e0ea204436df5489868cbbf9 # shrinks to state = State { soc_permille: 0, output_w: 0 }, wanted = [0.0, 0.0, 0.0, 0.0, 0.0, 1518.4173408001948, 0.0, 0.0], capacity_wh = 5
+cc af29250983ce80ace39f6f104cf9ec1158c100820b5f8bd41f1d8401b587b8c6 # shrinks to state = State { soc_permille: 0, output_w: 2001 }, reference = [0, 0, 0, 0, 0, 0, 0, 0], capacity_wh = 5

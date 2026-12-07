@@ -610,6 +610,7 @@ version = "0.1.0"
 dependencies = [
  "governor_core",
  "governor_mqtt",
+ "governor_node",
  "governor_sparkplug",
  "governor_uplink",
  "proptest",

@@ -54,6 +54,7 @@ use governor_sparkplug::host::{Heard, Ignored, Nodes};
 use governor_sparkplug::metrics::{self, Birth, Lease, Telemetry};
 use governor_sparkplug::state::State;
 use governor_sparkplug::topic::{Id, Kind, Topic};
+use governor_uplink::Sample;
 use rustls::ClientConfig;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -61,6 +62,7 @@ use tokio::time::{MissedTickBehavior, timeout};
 use tracing::{info, warn};
 
 use crate::commands::Desk;
+use crate::pace::{self, Leasing, Pace};
 use crate::{ACK_PERIOD, Counts, ISSUER, Offer, Record, Stored, Streams, unix_ms};
 
 /// How long to wait for the broker's TCP and TLS handshakes.
@@ -97,7 +99,7 @@ pub struct Options {
 pub struct Host {
     pub options: Options,
     pub tls: Arc<ClientConfig>,
-    pub duration_ms: u32,
+    pub leasing: Leasing,
     pub offers: watch::Receiver<Offer>,
     /// What the adapter's steps step. There is one whenever
     /// `options.input_node` is set.
@@ -127,6 +129,9 @@ struct Site {
     /// to.
     leases_sent: Arc<Mutex<Sent>>,
     leases: JoinHandle<()>,
+    /// Its latest live sample new to the host, for its lease task to plan
+    /// from under model predictive dispatch.
+    observed: watch::Sender<Option<Sample>>,
 }
 
 /// Messages sent and their bytes, counted together so that a summary never
@@ -502,13 +507,17 @@ impl Host {
     /// A site just born: its leases start.
     fn born(&self, node: &Id, birth: &Birth, bytes: u64, handle: &Handle) -> Site {
         let leases_sent = Arc::new(Mutex::new(Sent::default()));
+        let (observed, observing) = watch::channel(None);
         let leases = tokio::spawn(lease(
             handle.clone(),
             self.ncmd_topic(node),
             node.to_string(),
             *birth,
-            self.duration_ms,
-            self.offers.clone(),
+            Leases {
+                leasing: self.leasing.clone(),
+                offers: self.offers.clone(),
+                observed: observing,
+            },
             Arc::clone(&leases_sent),
         ));
         Site {
@@ -522,6 +531,7 @@ impl Host {
             born: tokio::time::Instant::now(),
             leases_sent,
             leases,
+            observed,
         }
     }
 
@@ -573,6 +583,9 @@ impl Host {
             Ok(Stored::New) => {
                 counts.new += 1;
                 counts.last = Some(record.sample);
+                if !record.historical {
+                    site.observed.send_replace(Some(record.sample));
+                }
             }
             Ok(Stored::Duplicate) => {
                 counts.duplicates += 1;
@@ -633,17 +646,29 @@ impl Host {
     }
 }
 
-/// Leases one born site until its task is stopped: at once, then three
-/// times per duration, and at once again whenever the setpoints change.
+/// What one site's lease task leases from.
+struct Leases {
+    leasing: Leasing,
+    offers: watch::Receiver<Offer>,
+    observed: watch::Receiver<Option<Sample>>,
+}
+
+/// Leases one born site until its task is stopped, as `Pace` paces them: at
+/// once, then three times per duration (or step), and at once again
+/// whenever the setpoints change.
 async fn lease(
     handle: Handle,
     topic: String,
     site: String,
     birth: Birth,
-    duration_ms: u32,
-    mut offers: watch::Receiver<Offer>,
+    leases: Leases,
     sent: Arc<Mutex<Sent>>,
 ) {
+    let Leases {
+        leasing,
+        mut offers,
+        mut observed,
+    } = leases;
     let mut sequence = match birth.last_lease_sequence {
         Some(last) => match last.checked_add(1) {
             Some(next) => next,
@@ -655,32 +680,24 @@ async fn lease(
         None => 1,
     };
     let boot_nonce = birth.boot_nonce;
-    let mut renew = tokio::time::interval(Duration::from_millis(u64::from(duration_ms / 3)));
-    renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pace = Pace::new(&leasing);
     loop {
         tokio::select! {
-            _ = renew.tick() => {
+            () = pace.due() => {
                 let offer = *offers.borrow_and_update();
+                let due = pace.lease(&site, offer);
                 let lease = Lease {
                     issuer: ISSUER,
                     boot_nonce,
                     sequence,
-                    setpoint_w: offer.setpoint_w,
-                    setpoint_var: offer.setpoint_var,
-                    duration_ms,
+                    setpoint_w: due.setpoint_w,
+                    setpoint_var: due.setpoint_var,
+                    duration_ms: due.duration_ms,
                 };
                 // Logged before it's sent, as in the JSON-lines mode, for
                 // the outage drill.
                 let sent_ms = unix_ms();
-                info!(
-                    site,
-                    boot_nonce,
-                    sequence,
-                    sent_ms,
-                    setpoint_w = offer.setpoint_w,
-                    setpoint_var = offer.setpoint_var,
-                    "sending a lease"
-                );
+                pace::log_sending(&site, boot_nonce, sequence, sent_ms, &due);
                 let payload = metrics::lease_command(sent_ms, &lease).encode();
                 if handle.publish(&topic, &payload, QoS::AtMostOnce, false).await.is_err() {
                     // The connection has gone; its end is on its way.
@@ -699,7 +716,12 @@ async fn lease(
             }
             // New setpoints: a fresh lease now. If nothing can change them
             // any more, this branch is off and renewals carry on.
-            Ok(()) = offers.changed() => renew.reset_immediately(),
+            Ok(()) = offers.changed() => pace.setpoints_changed(),
+            Ok(()) = observed.changed() => {
+                if let Some(sample) = *observed.borrow_and_update() {
+                    pace.observe(&sample);
+                }
+            }
         }
     }
 }
@@ -872,18 +894,22 @@ mod tests {
         /// gives, and the ends the test keeps: its record keeping and its
         /// stop switch.
         fn host(&self, duration_ms: u32, offers: watch::Receiver<Offer>) -> Running {
-            self.host_with(duration_ms, offers, None)
+            self.host_with(Leasing::Fixed { duration_ms }, offers, None)
         }
 
         /// The host, taking the decoder adapter's steps onto `desk`, as
         /// `--input-node argus-input` makes it.
         fn host_with_input(&self, duration_ms: u32, desk: &Arc<Desk>) -> Running {
-            self.host_with(duration_ms, desk.watch(), Some(Arc::clone(desk)))
+            self.host_with(
+                Leasing::Fixed { duration_ms },
+                desk.watch(),
+                Some(Arc::clone(desk)),
+            )
         }
 
         fn host_with(
             &self,
-            duration_ms: u32,
+            leasing: Leasing,
             offers: watch::Receiver<Offer>,
             desk: Option<Arc<Desk>>,
         ) -> Running {
@@ -897,7 +923,7 @@ mod tests {
                     input_node: desk.as_ref().map(|_| id(INPUT)),
                 },
                 tls: self.tls("host"),
-                duration_ms,
+                leasing,
                 offers,
                 desk,
                 streams: Arc::clone(&streams),
@@ -1557,6 +1583,70 @@ mod tests {
         assert_eq!(streams.through("bench-1", STREAM), Some(2));
     }
 
+    /// Under model predictive dispatch the lease task plans from the site's
+    /// live records: nothing to plan from at first, so 0 W; a historical
+    /// record is old news and changes nothing; a live one is planned from
+    /// at the next step. Steps of 900 ms, each lease running to its step's
+    /// end plus 300 ms.
+    #[tokio::test]
+    async fn under_mpc_a_born_site_is_planned_from_its_live_records_only() {
+        use governor_node::site::LIMITS;
+
+        let bench = Bench::start();
+        let offers = fixed(3000, 0);
+        let plant =
+            crate::mpc::Plant::new(LIMITS, 10_000, Duration::from_millis(900), 5, 10).unwrap();
+        let leasing = Leasing::Mpc {
+            config: Arc::new(crate::mpc::Config {
+                plant,
+                step_ms: 900,
+                margin_ms: 300,
+                profile: None,
+                stale_ms: crate::mpc::STALE_MS,
+            }),
+            origin: tokio::time::Instant::now(),
+        };
+        let _host = bench.host_with(leasing, offers.subscribe(), None);
+        let mut site = bench.site(None).await;
+
+        let first = site.lease().await;
+        assert_eq!(
+            (first.sequence, first.setpoint_w, first.setpoint_var),
+            (1, 0, 0)
+        );
+        assert!((300..=1200).contains(&first.duration_ms), "{first:?}");
+
+        // The next step's first lease is the one whose duration grows.
+        async fn next_step(site: &mut TestSite, mut last: u32) -> metrics::Lease {
+            loop {
+                let lease = site.lease().await;
+                assert!((300..=1200).contains(&lease.duration_ms), "{lease:?}");
+                if lease.duration_ms > last {
+                    return lease;
+                }
+                last = lease.duration_ms;
+            }
+        }
+        site.send(1, true).await;
+        let lease = next_step(&mut site, first.duration_ms).await;
+        let lease = next_step(&mut site, lease.duration_ms).await;
+        assert_eq!(
+            lease.setpoint_w, 0,
+            "a historical record isn't planned from"
+        );
+
+        // The sample says 3000 W at 500 permille, the held setpoint is
+        // 3000 W: the plan holds it.
+        site.send(2, false).await;
+        let lease = next_step(&mut site, lease.duration_ms).await;
+        let lease = next_step(&mut site, lease.duration_ms).await;
+        assert_eq!(
+            (lease.setpoint_w, lease.setpoint_var),
+            (3000, 0),
+            "{lease:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_record_from_another_stream_within_a_birth_is_neither_kept_nor_acknowledged() {
         let bench = Bench::start();
@@ -1923,7 +2013,9 @@ mod tests {
                 input_node: None,
             },
             tls: bench.tls("host"),
-            duration_ms: 60_000,
+            leasing: Leasing::Fixed {
+                duration_ms: 60_000,
+            },
             offers: fixed(3000, 0).subscribe(),
             desk: None,
             streams: Arc::new(Mutex::new(Streams::default())),
