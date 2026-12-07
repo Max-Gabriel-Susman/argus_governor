@@ -114,13 +114,24 @@ await() {
     done
 }
 
-# The boot's watchdog line, checked in every run.
+# The lines of $1 that QEMU has finished writing. It writes the console's log
+# as the guest sends it, so under TCG a read can land in the middle of a line,
+# and a run stopped with KILL can end in one. wc -l counts newlines, so head
+# stops before a last line that has none yet.
+whole() {
+    head -n "$(wc -l <"$1")" "$1"
+}
+
+# The boot's watchdog line, checked in every run once it's whole.
 armed() {
     local log=$1
     await "$log" "^The node runs: boot nonce " 180
     await "$log" "^(The watchdog|No watchdog)" 10
-    local line
-    line=$(grep -E "^(The watchdog|No watchdog)" "$log" | tr -d '\r')
+    local line deadline=$((SECONDS + 10))
+    until line=$(whole "$log" | grep -E "^(The watchdog|No watchdog)" | tr -d '\r'); do
+        ((SECONDS < deadline)) || fail "the watchdog line didn't end within 10 s: $(grep -E "^(The watchdog|No watchdog)" "$log")"
+        sleep 0.2
+    done
     [[ "$line" == "The watchdog: the firmware's (WDAT: 600 ms a count, 2 to 1023 counts (1.2 s to 613.8 s), 10 instructions in memory and I/O space), 13 counts (7800 ms), fed every 1000 ms from the control step while the tasks have run within 3000 ms; it hadn't fired" ]] ||
         fail "the watchdog line isn't the firmware's, armed for 13 counts and clear: $line"
 }
@@ -130,7 +141,7 @@ log="$work/healthy.log"
 start "$log"
 armed "$log"
 grep -q "pm timer: port 0x608, " "$log" || fail "the PM timer isn't at 0x608, so the TCO isn't at 0x660: $(grep 'pm timer' "$log")"
-first=$(grep -c "^node status " "$log" || true)
+first=$(whole "$log" | grep -c "^node status " || true)
 await "$log" "^node status " 10
 python3 -I - "$work/monitor" <<'EOF'
 import socket, sys, time
@@ -147,7 +158,7 @@ while ((SECONDS < deadline)); do
     sleep 1
 done
 stop
-lines=$(grep "^node status " "$log" | tail -n "+$((first + 1))" | tr -d '\r')
+lines=$(whole "$log" | grep "^node status " | tail -n "+$((first + 1))" | tr -d '\r')
 count=$(grep -c . <<<"$lines" || true)
 ((count >= 15)) || fail "only $count status lines in 20 s"
 worst=$(sed -n 's/.* watchdog_fed_ms=\(-\{0,1\}[0-9]*\) .*/\1/p' <<<"$lines" | sort -n | tail -n 1)
