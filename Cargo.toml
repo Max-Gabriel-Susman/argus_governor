@@ -55,6 +55,7 @@ members = [
     "crates/loader",
     "crates/kernel",
     "crates/modbus",
+    "crates/nic",
     "crates/mqtt",
     "crates/node",
     "crates/platform",
@@ -109,6 +110,9 @@ static_cell = "=2.1.1"
 embassy-time = { version = "=0.5.1", features = ["tick-hz-1_000_000"] }
 embassy-time-driver = "=0.2.2"
 embassy-time-queue-utils = "=0.3.2"
+# The trait a network stack drives an Ethernet device through, for the
+# igb driver. It has no dependencies of its own.
+embassy-net-driver = "=0.2.0"
 # For the core's property tests. Without the default features, which add
 # process forking and timeouts that the tests don't use.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
@@ -157,6 +161,7 @@ governor_core = { path = "crates/core" }
 governor_intent = { path = "crates/intent" }
 governor_modbus = { path = "crates/modbus" }
 governor_mqtt = { path = "crates/mqtt" }
+governor_nic = { path = "crates/nic" }
 governor_node = { path = "crates/node" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }

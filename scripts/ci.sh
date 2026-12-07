@@ -233,6 +233,7 @@ cargo clippy --package governor_enroll --target x86_64-unknown-uefi --features q
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_platform --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
+cargo clippy --package governor_nic --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_node --target x86_64-unknown-none -- -D warnings
