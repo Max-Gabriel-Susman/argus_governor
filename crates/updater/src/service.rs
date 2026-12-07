@@ -162,7 +162,8 @@ impl Service {
             .unwrap_or(0)
     }
 
-    async fn main_pid(&mut self) -> Option<u32> {
+    /// The gateway's process, if it's running.
+    pub async fn main_pid(&mut self) -> Option<u32> {
         match &self.backend {
             Backend::Systemd { unit } => {
                 let active = systemctl(&["show", "--property=ActiveState", "--value", unit])

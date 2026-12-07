@@ -2,7 +2,8 @@
 //! through, then random runs that check what must hold whatever happens.
 
 use governor_updater::machine::{
-    Action, Config, GATEWAY, HOST_OS, Input, Outcome, Phase, Slot, State, Window, step,
+    Action, Config, GATEWAY, HOST_OS, Input, NODE, NodeReport, Outcome, Phase, Slot, State, Window,
+    step,
 };
 use governor_updater::metadata::Target;
 use governor_updater::version;
@@ -51,7 +52,7 @@ fn install(state: &mut State, now: i64, target: &Target) {
             target: target.clone()
         }]
     );
-    let slot = state.slot.other();
+    let slot = state.inactive(&target.part);
     assert_eq!(
         step(
             state,
@@ -563,6 +564,255 @@ fn results_that_dont_fit_the_state_change_nothing() {
     }
 }
 
+// The node's kernel.
+
+/// A site running gateway 0.1.0 and node kernel 0.9.0 from slot A, floor 1.
+fn running_node() -> State {
+    let mut state = running();
+    state.node.active = Some("0.9.0".into());
+    state.node.floor = 1;
+    state
+}
+
+/// A fresh report from the node: its start `nonce`, from `source` at
+/// `version`.
+fn node(nonce: &str, source: &str, version: &str) -> NodeReport {
+    NodeReport {
+        fresh: true,
+        nonce: Some(nonce.into()),
+        source: Some(source.into()),
+        version: Some(version.into()),
+        unanswered: None,
+    }
+}
+
+/// Takes the node kernel `new` to its trial in slot B, switched while the
+/// node reported start `n1`, at time 10.
+fn node_on_trial(state: &mut State, new: &Target) {
+    install(state, 0, new);
+    assert_eq!(
+        step(state, &C, 1, Input::Installed),
+        [Action::SwitchNode { slot: Slot::B }]
+    );
+    assert_eq!(
+        step(
+            state,
+            &C,
+            10,
+            Input::NodeSwitched {
+                nonce: Some("n1".into())
+            }
+        ),
+        [Action::ProbeNode]
+    );
+}
+
+#[test]
+fn a_node_kernel_that_starts_and_holds_is_confirmed() {
+    let mut state = running_node();
+    let new = target(NODE, "0.10.0", 2);
+    node_on_trial(&mut state, &new);
+    // Still the old start: nothing yet.
+    assert_eq!(
+        step(
+            &mut state,
+            &C,
+            15,
+            Input::NodeHealth(node("n1", "a", "0.9.0"))
+        ),
+        []
+    );
+    assert_eq!(step(&mut state, &C, 15, Input::Tick), [Action::ProbeNode]);
+    // A new start, from slot B at the new version: the hold starts.
+    assert_eq!(
+        step(
+            &mut state,
+            &C,
+            20,
+            Input::NodeHealth(node("n2", "b", "0.10.0"))
+        ),
+        []
+    );
+    // A report gone stale starts the hold over.
+    let stale = NodeReport {
+        fresh: false,
+        ..node("n2", "b", "0.10.0")
+    };
+    step(&mut state, &C, 60, Input::NodeHealth(stale));
+    step(
+        &mut state,
+        &C,
+        70,
+        Input::NodeHealth(node("n2", "b", "0.10.0")),
+    );
+    assert_eq!(
+        step(
+            &mut state,
+            &C,
+            189,
+            Input::NodeHealth(node("n2", "b", "0.10.0"))
+        ),
+        []
+    );
+    assert_eq!(
+        step(
+            &mut state,
+            &C,
+            190,
+            Input::NodeHealth(node("n2", "b", "0.10.0"))
+        ),
+        [
+            Action::ConfirmNode { slot: Slot::B },
+            Action::Discard,
+            report(&new, Outcome::Confirmed)
+        ]
+    );
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(state.node_slot, Slot::B);
+    assert_eq!(state.node.active.as_deref(), Some("0.10.0"));
+    assert_eq!(state.node.floor, 2);
+    // The gateway's slot and release are the gateway's own.
+    assert_eq!(state.slot, Slot::A);
+    assert_eq!(state.gateway.active.as_deref(), Some("0.1.0"));
+}
+
+#[test]
+fn a_node_that_started_another_kernel_rolls_back_at_once() {
+    for (source, version) in [("a", "0.9.0"), ("built-in", "0.9.0"), ("b", "0.0.1")] {
+        let mut state = running_node();
+        let new = target(NODE, "0.10.0", 2);
+        node_on_trial(&mut state, &new);
+        assert_eq!(
+            step(
+                &mut state,
+                &C,
+                20,
+                Input::NodeHealth(node("n2", source, version))
+            ),
+            [Action::RollBackNode { slot: Slot::A }],
+            "{source} {version}"
+        );
+        assert_eq!(
+            step(&mut state, &C, 21, Input::RolledBack),
+            [Action::Discard, report(&new, Outcome::RolledBack)]
+        );
+        assert_eq!(state.node_slot, Slot::A);
+        assert_eq!(state.node.active.as_deref(), Some("0.9.0"));
+        assert!(state.node.bad.contains(&"0.10.0".to_string()));
+    }
+}
+
+#[test]
+fn a_node_that_never_starts_the_new_kernel_rolls_back_at_the_deadline() {
+    let mut state = running_node();
+    let new = target(NODE, "0.10.0", 2);
+    node_on_trial(&mut state, &new);
+    let quiet = NodeReport::default();
+    assert_eq!(
+        step(&mut state, &C, 609, Input::NodeHealth(quiet.clone())),
+        []
+    );
+    assert_eq!(
+        step(&mut state, &C, 610, Input::NodeHealth(quiet)),
+        [Action::RollBackNode { slot: Slot::A }]
+    );
+}
+
+#[test]
+fn a_node_still_on_its_old_start_is_asked_again() {
+    let mut state = running_node();
+    let new = target(NODE, "0.10.0", 2);
+    node_on_trial(&mut state, &new);
+    let old = node("n1", "a", "0.9.0");
+    // Asked at 10: not again until node_reask_s has passed...
+    assert_eq!(step(&mut state, &C, 39, Input::NodeHealth(old.clone())), []);
+    assert_eq!(
+        step(&mut state, &C, 40, Input::NodeHealth(old.clone())),
+        [Action::RestartNode { nonce: "n1".into() }]
+    );
+    assert_eq!(step(&mut state, &C, 45, Input::NodeHealth(old.clone())), []);
+    // ...unless the gateway says the request went unanswered.
+    let unanswered = NodeReport {
+        unanswered: Some("n1".into()),
+        ..old.clone()
+    };
+    assert_eq!(
+        step(&mut state, &C, 50, Input::NodeHealth(unanswered)),
+        [Action::RestartNode { nonce: "n1".into() }]
+    );
+    // A request for another start going unanswered isn't this one.
+    let other = NodeReport {
+        unanswered: Some("n0".into()),
+        ..old
+    };
+    assert_eq!(step(&mut state, &C, 55, Input::NodeHealth(other)), []);
+    // A node that wasn't reporting at the switch is never asked: it picks
+    // the try file up when it next starts.
+    let mut state = running_node();
+    install(&mut state, 0, &new);
+    step(&mut state, &C, 1, Input::Installed);
+    step(&mut state, &C, 10, Input::NodeSwitched { nonce: None });
+    assert_eq!(
+        step(
+            &mut state,
+            &C,
+            100,
+            Input::NodeHealth(NodeReport::default())
+        ),
+        []
+    );
+}
+
+#[test]
+fn a_power_cut_during_a_node_trial_rolls_the_node_back() {
+    let mut state = running_node();
+    let new = target(NODE, "0.10.0", 2);
+    node_on_trial(&mut state, &new);
+    assert_eq!(
+        step(&mut state, &C, 30, Input::Started),
+        [Action::RollBackNode { slot: Slot::A }]
+    );
+    // And again if the power goes during the rollback.
+    assert_eq!(
+        step(&mut state, &C, 31, Input::Started),
+        [Action::RollBackNode { slot: Slot::A }]
+    );
+    step(&mut state, &C, 32, Input::RolledBack);
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(state.node.active.as_deref(), Some("0.9.0"));
+}
+
+#[test]
+fn a_node_kernel_below_the_floor_is_refused() {
+    let mut state = running_node();
+    state.node.floor = 3;
+    let low = target(NODE, "0.10.0", 2);
+    assert_eq!(
+        step(
+            &mut state,
+            &C,
+            0,
+            Input::Checked {
+                offers: vec![low.clone()]
+            }
+        ),
+        [report(&low, Outcome::BelowFloor)]
+    );
+    assert_eq!(state.phase, Phase::Idle);
+}
+
+#[test]
+fn a_state_saved_before_node_updates_still_loads() {
+    let mut json = serde_json::to_value(running()).unwrap();
+    let object = json.as_object_mut().unwrap();
+    object.remove("node");
+    object.remove("node_slot");
+    let state: State = serde_json::from_value(json).unwrap();
+    assert_eq!(state.node.active, None);
+    assert_eq!(state.node_slot, Slot::A);
+    assert_eq!(state.gateway.active.as_deref(), Some("0.1.0"));
+}
+
 // Random runs.
 
 fn pool() -> Vec<Target> {
@@ -575,6 +825,8 @@ fn pool() -> Vec<Target> {
     }
     out.push(target(HOST_OS, "20261101T000000Z", 0));
     out.push(target(HOST_OS, "20261201T000000Z", 0));
+    out.push(target(NODE, "0.9.1", 1));
+    out.push(target(NODE, "0.11.0", 2));
     out
 }
 
@@ -592,6 +844,10 @@ enum Event {
     InstallFailed,
     Switched,
     Health(bool, u8),
+    /// The node's report: which of a few starts, which source, and whether
+    /// it's fresh and the last request went unanswered.
+    NodeSwitched(Option<u8>),
+    NodeHealth(Option<u8>, u8, bool, bool),
     RolledBack,
 }
 
@@ -599,7 +855,7 @@ fn event() -> impl Strategy<Value = Event> {
     prop_oneof![
         Just(Event::Started),
         any::<u16>().prop_map(|s| Event::Tick(s % 700)),
-        prop::collection::vec(0..7usize, 0..3).prop_map(Event::Checked),
+        prop::collection::vec(0..9usize, 0..3).prop_map(Event::Checked),
         Just(Event::CheckFailed),
         Just(Event::Downloaded),
         any::<u8>().prop_map(|j| Event::DownloadFailed(j % 16)),
@@ -608,6 +864,14 @@ fn event() -> impl Strategy<Value = Event> {
         Just(Event::InstallFailed),
         Just(Event::Switched),
         (any::<bool>(), 0..5u8).prop_map(|(h, r)| Event::Health(h, r)),
+        prop::option::of(0..3u8).prop_map(Event::NodeSwitched),
+        (
+            prop::option::of(0..3u8),
+            0..3u8,
+            any::<bool>(),
+            any::<bool>()
+        )
+            .prop_map(|(n, s, f, u)| Event::NodeHealth(n, s, f, u)),
         Just(Event::RolledBack),
     ]
 }
@@ -621,6 +885,7 @@ fn in_hand(phase: &Phase) -> Option<&Target> {
         | Phase::Installed { target }
         | Phase::Switching { target }
         | Phase::Trial { target, .. }
+        | Phase::NodeTrial { target, .. }
         | Phase::RollingBack { target, .. } => Some(target),
     }
 }
@@ -643,7 +908,7 @@ proptest! {
             ..C
         };
         let pool = pool();
-        let mut state = running();
+        let mut state = running_node();
         let mut now = 0i64;
         for event in events {
             let input = match event {
@@ -666,6 +931,21 @@ proptest! {
                 Event::InstallFailed => Input::InstallFailed { why: "x".into() },
                 Event::Switched => Input::Switched,
                 Event::Health(healthy, restarts) => Input::Health { healthy, restarts: restarts as u32 },
+                Event::NodeSwitched(n) => Input::NodeSwitched { nonce: n.map(|n| format!("n{n}")) },
+                Event::NodeHealth(n, source, fresh, unanswered) => {
+                    let version = match in_hand(&state.phase) {
+                        Some(t) if source == 1 => t.version.clone(),
+                        _ => "0.9.0".into(),
+                    };
+                    let nonce = n.map(|n| format!("n{n}"));
+                    Input::NodeHealth(NodeReport {
+                        fresh,
+                        unanswered: nonce.clone().filter(|_| unanswered),
+                        nonce,
+                        source: Some(["a", "b", "built-in"][source as usize].into()),
+                        version: Some(version),
+                    })
+                }
                 Event::RolledBack => Input::RolledBack,
             };
             let input_was_health = match &input {
@@ -676,7 +956,11 @@ proptest! {
             let actions = step(&mut state, &config, now, input);
 
             // Floors and confirmed versions never go down; bad versions stay bad.
-            for (old, new) in [(&before.gateway, &state.gateway), (&before.host_os, &state.host_os)] {
+            for (old, new) in [
+                (&before.gateway, &state.gateway),
+                (&before.host_os, &state.host_os),
+                (&before.node, &state.node),
+            ] {
                 prop_assert!(new.floor >= old.floor);
                 prop_assert!(not_older(&new.active, &old.active), "{:?} -> {:?}", old.active, new.active);
                 prop_assert!(old.bad.iter().all(|v| new.bad.contains(v)));
@@ -687,18 +971,40 @@ proptest! {
                 prop_assert!(actions.contains(&Action::Discard));
                 prop_assert!(state.gateway.active != before.gateway.active);
             }
+            // The node's confirmed slot changes only on a node kernel's
+            // confirm, which marks that slot confirmed.
+            if state.node_slot != before.node_slot {
+                let confirm = Action::ConfirmNode { slot: state.node_slot };
+                prop_assert!(actions.contains(&confirm), "no confirm of the new slot");
+                prop_assert!(state.node.active != before.node.active);
+            }
             for action in &actions {
                 match action {
                     // Nothing is ever written into the release that's running...
                     Action::Install { target, slot } if target.part == GATEWAY => {
                         prop_assert_ne!(*slot, before.slot);
                     }
+                    Action::Install { target, slot } if target.part == NODE => {
+                        prop_assert_ne!(*slot, before.node_slot);
+                    }
                     Action::Switch { slot } => prop_assert_ne!(*slot, before.slot),
+                    Action::SwitchNode { slot } => prop_assert_ne!(*slot, before.node_slot),
                     // ...and a rollback always goes to the confirmed one.
                     Action::RollBack { slot } => prop_assert_eq!(*slot, before.slot),
+                    Action::RollBackNode { slot } => prop_assert_eq!(*slot, before.node_slot),
+                    // Only the new slot is confirmed, and only from a trial.
+                    Action::ConfirmNode { slot } => {
+                        let on_trial = matches!(before.phase, Phase::NodeTrial { .. });
+                        prop_assert!(on_trial, "a confirm outside a trial");
+                        prop_assert_ne!(*slot, before.node_slot);
+                    }
                     // Nothing bad or below the floor is fetched.
                     Action::Download { target } => {
-                        let part = if target.part == GATEWAY { &state.gateway } else { &state.host_os };
+                        let part = match target.part.as_str() {
+                            GATEWAY => &state.gateway,
+                            NODE => &state.node,
+                            _ => &state.host_os,
+                        };
                         prop_assert!(!part.bad.contains(&target.version));
                         prop_assert!(target.security_version >= part.floor);
                     }
@@ -706,7 +1012,7 @@ proptest! {
                 }
             }
             // A switch only inside the window.
-            if actions.iter().any(|a| matches!(a, Action::Switch { .. })) {
+            if actions.iter().any(|a| matches!(a, Action::Switch { .. } | Action::SwitchNode { .. })) {
                 prop_assert!(config.window.is_none_or(|w| w.open(now)));
             }
             // A trial is confirmed only after it has held its health for the
@@ -716,6 +1022,13 @@ proptest! {
             {
                 prop_assert!(healthy_since.is_some_and(|h| now - h >= config.hold_s as i64));
                 prop_assert!(matches!(input_was_health, Some((true, r)) if r <= config.restarts_allowed));
+            }
+            // A node kernel is confirmed only after the node has reported a
+            // new start of it, from the new slot, for the whole hold.
+            if let Phase::NodeTrial { healthy_since, .. } = &before.phase
+                && state.node.active != before.node.active
+            {
+                prop_assert!(healthy_since.is_some_and(|h| now - h >= config.hold_s as i64));
             }
         }
     }

@@ -5,14 +5,23 @@
 //! each result back in. The whole [`State`] is written to disk after every
 //! step, so a restart (a power cut, say) picks up where it stopped: the
 //! `Started` input takes each state where the table's last column says.
+//!
+//! The node's kernel goes through the same states with a trial of its own
+//! ([`Phase::NodeTrial`]): its slots are on the Level 3 host's TFTP root,
+//! switched by the try file the loader reads, and it's judged by what the
+//! node reports over the serial link, through the gateway's health file
+//! ([`NodeReport`]): a new boot nonce, from the new slot, at the new
+//! version, with fresh telemetry.
 
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::{Target, newer};
 
-/// The two application directories the gateway runs from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The two application directories the gateway runs from, or the node's two
+/// kernel slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Slot {
+    #[default]
     A,
     B,
 }
@@ -36,6 +45,7 @@ impl Slot {
 /// The parts this updater installs.
 pub const GATEWAY: &str = "gateway";
 pub const HOST_OS: &str = "host-os";
+pub const NODE: &str = "node";
 
 /// The timings, docs/ota.md's starting points by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,8 +62,12 @@ pub struct Config {
     pub restarts_allowed: u32,
     /// The wait after a failed download, before the jitter.
     pub retry_s: u64,
-    /// When a new gateway may be switched in, or `None` for any time.
+    /// When a new gateway or node kernel may be switched in, or `None` for
+    /// any time.
     pub window: Option<Window>,
+    /// How long a node on trial that hasn't started again has before the
+    /// restart is asked for again, when no answer said it went unanswered.
+    pub node_reask_s: u64,
 }
 
 impl Config {
@@ -65,6 +79,7 @@ impl Config {
         restarts_allowed: 2,
         retry_s: 30,
         window: None,
+        node_reask_s: 30,
     };
 }
 
@@ -124,6 +139,17 @@ pub enum Phase {
         since: i64,
         healthy_since: Option<i64>,
     },
+    /// The node's kernel on trial: the try file names the new slot, and the
+    /// node was asked to start again. `from` is the boot nonce it had when
+    /// the switch was made (`None` if it wasn't reporting), and `asked` when
+    /// the restart was last asked for.
+    NodeTrial {
+        target: Target,
+        since: i64,
+        healthy_since: Option<i64>,
+        from: Option<String>,
+        asked: i64,
+    },
     /// Back to the confirmed slot. After a power cut the version isn't held
     /// against itself: a trial cut short can't be judged.
     RollingBack {
@@ -139,6 +165,12 @@ pub struct State {
     /// The gateway's confirmed slot: the one a rollback goes to.
     pub slot: Slot,
     pub host_os: Part,
+    /// The node's kernel, and its confirmed slot on the TFTP root. Absent
+    /// from a state saved before the node's updates were built.
+    #[serde(default)]
+    pub node: Part,
+    #[serde(default)]
+    pub node_slot: Slot,
     /// When to look for an update next. Not kept across a restart in any
     /// meaningful way: `Started` looks at once.
     pub next_check: i64,
@@ -152,6 +184,8 @@ impl State {
             gateway: Part::default(),
             slot: Slot::A,
             host_os: Part::default(),
+            node: Part::default(),
+            node_slot: Slot::A,
             next_check: 0,
             next_probe: 0,
         }
@@ -161,8 +195,68 @@ impl State {
         match name {
             GATEWAY => Some(&mut self.gateway),
             HOST_OS => Some(&mut self.host_os),
+            NODE => Some(&mut self.node),
             _ => None,
         }
+    }
+
+    /// The slot a new release of `part` goes into: the one its confirmed
+    /// release isn't in.
+    pub fn inactive(&self, part: &str) -> Slot {
+        if part == NODE {
+            self.node_slot.other()
+        } else {
+            self.slot.other()
+        }
+    }
+}
+
+/// What the node reported, from the gateway's health file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeReport {
+    /// The health file is fresh, from the gateway running now, and the
+    /// node's telemetry in it is fresh too.
+    pub fresh: bool,
+    /// The node's boot nonce, if the gateway has heard from it.
+    pub nonce: Option<String>,
+    /// The kernel it booted: `a`, `b` or `built-in`, and its version, once
+    /// the gateway has read its boot record.
+    pub source: Option<String>,
+    pub version: Option<String>,
+    /// The last restart request the gateway relayed went unanswered, for
+    /// this nonce.
+    pub unanswered: Option<String>,
+}
+
+/// What a node report says of a node kernel on trial in `slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeVerdict {
+    /// Started again, from the new slot at the new version, and reporting.
+    Running,
+    /// Started again, but on another kernel: the loader refused the new one,
+    /// or fell back.
+    OtherKernel,
+    /// Not started again yet, or not reporting.
+    Waiting,
+}
+
+pub fn node_verdict(
+    report: &NodeReport,
+    from: Option<&str>,
+    slot: Slot,
+    version: &str,
+) -> NodeVerdict {
+    let Some(nonce) = report.nonce.as_deref() else {
+        return NodeVerdict::Waiting;
+    };
+    if !report.fresh || Some(nonce) == from {
+        return NodeVerdict::Waiting;
+    }
+    match (report.source.as_deref(), report.version.as_deref()) {
+        (Some(source), Some(v)) if source == slot.name() && v == version => NodeVerdict::Running,
+        (Some(_), Some(_)) => NodeVerdict::OtherKernel,
+        // The boot record isn't read yet.
+        _ => NodeVerdict::Waiting,
     }
 }
 
@@ -214,8 +308,16 @@ pub enum Input {
         healthy: bool,
         restarts: u32,
     },
-    /// The gateway runs from the confirmed slot again.
+    /// The gateway runs from the confirmed slot again, or the node's try
+    /// file names it again and the node was asked to start again.
     RolledBack,
+    /// The try file names the new slot, and the node, whose boot nonce was
+    /// this (`None` if it wasn't reporting), was asked to start again.
+    NodeSwitched {
+        nonce: Option<String>,
+    },
+    /// What the node reports, on trial.
+    NodeHealth(NodeReport),
 }
 
 /// What to report upward, to the update server.
@@ -252,6 +354,19 @@ pub enum Action {
     Probe,
     /// Point the symlink back at `slot` and restart the gateway.
     RollBack { slot: Slot },
+    /// Point the node's try file at `slot`, and ask the node to start again
+    /// with the nonce it reports now; then report `NodeSwitched`.
+    SwitchNode { slot: Slot },
+    /// Read what the node reports, then report `NodeHealth`.
+    ProbeNode,
+    /// Ask the node to start again: the start with this nonce.
+    RestartNode { nonce: String },
+    /// Mark the node's kernel in `slot` confirmed, so the loader raises its
+    /// security floor to it at the next boot.
+    ConfirmNode { slot: Slot },
+    /// Point the try file back at `slot` (or at no slot, if it holds nothing
+    /// confirmed) and ask the node to start again; then report `RolledBack`.
+    RollBackNode { slot: Slot },
     Report {
         part: String,
         version: String,
@@ -311,7 +426,7 @@ pub fn step(state: &mut State, config: &Config, now: i64, input: Input) -> Vec<A
 
         (Phase::Verifying { target }, Input::Hashed { length, sha256 }) => {
             if length == target.length && sha256 == target.sha256 {
-                let slot = state.slot.other();
+                let slot = state.inactive(&target.part);
                 state.phase = Phase::Installing {
                     target: target.clone(),
                 };
@@ -330,7 +445,7 @@ pub fn step(state: &mut State, config: &Config, now: i64, input: Input) -> Vec<A
             give_up(state, &target, why, &mut out);
         }
         (Phase::Installing { target }, Input::Installed) => {
-            if target.part == GATEWAY {
+            if target.part == GATEWAY || target.part == NODE {
                 state.phase = Phase::Installed { target };
                 switch_if_open(state, config, now, &mut out);
             } else {
@@ -353,6 +468,45 @@ pub fn step(state: &mut State, config: &Config, now: i64, input: Input) -> Vec<A
             state.next_probe = now + config.probe_s as i64;
             out.push(Action::Probe);
         }
+
+        (Phase::Switching { target }, Input::NodeSwitched { nonce }) if target.part == NODE => {
+            state.phase = Phase::NodeTrial {
+                target,
+                since: now,
+                healthy_since: None,
+                from: nonce,
+                asked: now,
+            };
+            state.next_probe = now;
+            out.push(Action::ProbeNode);
+        }
+        (Phase::NodeTrial { .. }, Input::Tick) if now >= state.next_probe => {
+            state.next_probe = now + config.probe_s as i64;
+            out.push(Action::ProbeNode);
+        }
+        (
+            Phase::NodeTrial {
+                target,
+                since,
+                healthy_since,
+                from,
+                asked,
+            },
+            Input::NodeHealth(report),
+        ) => node_health(
+            state,
+            config,
+            now,
+            NodeTrial {
+                target,
+                since,
+                healthy_since,
+                from,
+                asked,
+            },
+            &report,
+            &mut out,
+        ),
         (
             Phase::Trial {
                 target,
@@ -426,14 +580,16 @@ fn started(state: &mut State, phase: Phase, now: i64, out: &mut Vec<Action>) {
         }
         Phase::Verifying { target } => out.push(Action::Hash { target }),
         Phase::Installing { target } => {
-            let slot = state.slot.other();
+            let slot = state.inactive(&target.part);
             out.push(Action::Install { target, slot });
         }
         Phase::Installed { .. } => {}
-        Phase::Switching { target } | Phase::Trial { target, .. } => {
+        Phase::Switching { target }
+        | Phase::Trial { target, .. }
+        | Phase::NodeTrial { target, .. } => {
             roll_back(state, target, true, out);
         }
-        Phase::RollingBack { .. } => out.push(Action::RollBack { slot: state.slot }),
+        Phase::RollingBack { target, .. } => out.push(roll_back_action(state, &target)),
     }
 }
 
@@ -467,16 +623,100 @@ fn switch_if_open(state: &mut State, config: &Config, now: i64, out: &mut Vec<Ac
         return;
     };
     if config.window.is_none_or(|w| w.open(now)) {
-        state.phase = Phase::Switching { target };
-        out.push(Action::Switch {
-            slot: state.slot.other(),
+        let slot = state.inactive(&target.part);
+        out.push(if target.part == NODE {
+            Action::SwitchNode { slot }
+        } else {
+            Action::Switch { slot }
         });
+        state.phase = Phase::Switching { target };
+    }
+}
+
+/// A node trial's fields, as [`Phase::NodeTrial`] holds them.
+struct NodeTrial {
+    target: Target,
+    since: i64,
+    healthy_since: Option<i64>,
+    from: Option<String>,
+    asked: i64,
+}
+
+fn node_health(
+    state: &mut State,
+    config: &Config,
+    now: i64,
+    trial: NodeTrial,
+    report: &NodeReport,
+    out: &mut Vec<Action>,
+) {
+    let NodeTrial {
+        target,
+        since,
+        healthy_since,
+        from,
+        mut asked,
+    } = trial;
+    let slot = state.node_slot.other();
+    match node_verdict(report, from.as_deref(), slot, &target.version) {
+        NodeVerdict::Running => {
+            let healthy_since = healthy_since.unwrap_or(now);
+            if now - healthy_since >= config.hold_s as i64 {
+                out.push(Action::ConfirmNode { slot });
+                state.node_slot = slot;
+                confirm(state, &target, out);
+            } else {
+                state.phase = Phase::NodeTrial {
+                    target,
+                    since,
+                    healthy_since: Some(healthy_since),
+                    from,
+                    asked,
+                };
+            }
+        }
+        // The loader didn't start the new kernel: waiting won't change that.
+        NodeVerdict::OtherKernel => roll_back(state, target, false, out),
+        NodeVerdict::Waiting if now >= since + config.trial_deadline_s as i64 => {
+            roll_back(state, target, false, out);
+        }
+        NodeVerdict::Waiting => {
+            // Still the start the switch was made under: ask again, at once
+            // if the last request went unanswered, otherwise now and then.
+            if let Some(nonce) = from.as_deref()
+                && report.nonce.as_deref() == Some(nonce)
+                && (report.unanswered.as_deref() == Some(nonce)
+                    || now - asked >= config.node_reask_s as i64)
+            {
+                out.push(Action::RestartNode {
+                    nonce: nonce.into(),
+                });
+                asked = now;
+            }
+            state.phase = Phase::NodeTrial {
+                target,
+                since,
+                healthy_since: None,
+                from,
+                asked,
+            };
+        }
+    }
+}
+
+fn roll_back_action(state: &State, target: &Target) -> Action {
+    if target.part == NODE {
+        Action::RollBackNode {
+            slot: state.node_slot,
+        }
+    } else {
+        Action::RollBack { slot: state.slot }
     }
 }
 
 fn roll_back(state: &mut State, target: Target, power_cut: bool, out: &mut Vec<Action>) {
+    out.push(roll_back_action(state, &target));
     state.phase = Phase::RollingBack { target, power_cut };
-    out.push(Action::RollBack { slot: state.slot });
 }
 
 fn confirm(state: &mut State, target: &Target, out: &mut Vec<Action>) {

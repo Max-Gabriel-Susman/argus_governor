@@ -1,12 +1,15 @@
 //! governor_updater: the site's updater. It looks for updates on the fleet's
 //! update server, checks them against TUF metadata, installs the gateway into
 //! its inactive slot, switches it in, runs it on trial and rolls it back if
-//! the trial fails; and it moves the host OS to a new archive snapshot when
-//! the rollout says so. docs/ota.md is the design.
+//! the trial fails; it puts the node's kernel in its inactive slot on the
+//! TFTP root, has the node start it, and rolls it back if the node doesn't
+//! report it healthy in time; and it moves the host OS to a new archive
+//! snapshot when the rollout says so. docs/ota.md is the design.
 //!
 //!     governor_updater --server https://HOST:PORT --ca FILE
 //!         [--cert FILE (--key FILE | --key-command COMMAND)]
 //!         --site NAME --root FILE --state DIR --slots DIR --health FILE
+//!         [--node-root DIR --node-key FILE --node-restart FILE]
 //!         (--systemd UNIT | --run PROGRAM [ARGS...])
 
 use std::io::IsTerminal;
@@ -19,9 +22,10 @@ use governor_updater::check::{check, report_path, target_path};
 use governor_updater::http::{Client, Key, Ranged};
 use governor_updater::keys::{hex, sha256_hex};
 use governor_updater::machine::{
-    Action, Config, GATEWAY, HOST_OS, Input, Outcome, State, Window, step,
+    Action, Config, GATEWAY, HOST_OS, Input, NODE, Outcome, State, Window, step,
 };
 use governor_updater::metadata::{Revocations, Trust, assigned};
+use governor_updater::node::{self, NodeSlots};
 use governor_updater::pack;
 use governor_updater::service::{Backend, Service};
 use governor_updater::slots::Slots;
@@ -38,7 +42,8 @@ const USAGE: &str = "usage: governor_updater --server https://HOST:PORT --ca FIL
                         --state DIR --slots DIR --health FILE
                         [--poll S] [--trial S] [--hold S] [--probe S] [--retry S]
                         [--window HH:MM-HH:MM] [--host-os-command PROGRAM]
-                        [--revocations FILE]
+                        [--revocations FILE] [--node-reask S]
+                        [--node-root DIR --node-key FILE --node-restart FILE]
                         (--systemd UNIT | --run PROGRAM [ARGS...])
   --server   the update server
   --ca       the certificate authority the server's certificate is checked
@@ -67,6 +72,16 @@ const USAGE: &str = "usage: governor_updater --server https://HOST:PORT --ca FIL
   --revocations  where to keep the SSH key revocation list the rollout names,
              for the gateway's sshd (its RevokedKeys); without it, the list
              isn't fetched
+  --node-root  the node's kernel slots: the directory governor in the TFTP
+             root the node boots from (DIR/try, DIR/a, DIR/b); with
+             --node-key and --node-restart, the updater updates the node's
+             kernel too
+  --node-key the node release key's public half, 64 hex digits, that a node
+             kernel's signature is checked against before it's installed
+  --node-restart  the file the gateway takes restart requests from (its
+             --node-restart)
+  --node-reask  seconds between restart requests while a node kernel on
+             trial hasn't started (default 30)
   --systemd  run the gateway as this systemd unit, the way a site does
   --run      run the gateway as a child process, the way the update drill
              does: PROGRAM and its arguments, the rest of the command line";
@@ -83,7 +98,14 @@ struct Options {
     config: Config,
     host_os_command: Option<PathBuf>,
     revocations: Option<PathBuf>,
+    node: Option<NodeOptions>,
     backend: Backend,
+}
+
+struct NodeOptions {
+    root: PathBuf,
+    key: PathBuf,
+    restart: PathBuf,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -99,6 +121,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     let mut config = Config::DEFAULT;
     let mut host_os_command = None;
     let mut revocations = None;
+    let mut node_root = None;
+    let mut node_key = None;
+    let mut node_restart = None;
     let mut backend = None;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -142,6 +167,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--window" => config.window = Some(window(&value)?),
             "--host-os-command" => host_os_command = Some(PathBuf::from(value)),
             "--revocations" => revocations = Some(PathBuf::from(value)),
+            "--node-root" => node_root = Some(PathBuf::from(value)),
+            "--node-key" => node_key = Some(PathBuf::from(value)),
+            "--node-restart" => node_restart = Some(PathBuf::from(value)),
+            "--node-reask" => config.node_reask_s = seconds(&value)?,
             "--systemd" => backend = Some(Backend::Systemd { unit: value }),
             other => return Err(format!("unknown option {other}")),
         }
@@ -151,6 +180,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         (Some(cert), Some(key)) => Some((cert, key)),
         (None, None) => None,
         _ => return Err("--cert goes with --key or --key-command".into()),
+    };
+    let node = match (node_root, node_key, node_restart) {
+        (Some(root), Some(key), Some(restart)) => Some(NodeOptions { root, key, restart }),
+        (None, None, None) => None,
+        _ => return Err("--node-root, --node-key and --node-restart go together".into()),
     };
     Ok(Some(Options {
         server: server.ok_or_else(|| need("--server"))?,
@@ -164,6 +198,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         config,
         host_os_command,
         revocations,
+        node,
         backend: backend.ok_or("--systemd or --run is required")?,
     }))
 }
@@ -223,7 +258,16 @@ struct Updater {
     service: Service,
     host_os_command: Option<PathBuf>,
     revocations: Option<PathBuf>,
+    node: Option<Node>,
+    health: PathBuf,
     saved: Saved,
+}
+
+/// What the updater needs to update the node's kernel.
+struct Node {
+    slots: NodeSlots,
+    key: [u8; 32],
+    restart: PathBuf,
 }
 
 async fn run(options: Options) -> Result<(), String> {
@@ -236,9 +280,17 @@ async fn run(options: Options) -> Result<(), String> {
         Store::new(&options.state).map_err(|e| format!("{}: {e}", options.state.display()))?;
     let slots =
         Slots::new(&options.slots).map_err(|e| format!("{}: {e}", options.slots.display()))?;
+    let node = match &options.node {
+        Some(n) => Some(Node {
+            slots: NodeSlots::new(&n.root).map_err(|e| format!("{}: {e}", n.root.display()))?,
+            key: node::read_key(&n.key)?,
+            restart: n.restart.clone(),
+        }),
+        None => None,
+    };
     let saved = match store.load().map_err(|e| e.to_string())? {
         Some(saved) => saved,
-        None => first_start(&options.root, &slots)?,
+        None => first_start(&options.root, &slots, node.as_ref().map(|n| &n.slots))?,
     };
     let process = matches!(options.backend, Backend::Process { .. });
     let mut updater = Updater {
@@ -246,9 +298,11 @@ async fn run(options: Options) -> Result<(), String> {
         site: options.site,
         store,
         slots,
-        service: Service::new(options.backend, options.health),
+        service: Service::new(options.backend, options.health.clone()),
         host_os_command: options.host_os_command,
         revocations: options.revocations,
+        node,
+        health: options.health,
         saved,
     };
     updater.save()?;
@@ -256,6 +310,7 @@ async fn run(options: Options) -> Result<(), String> {
         site = %updater.site,
         gateway = updater.saved.state.gateway.active.as_deref().unwrap_or("none"),
         floor = updater.saved.state.gateway.floor,
+        node = updater.saved.state.node.active.as_deref().unwrap_or("none"),
         root = updater.saved.trust.root.version,
         "updater started"
     );
@@ -286,8 +341,9 @@ async fn run(options: Options) -> Result<(), String> {
 }
 
 /// The first start: trust the shipped root, and take what the slots hold as
-/// confirmed, since the site was built with it.
-fn first_start(root: &Path, slots: &Slots) -> Result<Saved, String> {
+/// confirmed, since the site was built with it; the node's confirmed slot
+/// too, if the updater updates the node.
+fn first_start(root: &Path, slots: &Slots, node: Option<&NodeSlots>) -> Result<Saved, String> {
     let bytes = std::fs::read(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let trust = Trust::from_shipped(&bytes).map_err(|e| format!("{}: {e}", root.display()))?;
     let mut state = State::new();
@@ -297,6 +353,11 @@ fn first_start(root: &Path, slots: &Slots) -> Result<Saved, String> {
             state.gateway.active = Some(manifest.version);
             state.gateway.floor = manifest.security_version;
         }
+    }
+    if let Some((slot, manifest)) = node.and_then(NodeSlots::confirmed_slot) {
+        state.node_slot = slot;
+        state.node.active = Some(manifest.version().to_string());
+        state.node.floor = u64::from(manifest.security_version);
     }
     Ok(Saved { state, trust })
 }
@@ -376,6 +437,8 @@ impl Updater {
             Action::Install { target, slot } => {
                 let result = if target.part == GATEWAY {
                     self.install_gateway(&target, slot)
+                } else if target.part == NODE {
+                    self.install_node(&target, slot)
                 } else if target.part == HOST_OS {
                     self.install_host_os(&target).await
                 } else {
@@ -420,6 +483,54 @@ impl Updater {
                 }
                 Some(Input::RolledBack)
             }
+            Action::SwitchNode { slot } => {
+                let node = self.node()?;
+                info!(slot = slot.name(), "switching the node's kernel");
+                node.slots
+                    .set_try(Some(slot))
+                    .map_err(|e| format!("the node's try file: {e}"))?;
+                let report = self.node_report().await;
+                let nonce = report.fresh.then_some(report.nonce).flatten();
+                if let Some(nonce) = &nonce {
+                    self.ask_restart(nonce);
+                } else {
+                    // A node that isn't running picks the try file up when it
+                    // next starts; the trial waits for that.
+                    warn!("the node isn't reporting: it starts the new kernel when it next starts");
+                }
+                Some(Input::NodeSwitched { nonce })
+            }
+            Action::ProbeNode => Some(Input::NodeHealth(self.node_report().await)),
+            Action::RestartNode { nonce } => {
+                self.ask_restart(&nonce);
+                None
+            }
+            Action::ConfirmNode { slot } => {
+                info!(slot = slot.name(), "confirming the node's kernel");
+                self.node()?
+                    .slots
+                    .confirm(slot)
+                    .map_err(|e| format!("confirming slot {}: {e}", slot.name()))?;
+                None
+            }
+            Action::RollBackNode { slot } => {
+                warn!(slot = slot.name(), "rolling the node's kernel back");
+                let node = self.node()?;
+                let back = node.slots.confirmed(slot).then_some(slot);
+                if back.is_none() {
+                    // Nothing confirmed to go back to: the loader's built-in
+                    // kernel.
+                    warn!("no confirmed node kernel: the node falls back to its built-in kernel");
+                }
+                node.slots
+                    .set_try(back)
+                    .map_err(|e| format!("the node's try file: {e}"))?;
+                let report = self.node_report().await;
+                if let Some(nonce) = report.nonce.as_deref() {
+                    self.ask_restart(nonce);
+                }
+                Some(Input::RolledBack)
+            }
             Action::Report {
                 part,
                 version,
@@ -457,8 +568,10 @@ impl Updater {
                         warn!("revocation list not installed: {why}");
                     }
                 }
-                let offers: Vec<_> = [GATEWAY, HOST_OS]
+                let node = self.node.is_some().then_some(NODE);
+                let offers: Vec<_> = [Some(GATEWAY), Some(HOST_OS), node]
                     .into_iter()
+                    .flatten()
                     .filter_map(|part| assigned(&self.site, part, &fresh))
                     .collect();
                 Input::Checked { offers }
@@ -508,6 +621,53 @@ impl Updater {
         .map(|_| ())
     }
 
+    /// A node bundle: its kernel and signature, checked against the node
+    /// release key and the target, then put in `slot` on the TFTP root.
+    fn install_node(
+        &self,
+        target: &governor_updater::metadata::Target,
+        slot: governor_updater::machine::Slot,
+    ) -> Result<(), String> {
+        let node = self.node()?;
+        let staging = self.store.staging().map_err(|e| e.to_string())?;
+        pack::unpack(&self.store.partial(), &staging, |manifest| {
+            bundle::fit(manifest, target, None).map_err(|e| e.to_string())
+        })?;
+        let (kernel, sig) = node::check_bundle(&staging, &node.key, target)?;
+        node.slots
+            .install(slot, &kernel, &sig)
+            .map_err(|e| format!("slot {}: {e}", slot.name()))
+    }
+
+    fn node(&self) -> Result<&Node, String> {
+        self.node
+            .as_ref()
+            .ok_or_else(|| "no --node-root to update the node with".into())
+    }
+
+    /// What the node reports now, from the gateway's health file.
+    async fn node_report(&mut self) -> governor_updater::machine::NodeReport {
+        let pid = self.service.main_pid().await;
+        match tokio::fs::read(&self.health).await {
+            Ok(bytes) => node::report(&bytes, governor_updater::service::now_ms(), pid),
+            Err(_) => Default::default(),
+        }
+    }
+
+    /// Leaves the gateway a restart request for the node's start `nonce`,
+    /// unless the same request is still waiting for it: a gateway that
+    /// hasn't taken that one won't take a copy sooner.
+    fn ask_restart(&self, nonce: &str) {
+        let Some(node) = &self.node else { return };
+        if std::fs::read_to_string(&node.restart).is_ok_and(|waiting| waiting.trim() == nonce) {
+            return;
+        }
+        info!(nonce, "asking the node to start again");
+        if let Err(e) = node::request_restart(&node.restart, nonce) {
+            warn!(path = %node.restart.display(), "the restart request couldn't be written: {e}");
+        }
+    }
+
     async fn install_host_os(
         &self,
         target: &governor_updater::metadata::Target,
@@ -550,6 +710,8 @@ impl Updater {
             outcome: &'a Outcome,
             gateway: Option<&'a str>,
             host_os: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            node: Option<&'a str>,
             time: i64,
         }
         let state = &self.saved.state;
@@ -560,6 +722,7 @@ impl Updater {
             outcome,
             gateway: state.gateway.active.as_deref(),
             host_os: state.host_os.active.as_deref(),
+            node: state.node.active.as_deref(),
             time: now(),
         };
         let body = serde_json::to_vec(&report).expect("a report is plain JSON");
@@ -673,6 +836,34 @@ mod tests {
         let mut line: Vec<String> = args(&format!("{BASE} --systemd u")).collect();
         line.extend(["--key-command".into(), "/opt/sign.sh".into()]);
         assert!(parse(line.into_iter()).is_err());
+    }
+
+    #[test]
+    fn the_node_options_go_together() {
+        let options = parse(args(&format!(
+            "{BASE} --node-root g --node-key k.pub --node-restart r --node-reask 9 --systemd u"
+        )))
+        .unwrap()
+        .unwrap();
+        let node = options.node.unwrap();
+        assert_eq!(node.root, PathBuf::from("g"));
+        assert_eq!(node.key, PathBuf::from("k.pub"));
+        assert_eq!(node.restart, PathBuf::from("r"));
+        assert_eq!(options.config.node_reask_s, 9);
+        assert!(
+            parse(args(&format!("{BASE} --systemd u")))
+                .unwrap()
+                .unwrap()
+                .node
+                .is_none()
+        );
+        assert!(
+            parse(args(&format!(
+                "{BASE} --node-root g --node-key k --systemd u"
+            )))
+            .is_err()
+        );
+        assert!(parse(args(&format!("{BASE} --node-restart r --systemd u"))).is_err());
     }
 
     #[test]

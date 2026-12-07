@@ -546,6 +546,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "getrandom 0.4.3",
+ "governor_boot",
  "libc",
  "proptest",
  "ring",
