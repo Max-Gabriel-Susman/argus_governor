@@ -5,9 +5,9 @@ the node the box's two Intel I210s. This page covers what is built of it:
 `governor_nic`, a driver for the igb family that runs QEMU's `igb` device (an
 emulated Intel 82576) and the I210 behind one trait; the kernel's port check,
 which shows the driver working on two ports in QEMU; IEEE 1588 timestamps and
-the I210's LaunchTime; and the KVM option's passthrough of the second I210.
-What isn't built yet is embassy-net over the driver and Modbus TCP from the
-core on the field network (the last section).
+the I210's LaunchTime; the KVM option's passthrough of the second I210;
+and the field network, Modbus TCP from the core on the second port through
+embassy-net. The gateway's link stays on COM3 for now (the last section).
 
 ## The driver
 
@@ -236,6 +236,67 @@ network. Which address is the right jack (eno2) is Linux's to say:
 (or whichever it is) goes in `/etc/governor/node.env`. Leave that I210
 unconfigured in netplan, so the host never brings it up.
 
+## The field network
+
+With its field on the network (`node-config --field-net`), the node polls
+the PLC and the battery's controller over Modbus TCP on the second port
+instead of over RS-485 on COM2, which it then leaves closed
+(`crates/kernel/src/node/net.rs`):
+
+- **The stack.** embassy-net, over smoltcp, runs on the port with the
+  node's static IPv4 address and prefix from its configuration: no router,
+  no DHCP, no DNS and no IPv6. Each slave's address must be on that link
+  and not the node's own, which `node-config` and the node at its start
+  both check. RDRAND seeds the stack, for its port numbers and sequence
+  numbers; a CPU without it stops the node at its start.
+- **One connection to each slave**, kept by a task of its own: made within
+  1 s, with Nagle's delay off, and made again 250 ms after it breaks. The
+  Modbus TCP implementation guide asks a client to keep its connection
+  open rather than open one for each request, and that is what it does.
+- **The same master.** The field master in `governor_node::field` is the
+  one that drives the serial bus, with the same cycle, retries, timeouts
+  and timing budget. A task hands each request to its slave's connection
+  and each reply back with its MBAP header. A request for a slave whose
+  connection is down is dropped and counted, so it times out as a silent
+  slave's would, and the master's rules for a silent slave hold unchanged.
+- **What TCP changes.** Bytes on the wire cost nothing in the budget, so a
+  cycle's wire figure is only the turnaround allowance for each exchange
+  (80 ms for SunSpec's battery and the PLC, against 207 ms at 19200 baud).
+  TCP delivers a late reply that RS-485 would have lost, so each request
+  carries a transaction number of its own and a reply is counted only if
+  its number and its connection match the request waited for; anything
+  else is a stray. The bytes on a connection are put back into frames by
+  `governor_modbus::tcp::Stream`, whatever pieces they arrive in; a header
+  that can't be Modbus TCP (a protocol identifier that isn't 0, a length
+  out of range) spoils that connection's stream, which is then dropped and
+  made again rather than read in a guessed place.
+
+The status line on COM1 has a second line for the network:
+
+```
+node field_net links_up=2 connects=2 dropped=4 strays=0
+```
+
+the connections up now, the connections made since the start, the
+requests dropped while their slave's connection was down (a few at the
+start, before both are made), and the replies that answered nothing.
+
+`scripts/field-net-check.sh` boots the node in QEMU under TCG with two
+`igb` devices, the second on QEMU's user network, whose host side carries
+the guest's connections to 10.0.2.2 to the same ports on loopback. The
+battery simulator listens there, with a simulated PLC
+(`scripts/field-net-plc.py`, which answers the heartbeat and the state
+block and nothing else). QEMU's user network has a DHCP server of its own,
+inside QEMU and for its guest only; the node doesn't ask it, and nothing
+reaches a real network. The check sees both slaves read fresh and their
+heartbeats change, the battery read silent within 2 s of its simulator
+being stopped with the PLC still fresh, and a new connection made by
+itself, the battery fresh again, within 5 s of the simulator starting
+again. CI runs it in the `ubuntu:24.04` job, beside the port check.
+
+What QEMU can't show: the I210 itself, a switch and real cables, and the
+Opta's own Modbus TCP server on the other end. Those are hardware check 6.
+
 ## Hardware checks
 
 These need the box, and are in the checkoff list with commands:
@@ -263,12 +324,18 @@ These need the box, and are in the checkoff list with commands:
    the frames carry.
 5. VFIO in the KVM option: the group check above, then the guest finding the
    I210 behind its root port.
+6. The field network on the box: a hardware image built with a
+   configuration from `node-config --field-net`, the box's right jack
+   (eno2, the second I210) on the field network's switch with the Opta and
+   the battery's controller, or the battery simulator on the workstation.
+   The node's COM1 shows `links_up=2`, `plc=fresh` and `battery=fresh`;
+   pulling the Opta's cable reads it silent and trips it, and plugging it
+   back connects again by itself.
 
 ## What comes next
 
-embassy-net over the driver, then Modbus TCP from the core on the second
-I210 through `governor_modbus`, which already frames MBAP without an
-allocator. embassy-net needs smoltcp and its `managed` crate, both under
-0BSD, which `deny.toml` doesn't allow yet; whether to allow 0BSD for those
-two crates alone, or to write a TCP/IP stack of our own, is an open
-question.
+- The gateway's link to the node can move from COM3 to the first I210.
+  It stays on COM3 for now: the link's rules, its drills and the gateway's
+  `--node` options are all built on RS-485 framing, and the box has both.
+- IEEE 1588 on the field network, and LaunchTime for the requests it
+  sends, which the driver already offers and the field doesn't use yet.

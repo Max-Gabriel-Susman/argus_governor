@@ -206,6 +206,10 @@ A slave has 50 ms to answer, from the request's last byte to the end of the repl
 
 With SunSpec at 19200 baud 8E1 and the defaults, a cycle is at most 207 ms on the wire plus 200 ms lost, 407 ms in all: under half the PLC's 1 s, and under a quarter of the stand-in host's 6 s lease. The figures are worked out in the tests (`the_budget_at_the_defaults_fits_the_heartbeat_and_the_default_lease`), and a property test drives a battery that answers slowly, loses replies, refuses writes and goes silent, and checks that no cycle runs past the budget and the PLC is never left longer than its heartbeat timeout. The slave that answers later than the allowance but inside the timeout is the case the wire figure doesn't cover, which is why the drills measure the cycle too.
 
+### On the field network
+
+With its field on the network, the node asks the same of each slave, in the same order and under the same timeout, retries and budget, over Modbus TCP on the second Ethernet port ([docs/nic.md](nic.md#the-field-network)). Each slave has its own address and port, and its own unit ID in the MBAP header as on the bus. Each request carries a transaction identifier, one more than the last, and a reply counts only if its identifier and the connection it came on match the request waited for. The budget counts no time on the wire, only the 10 ms allowance for each exchange, so with SunSpec and the defaults a cycle is at most 80 ms plus the same 200 ms lost to slaves that stop answering, 280 ms in all.
+
 ## The PLC's trip
 
 The PLC watches the node's heartbeat. When the heartbeat goes stale, the PLC trips: it drops the battery controller's enable first, so the controller ramps to 0 kW by itself, then opens the contactor once the measured current has fallen, or after 2 s, whichever comes first, and stays tripped until someone resets it on site. That's fail-safe behavior: it de-energizes, and it doesn't trust the controller it watches. It isn't a certified safety function.
