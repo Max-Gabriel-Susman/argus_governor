@@ -1,0 +1,35 @@
+{
+  "name": "modbus",
+  "protocol": "modbus-tcp",
+  "modbusSlaveConfig": {
+    "enabled": true,
+    "transports": [
+      "tcp",
+      "rtu"
+    ],
+    "networkInterface": "0.0.0.0",
+    "port": 502,
+    "slaveId": 1,
+    "serialPort": "Serial2",
+    "baudRate": 19200,
+    "parity": "N",
+    "bufferMapping": {
+      "holdingRegisters": {
+        "qwCount": 0,
+        "mwCount": 20,
+        "mdCount": 0,
+        "mlCount": 0
+      },
+      "coils": {
+        "qxBits": 0,
+        "mxBits": 0
+      },
+      "discreteInputs": {
+        "ixBits": 0
+      },
+      "inputRegisters": {
+        "iwCount": 0
+      }
+    }
+  }
+}

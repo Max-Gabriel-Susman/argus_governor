@@ -66,3 +66,27 @@ An optional sign of life for something outside the Opta to watch: with it turned
 It's off as shipped, and relay 4 is held off with the other unused outputs. To turn it on, set `pulse_enabled` to `TRUE` in the trip program's declarations (`pulse_enabled : BOOL := TRUE;`), then build and upload. The output changes on the scan after its 10 s timer runs out, and the timer restarts on the scan after that, so the period is 10 s and a scan or two (10.02 s at the 10 ms scan), never shorter. A missing-pulse relay set to 15 to 25 s rides over one late change and drops out after one missed. Nothing reads the pulse back over Modbus; a write to relay 4's coil lasts one scan, as for the other outputs.
 
 `scripts/plc-check.sh` compiles a copy of the project with the pulse on and runs every scenario of `plc/check_trip.py` against it, with the pulse's two: relay 4 changes every 10 s to within two scans, starting 10 s after power-up, through TRIPPED, RUNNING and TRIPPED again, going on, off, on; and a write to it between scans lasts a scan. Without the pulse, one scenario holds relay 4 off for longer than the period, tripped and running.
+
+## The hang test
+
+What the Opta's relays do when its program stops scanning. `plc/hang_test` is an editor project of its own, kept apart from the trip so it can't be uploaded by mistake as part of it. Its one program, `hang`, closes relay 1 (the Opta's O1, the contactor's stand-in) from the first scan, scans normally for 5 s so the output is written to the board, and then enters `WHILE TRUE DO END_WHILE;`, a scan that never returns. It has the same board, I/O mapping and Modbus server as the trip.
+
+`scripts/plc-check.sh` compiles it with STruC++ the way it compiles the trip and runs `plc/check_hang.py` on the result: relay 1 reads closed after every scan, scans finish every 10 ms until 5 s, and then one never returns. That checks the program, not the board. What the board does is the test below, and it hasn't been run.
+
+On the bench, with the stand-in relay on O1 and nothing else switched by it (no battery, no contactor):
+
+1. On the workstation, in one terminal, watch the USB bus: `sudo dmesg -w`. A reset of the Opta shows as its serial port going and coming back.
+2. In the editor, **File > Open**, then `plc/hang_test`. Build it and upload it as for the trip.
+3. In a second terminal, as soon as the upload finishes: `scripts/plc-check.sh bench --map-only`. The board should answer (with exceptions where the trip has registers, since this project has none).
+4. Watch O1's LED and the stand-in relay for 5 s: both should come on and stay on.
+5. After 10 s, run `scripts/plc-check.sh bench --map-only` again, and once more over RTU through the Waveshare adapter (`scripts/plc-check.sh bench --map-only --rtu /dev/serial/by-id/...`, the adapter's own name there).
+6. Keep watching O1 and the `dmesg` terminal for 2 minutes, and note the time of anything that changes.
+7. Upload `plc/governor_plc` again, check the editor's console for the DEMO-mode notice, and run `scripts/plc-check.sh bench --map-only`, which should match.
+
+What each outcome means:
+
+- **O1 stays closed, Modbus stops answering, no reset in 2 minutes.** Nothing on the board acts on a program that has stopped: the outputs freeze where they were. A stuck program would then leave the contactor closed and the enable on, and the node couldn't trip it over Modbus. The cover is outside the Opta: the missing-pulse output on O4 driving a missing-pulse relay in the contactor's coil circuit.
+- **The board resets.** Something watches the program. Note the time from the hang (5 s after the upload) to the reset. At the reset O1 opens, then closes again on the first scan and the program hangs again, so it cycles; that period is the board's watchdog period.
+- **Modbus keeps answering while O1 holds.** The server runs outside the scan. The register values then go stale without saying so, which matters for the node's view of the trip.
+
+Record which it was, with the times, in the checkoff list.

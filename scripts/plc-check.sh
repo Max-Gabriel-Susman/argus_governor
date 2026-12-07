@@ -238,5 +238,15 @@ fi
 g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$work/pulsed-build" -o "$work/pulsed-build/libtrip.so" \
     plc/harness.cpp "$work/pulsed-build"/*.cpp
 "$python" -I plc/check_trip.py --compiled "$work/pulsed-build/libtrip.so" --pulse
+# The hang test, a project of its own: it compiles and builds the same way,
+# and its program closes relay 1, scans for 5 s and then never finishes a
+# scan.
+echo "plc-check: the hang test's project"
+rm -rf "$work/hang-build"
+"$node" plc/compile.mjs --modules "$modules" --project plc/hang_test --out "$work/hang-build" >/dev/null
+g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$work/hang-build" -o "$work/hang-build/libtrip.so" \
+    plc/harness.cpp "$work/hang-build"/*.cpp
+"$python" -I plc/check_hang.py --compiled "$work/hang-build/libtrip.so"
+
 echo "plc-check: the PLC stand-in on the compiled program"
 "$python" -I plc/check_standin.py --compiled "$build/libtrip.so"
