@@ -52,7 +52,9 @@
 #      guard can't see Cargo config files; this check doesn't need to;
 #   8. both images booted under TCG, which checks every instruction executed
 #      against the Goldmont model: the QEMU image must report success, and
-#      the hardware image must reach its Embassy task and halt;
+#      the hardware image must reach its Embassy task and halt; and the QEMU
+#      image booted once more with two PCIe root ports and a device behind
+#      each, its inventory checked for the ACPI tables and the PCI scan;
 #   9. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  10. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -244,6 +246,36 @@ fi
 
 step "QEMU image under TCG"
 cargo xtask run --tcg
+
+step "PCI scan behind root ports, under TCG"
+# Two PCIe root ports, as the box's I210s sit behind, with a virtio RNG (a
+# 64-bit prefetchable BAR) behind one and an e1000e (I/O and 32-bit BARs)
+# behind the other. Its user-mode network is restricted, so nothing leaves
+# QEMU. The checks leave out addresses, which OVMF chooses.
+log="$target/pci-boot.log"
+if ! scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
+    -device pcie-root-port,id=rp1,chassis=1 -device virtio-rng-pci,bus=rp1 \
+    -device pcie-root-port,id=rp2,chassis=2 -device e1000e,bus=rp2,netdev=n0 \
+    -netdev user,id=n0,restrict=on >"$log" 2>&1; then
+    cat "$log"
+    echo "ci: the QEMU image with root ports didn't report success" >&2
+    exit 1
+fi
+scripts/inventory.sh "$log" | tee "$target/pci-inventory.txt"
+address='0x[0-9a-f]+'
+for line in \
+    "  acpi tables: APIC FACP HPET MCFG WAET, checksums good" \
+    "  ecam: at $address, segment 0, buses 0 to 255" \
+    "  pci: 8 functions, no I210" \
+    "  pci 00:01.0: 1b36:000c, class 06.04.00, BAR0 mem32 $address 4 KiB" \
+    "  pci 01:00.0: 1af4:1044, class 00.ff.00, BAR4 mem64 $address 16 KiB prefetchable" \
+    "  pci 02:00.0: 8086:10d3, class 02.00.00, BAR0 mem32 $address 128 KiB, BAR1 mem32 $address 128 KiB, BAR2 io $address 32 bytes, BAR3 mem32 $address 16 KiB"; do
+    if ! grep -Eqx "$line" "$target/pci-inventory.txt"; then
+        echo "ci: the inventory has no line like: $line" >&2
+        exit 1
+    fi
+done
+echo "ci: the inventory shows the ACPI tables and the devices behind both root ports"
 
 step "Hardware image under TCG"
 # It halts instead of reporting to QEMU, so the run always ends at the

@@ -7,7 +7,7 @@
 //! Milestone 3: hand COM1 to an Embassy task on a raw executor, which greets
 //! once more before the run ends.
 //! Hardware inventory: before the Embassy task, print what CPUID, the memory
-//! map, the UEFI configuration table and the legacy COM ports say about the
+//! map, the ACPI tables, the legacy COM ports and a PCI scan say about the
 //! machine, to compare QEMU with the box.
 //!
 //! With the `qemu` feature, as in `cargo run`, the run ends through QEMU's
@@ -28,7 +28,9 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use governor_platform::cpuid::{CpuInfo, ThisCpu};
 use governor_platform::inventory;
+use governor_platform::phys::IdentityMapped;
 use governor_platform::serial::SerialWriter;
 use governor_platform::serial::uart16550::{BAUD_115200, COM1_BASE, PortIo, Uart16550};
 use governor_proto::BootInfo;
@@ -90,9 +92,14 @@ fn main() -> Status {
         rsdp,
         memory: boot_info::summarize(&memory_map),
     };
+    // SAFETY: the firmware's page tables, still in use, map physical memory
+    // one to one, and with boot services gone no firmware driver uses a PCI
+    // device. The address width keeps reads inside what the CPU can address.
+    let physical = unsafe { IdentityMapped::new(CpuInfo::new(ThisCpu).physical_address_bits()) };
     // SAFETY: QEMU's q35 and the box are both PCs, where each legacy COM port
-    // address belongs to a 16550 or to nothing.
-    let _ = unsafe { inventory::report(&mut SerialWriter(&mut com1), &info) };
+    // address belongs to a 16550 or to nothing, and nothing else drives a PCI
+    // device yet.
+    let _ = unsafe { inventory::report(&mut SerialWriter(&mut com1), &info, &physical) };
 
     // 6. An Embassy task. COM1 moves into it, and the executor runs until the
     //    task says it has printed. unwrap() fails only if the task's pool,

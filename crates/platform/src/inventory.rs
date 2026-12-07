@@ -6,28 +6,79 @@ use core::fmt::{self, Write};
 
 use governor_proto::{BootInfo, MemorySummary};
 
+use crate::acpi::{self, NoTables, RootChecks, RootTables};
 use crate::cpuid::{self, CpuInfo, Cpuid, FEATURES, ThisCpu};
+use crate::pci::{self, EcamConfig};
+use crate::phys::Physical;
 use crate::serial::uart16550::{self, LEGACY_COM_BASES};
 
 const MIB: u64 = 1 << 20;
 
-/// Writes the inventory to `out`.
+/// Writes the inventory to `out`, reading the ACPI tables and PCI
+/// configuration space through `physical`.
 ///
 /// # Safety
 ///
 /// Must run on a PC, where each legacy COM port address belongs to a 16550 or
 /// to nothing, because this tests their scratch registers. A UART in use, such
 /// as the one behind `out`, isn't disturbed: see [`uart16550::responds`].
-pub unsafe fn report(out: &mut impl Write, info: &BootInfo) -> fmt::Result {
+/// Sizing the PCI BARs writes to every function's configuration space, so no
+/// driver may be using a PCI device; every register is put back.
+pub unsafe fn report(
+    out: &mut impl Write,
+    info: &BootInfo,
+    physical: &impl Physical,
+) -> fmt::Result {
     writeln!(out, "inventory:")?;
     cpu(out, &CpuInfo::new(ThisCpu))?;
     memory(out, &info.memory)?;
-    match info.rsdp {
-        Some(address) => writeln!(out, "  acpi: RSDP at {address:#x}")?,
-        None => writeln!(out, "  acpi: the firmware gave no RSDP")?,
-    }
+    let ecam = match info.rsdp {
+        Some(address) => {
+            writeln!(out, "  acpi: RSDP at {address:#x}")?;
+            acpi_lines(out, physical, address)?
+        }
+        None => {
+            writeln!(out, "  acpi: the firmware gave no RSDP")?;
+            writeln!(out, "  acpi tables: none")?;
+            acpi::detail_lines(out, &NoTables)?;
+            None
+        }
+    };
     // SAFETY: the caller's guarantee, passed on.
-    unsafe { com_ports(out) }
+    unsafe { com_ports(out)? };
+    match ecam {
+        Some(ecam) => pci::report(out, &EcamConfig::new(physical, ecam)),
+        None => writeln!(out, "  pci: no ECAM region for segment 0, so no scan"),
+    }
+}
+
+/// The ACPI lines, from the tables behind the RSDP at `rsdp`. Returns the
+/// ECAM region for the PCI scan.
+fn acpi_lines(
+    out: &mut impl Write,
+    physical: &impl Physical,
+    rsdp: u64,
+) -> Result<Option<acpi::Ecam>, fmt::Error> {
+    let found = acpi::read_rsdp(physical, rsdp)
+        .and_then(|r| acpi::read_root(physical, &r).map(|root| (r, root)));
+    match found {
+        Ok((rsdp, root)) => {
+            let checks = RootChecks {
+                rsdp_ok: rsdp.checksum_ok,
+                root_name: root.name,
+                root_ok: root.checksum_ok,
+            };
+            let tables = RootTables::new(physical, root);
+            acpi::tables_line(out, &tables, &checks)?;
+            acpi::detail_lines(out, &tables)?;
+            Ok(acpi::ecam(&tables))
+        }
+        Err(problem) => {
+            writeln!(out, "  acpi tables: {problem}")?;
+            acpi::detail_lines(out, &NoTables)?;
+            Ok(None)
+        }
+    }
 }
 
 fn cpu(out: &mut impl Write, cpu: &CpuInfo<impl Cpuid>) -> fmt::Result {
