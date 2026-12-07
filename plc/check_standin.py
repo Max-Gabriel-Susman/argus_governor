@@ -323,6 +323,32 @@ class OnTheRealClock(unittest.TestCase):
     def test_the_bench_map_check_passes_over_rtu_framed_on_tcp(self):
         self.map_check(bench_args('--rtu-tcp', f'127.0.0.1:{self.p.rtu_tcp}'))
 
+    def test_on_rtu_only_its_own_unit_gets_an_answer(self):
+        # The stand-in shares the drills' field bus with the battery at
+        # unit 2: any reply to unit 2's requests would collide with the
+        # battery's.
+        with socket.create_connection(('127.0.0.1', self.p.rtu_tcp), timeout=5) as sock:
+            def ask(unit):
+                frame = bytes([unit, 3, 0, 16, 0, 4])
+                sock.sendall(frame + crc16(frame))
+                sock.settimeout(0.5)
+                got = b''
+                try:
+                    while len(got) < 13:
+                        chunk = sock.recv(64)
+                        if not chunk:
+                            break
+                        got += chunk
+                except socket.timeout:
+                    pass
+                return got
+
+            self.assertEqual(ask(2), b'')
+            self.assertEqual(ask(0x11), b'')
+            got = ask(1)
+            self.assertEqual(got[:3], bytes([1, 3, 8]))
+            self.assertEqual(got[-2:], crc16(got[:-2]))
+
     def test_the_bench_tool_itself_passes_its_map_check(self):
         with tempfile.TemporaryDirectory() as logs, contextlib.redirect_stdout(io.StringIO()) as out:
             code = bench.main(['--host', '127.0.0.1', '--port', str(self.p.tcp), '--log-dir', logs, '--map-only'],

@@ -396,6 +396,38 @@ def make_device(standin, unit, clock):
                      action=make_action(standin, clock))
 
 
+def answer_own_unit_only(server):
+    """Make an RTU `server` stay silent for any unit but its own.
+
+    On a serial line the stand-in may share the bus with other slaves (the
+    battery simulator at another unit, in the drills), and the serial line
+    specification has a slave answer only its own address: a reply to
+    another unit's request would collide with that unit's. pymodbus 3.16's
+    simulator core serves an unknown unit from unit 0's device, or fails
+    with a device failure, so ignore_missing_devices never comes into play;
+    this core raises the exception that setting looks for instead. The
+    battery simulator does the same in sim/battery/battery_sim.py."""
+    from pymodbus.exceptions import NoSuchIdException
+
+    core = server.context
+
+    class OwnUnitOnly(type(core)):
+        def _check(self, device_id):
+            if device_id not in self.devices:
+                raise NoSuchIdException(f'unit {device_id}')
+
+        async def async_getValues(self, device_id, func_code, address, count=1):
+            self._check(device_id)
+            return await super().async_getValues(device_id, func_code, address, count)
+
+        async def async_setValues(self, device_id, func_code, address, values):
+            self._check(device_id)
+            return await super().async_setValues(device_id, func_code, address, values)
+
+    core.__class__ = OwnUnitOnly
+    return server
+
+
 def make_servers(standin, args, clock):
     from pymodbus.framer import FramerType
     from pymodbus.server import ModbusSerialServer, ModbusTcpServer
@@ -406,13 +438,15 @@ def make_servers(standin, args, clock):
                         ModbusTcpServer(make_device(standin, args.unit, clock), address=address)))
     for address in args.rtu_tcp:
         servers.append((f'Modbus RTU framed on TCP at {address[0]}:{address[1]}',
-                        ModbusTcpServer(make_device(standin, args.unit, clock), address=address,
-                                        framer=FramerType.RTU)))
+                        answer_own_unit_only(ModbusTcpServer(make_device(standin, args.unit, clock),
+                                                             address=address, framer=FramerType.RTU,
+                                                             ignore_missing_devices=True))))
     for device in args.rtu_serial:
         servers.append((f'Modbus RTU on {device} at {args.baud} {args.data_bits}{args.parity}{args.stop_bits}',
-                        ModbusSerialServer(make_device(standin, args.unit, clock), port=device,
-                                           baudrate=args.baud, parity=args.parity, stopbits=args.stop_bits,
-                                           bytesize=args.data_bits, framer=FramerType.RTU)))
+                        answer_own_unit_only(ModbusSerialServer(
+                            make_device(standin, args.unit, clock), port=device, baudrate=args.baud,
+                            parity=args.parity, stopbits=args.stop_bits, bytesize=args.data_bits,
+                            framer=FramerType.RTU, ignore_missing_devices=True))))
     return servers
 
 
