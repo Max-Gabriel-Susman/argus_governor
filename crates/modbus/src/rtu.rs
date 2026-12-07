@@ -3,7 +3,9 @@
 //! frame's end on the wire is a silence of 3.5 characters, which belongs to
 //! whatever drives the UART; [`request_length`] and [`response_length`] tell
 //! from a frame's first bytes how long it is, for a reader that would rather
-//! count.
+//! count. [`line`] keeps the time, for a receiver that times the silences.
+
+pub mod line;
 
 use crate::{
     Error, MAX_PDU, Out, Pdu, READ_HOLDING_REGISTERS, WRITE_MULTIPLE_REGISTERS,
