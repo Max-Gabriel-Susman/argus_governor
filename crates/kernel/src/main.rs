@@ -232,20 +232,20 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
     });
     if let Some(started) = &node {
         let _ = writeln!(SerialWriter(&mut com1), "{started}");
+        time::control_every(governor_node::site::PERIOD);
     }
 
     // An Embassy task. COM1 moves into it, and the executor runs until the
     // task says it has printed, or, with the node, for good. unwrap() fails
     // only if the task's pool, one slot by default, is already taken.
-    // The node's tasks start with it, so its control steps begin at once;
-    // its status line takes COM1 over once `hello` is done with it.
+    // The node's tasks start with the executor; its status line takes COM1
+    // over once `hello` is done with it.
     let with_node = node.is_some();
     executor::run(
         move |spawner| {
             spawner.spawn(hello(com1, spawner, with_node).unwrap());
             if with_node {
                 // Each task has a pool of one, and each is spawned once.
-                spawner.spawn(node::control().unwrap());
                 spawner.spawn(node::link().unwrap());
                 if node::has_field_bus() {
                     spawner.spawn(node::field().unwrap());

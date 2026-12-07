@@ -9,7 +9,8 @@
 //! - The `link` task hands each whole, good frame to the runtime and sends
 //!   the reply once the line has been silent long enough; the `field` task
 //!   does what the field bus's master asks, a request at a time.
-//! - The control step runs every [`site::PERIOD`] (see `control`).
+//! - The control step runs every [`governor_node::site::PERIOD`] from the local APIC
+//!   timer's interrupt (see [`control_step`]).
 //! - The `status` task prints a line on COM1 every second.
 //!
 //! Everything the tasks and the handlers share is in [`NODE`], which tasks
@@ -34,7 +35,6 @@ use governor_node::config::{self, Config, Direction};
 use governor_node::field::Action;
 use governor_node::link::{Battery, Plc};
 use governor_node::runtime::Runtime;
-use governor_node::site;
 use governor_platform::comports;
 use governor_platform::devices::Devices;
 use governor_platform::idt::{self, Frame};
@@ -518,19 +518,16 @@ pub async fn field() {
     }
 }
 
-/// The control step, every [`site::PERIOD`], in a task of its own: the
-/// executor runs it between the other tasks' turns, so a task that holds the
-/// CPU delays it, and the telemetry's widest step gap says by how much.
-#[embassy_executor::task]
-pub async fn control() {
-    let period = u64::try_from(site::PERIOD.as_nanos()).unwrap_or(u64::MAX);
-    let mut next = time::now_ns();
-    loop {
-        next = next.saturating_add(period);
-        until(next).await;
-        let now = time::now_ns();
-        with_node(|n| n.runtime.step(instant(now)));
-    }
+/// The control step, which the local APIC timer's interrupt runs every
+/// [`governor_node::site::PERIOD`] (`time::control_every`): no task, however long it holds
+/// the CPU, can delay it, only another interrupt handler, and the
+/// telemetry's widest step gap says by how much.
+pub fn control_step(now_ns: u64) {
+    NODE.with(|node| {
+        if let Some(node) = node {
+            node.runtime.step(instant(now_ns));
+        }
+    });
 }
 
 /// A line on COM1 every second: where the lease stands, the output, the

@@ -9,9 +9,16 @@
 //! - a task awaiting a timer calls the driver's `schedule_wake`, which puts
 //!   the task in the queue and, if it's now the earliest, arms the APIC
 //!   timer for it;
-//! - the timer's interrupt only raises a flag. The executor's loop sees it
-//!   and calls [`service`], which wakes the due tasks and arms the timer for
-//!   the next one.
+//! - the timer's interrupt only raises a flag for that. The executor's loop
+//!   sees it and calls [`service`], which wakes the due tasks and arms the
+//!   timer for the next one.
+//!
+//! With the node running, the same timer also keeps the control step's
+//! period ([`control_every`]): its interrupt runs the step itself when one
+//! is due, so a task that holds the CPU can't hold the step back. The timer
+//! is armed for whichever comes first, the queue's next timer or the next
+//! step, and both are kept in atomics that only change with interrupts
+//! masked.
 //!
 //! The queue is touched only from the executor's loop and the tasks it polls,
 //! never from an interrupt, so it needs no lock, only a `RefCell`.
@@ -57,6 +64,14 @@ static ONE_SHOT_HZ: AtomicU64 = AtomicU64::new(0);
 
 /// Raised by the timer's interrupt, lowered by the executor's loop.
 static FIRED: AtomicBool = AtomicBool::new(false);
+
+/// When the queue's next timer is due, in microseconds; `u64::MAX` for none.
+static ALARM_US: AtomicU64 = AtomicU64::new(u64::MAX);
+/// When the next control step is due, in microseconds; `u64::MAX` while the
+/// node isn't running.
+static CONTROL_US: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The control step's period in microseconds, once [`control_every`] ran.
+static CONTROL_PERIOD_US: AtomicU64 = AtomicU64::new(0);
 
 /// Why the time base couldn't be set up.
 pub enum Problem {
@@ -214,9 +229,35 @@ pub fn service() {
     arm(next);
 }
 
-/// Arms the APIC timer to fire at `at` microseconds, never earlier, or
-/// disarms it for `u64::MAX` (no timer waiting).
+/// Runs the node's control step from the timer's interrupt every `period`,
+/// the first one period from now.
+pub fn control_every(period: core::time::Duration) {
+    let period = u64::try_from(period.as_micros()).unwrap_or(u64::MAX).max(1);
+    let unmasked = interrupts::mask();
+    CONTROL_PERIOD_US.store(period, Ordering::Relaxed);
+    CONTROL_US.store(now().saturating_add(period), Ordering::Relaxed);
+    program();
+    interrupts::restore(unmasked);
+}
+
+/// Keeps `at` microseconds as the queue's next timer and arms the APIC
+/// timer for it or for the next control step, whichever comes first;
+/// `u64::MAX` means no timer is waiting.
 fn arm(at: u64) {
+    // Masked, so the timer's interrupt can't change the step's time, or
+    // arm the timer itself, between the two lines.
+    let unmasked = interrupts::mask();
+    ALARM_US.store(at, Ordering::Relaxed);
+    program();
+    interrupts::restore(unmasked);
+}
+
+/// Arms the APIC timer for the earlier of the queue's timer and the control
+/// step. Called with interrupts masked.
+fn program() {
+    let at = ALARM_US
+        .load(Ordering::Relaxed)
+        .min(CONTROL_US.load(Ordering::Relaxed));
     let one_shot_hz = ONE_SHOT_HZ.load(Ordering::Relaxed);
     if one_shot_hz == 0 {
         let deadline = clock::deadline(at, CLOCK_HZ.load(Ordering::Relaxed));
@@ -229,11 +270,29 @@ fn arm(at: u64) {
     }
 }
 
-/// The timer's interrupt: raise the flag for the executor's loop, and end
-/// the interrupt. A one-shot count stops by itself, and a TSC deadline
-/// disarms itself once it fires.
+/// The timer's interrupt. It never fires early, so whatever is due at
+/// `now` is due: the control step runs, once however many periods have gone
+/// by (the runtime steps across the whole gap, and the telemetry's widest
+/// gap shows it); the queue's timer raises the flag for the executor's
+/// loop. Then it arms the timer for what comes next, since a one-shot count
+/// stops by itself and a TSC deadline disarms itself once it fires.
 fn timer_interrupt(_frame: &Frame) {
-    FIRED.store(true, Ordering::Release);
+    let now = now();
+    let control = CONTROL_US.load(Ordering::Relaxed);
+    if now >= control {
+        crate::node::control_step(now_ns());
+        let period = CONTROL_PERIOD_US.load(Ordering::Relaxed);
+        let missed = (now - control) / period;
+        CONTROL_US.store(
+            control.saturating_add(period.saturating_mul(missed + 1)),
+            Ordering::Relaxed,
+        );
+    }
+    if now >= ALARM_US.load(Ordering::Relaxed) {
+        ALARM_US.store(u64::MAX, Ordering::Relaxed);
+        FIRED.store(true, Ordering::Release);
+    }
+    program();
     interrupts::end_of_interrupt();
 }
 
