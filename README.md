@@ -32,7 +32,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Core | `governor_core`: leases that expire, clamps to local limits for real and reactive power within the inverter's rating, and telemetry kept until acknowledged, tested on a fake clock and by property tests | Done, with the store [thinning new samples](#store-and-forward) as it fills rather than refusing them, also property-tested |
 | Gateway | `governor_gateway`, a Linux service on Ubuntu, and an outage drill that cuts the uplink, restarts and kills the gateway, and checks both promises | Done: leases for real and reactive power over a link to a stand-in host, which takes four step commands for its setpoints on a loopback port, telemetry kept in SQLite until it's acknowledged, every lost sample counted and reported, the site's [health](#store-and-forward) reported every 10 s and checked by the drill, a simulated battery, and the drill, run by `scripts/ci.sh`, which holds real and reactive power to the same promise and measures the link's [bytes per site per day](#bandwidth), steady and in a replay |
 | Battery simulator | The battery as a process of its own, over Modbus, with two device profiles, driven by the node | Done: the [simulator](#the-battery-simulator), labeled simulated, with its own heartbeat timeout, serving SunSpec's models or an awkward vendor map from a profile, with tests on a fake clock run by `scripts/ci.sh`; over Modbus TCP, or RTU on a serial port or a TCP stream; the node in QEMU [driving it](#the-nodes-link) on its field bus, from either profile, with its heartbeat counting control steps; and a [drill phase](#the-outage-drill) for each profile that kills the node and checks from the simulator's own status lines that the battery reaches 0 W and 0 var by its heartbeat timeout |
-| Modbus codec | Function codes 03, 06 and 16 with exceptions, MBAP and RTU framing with CRC-16, hand-written and tested against pymodbus | Done: `governor_modbus`, [Modbus at the byte level](#the-modbus-codec), `no_std` with no allocator, with the specification's examples byte for byte, property tests, and pymodbus's simulator and framers in `scripts/ci.sh`. The gateway's battery link uses it over a tokio TCP stream, in place of tokio-modbus. RTU's framing waits for milestone 5's serial links |
+| Modbus codec | Function codes 03, 06 and 16 with exceptions, MBAP and RTU framing with CRC-16, hand-written and tested against pymodbus | Done: `governor_modbus`, [Modbus at the byte level](#the-modbus-codec), `no_std` with no allocator, with the specification's examples byte for byte, property tests, and pymodbus's simulator and framers in `scripts/ci.sh`. The gateway's battery link uses it over a tokio TCP stream, in place of tokio-modbus. RTU's framing and timing run on the node's serial links and the gateway's serial port (milestone 5) |
 | Sparkplug B | The gateway as a Sparkplug B edge node over MQTT, with the primary host's STATE, birth and death, and leases and acknowledgments as commands | Done: `governor_sparkplug`, the [rules with no I/O](#sparkplug-b): the topics, a protobuf codec for the parts of the payload the site uses, checked against payloads made by Google's protobuf runtime from the published schema, the site's metrics, the session as a state machine, the [host's side of it](#the-hosts-side-of-the-session), and the [decoder adapter's own edge node](#the-decoder-adapter-as-an-edge-node), its session as a state machine, and the host's check that takes each of its steps once, with `governor_input --sparkplug` running that node, tested against the bench's broker, and the stand-in host taking its steps with `--input-node`, tested with the test playing the adapter through its session; and `governor_mqtt`, the [MQTT 3.1.1 client](#the-mqtt-client): the packets and the client's session with no I/O, with unit and property tests, and behind features, the task that runs a session over a stream, tested against a real mosquitto, and TLS 1.3 from our own authority with a client certificate, tested against a TLS server in the test and against the bench's broker; and the gateway's [Sparkplug uplink](#the-gateways-sparkplug-uplink), its default, which needs only `--certs DIR`, tested against the bench's broker with the test playing the host; and the stand-in host's [Sparkplug mode](#the-stand-in-hosts-sparkplug-mode), the sites' primary host over the broker, tested the same way with the test playing a site, and the two run together through the broker by `scripts/sparkplug-e2e.sh` in CI, and through the [outage drill over Sparkplug](#over-sparkplug), also in CI: the four outages, both promises, and from the host's side each birth heard before any data, a killed gateway's will, and replays flagged with their original times, and the link's [bytes per site per day](#bandwidth) over Sparkplug beside JSON lines'. With the drill passing over Sparkplug, it's the gateway's default uplink, and `--uplink json` asks for the JSON-lines link. [docs/sparkplug.md](docs/sparkplug.md) has the rules |
 | Ignition | Ignition Maker Edition as the primary host: leases as NCMDs from a timer script, the four step commands from a Perspective view and from the decoder adapter, and alarms | Files written, not run: [docs/ignition.md](docs/ignition.md), a compose file for Ignition and the broker, the Jython for the lease timer and the step handler, whose stepping is checked against a table of cases that a test holds the stand-in host's rules to, and a project export written by hand (the tags, the Perspective view and the alarms for state of charge, the lease and the PLC's trip), checked against the repository but not yet imported. The gateway's Sparkplug uplink is in, but untried against Ignition |
 | Decoder input | The Argus decoder's four reach directions as the four step commands to the host, through a filter that decides when the decoder's output counts | Built, with the bench run still to do: the filter, `governor_intent`, and the adapter, `governor_input`, which feeds it the decoder's output from stdin and sends its commands to the host or, offline, prints them, all with unit and property tests; the decoder's cross-validated probabilities on recorded data, offline; the sweep, which ran them through the adapter and picked the filter's defaults; the front end, which runs the decoder's saved model on the Argus receiver's frames and writes the adapter's input, with tests that don't need ROS; and [docs/argus-input.md](docs/argus-input.md), with the bench run written out terminal by terminal. Nothing has run against the live stack yet |
@@ -47,10 +47,11 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Time base | The clock and timer wake-ups for embassy-time: the invariant TSC at CPUID leaf 0x15's frequency or measured against the HPET, the HPET where the TSC won't do, and the local APIC timer in TSC-deadline or one-shot mode | Built, checked in QEMU, not run on the box: the [rules](#time-and-interrupts) with no I/O and their unit and property tests, every path booted under TCG through test options (the HPET clock with one-shot wake-ups, the TSC clock), and TSC-deadline and x2APIC left to KVM runs on the workstation, since TCG can't emulate them |
 | COM ports from ACPI | COM1 to COM4's addresses and IRQs from the ACPI namespace, COM3 and COM4 sharing IRQ 7, routed through the I/O APIC | Built, checked in QEMU under TCG, not run on the box: a scan of the DSDT and SSDTs for 16550s with its tests, and a boot with COM3 away from its legacy address, found where QEMU's DSDT puts it. A `_CRS` written as a method, which the box's may be, is counted, not read |
 | Netboot | The image over PXE from the workstation: `cargo xtask netboot`, dnsmasq on a dedicated adapter, and a unit bound to it | Built, checked in QEMU and in CI's container, not run on the workstation or the box: [docs/netboot.md](docs/netboot.md), a PXE boot from QEMU's own TFTP server in `scripts/ci.sh`, and dnsmasq run with the bench's config on a veth pair, its DHCP offers and TFTP checked |
-| 5 to 7 Control on the node | The core on bare-metal Embassy with Modbus RTU to the gateway and the field (5), the kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md), with milestone 5's RTU checklist. The boot work before them is built (the rows above), and so is the kernel's split from the loader, which the roadmap put in milestone 6; the node's updates are not |
+| 5 Control on the node | The core on bare-metal Embassy, with Modbus RTU to the gateway on COM3 and to the field on COM2, the 16550 with parity and RTU's timing, the control step in the timer's interrupt, and a watchdog as the backstop | Built, checked in QEMU under TCG, not run on the box: the node as Embassy tasks in the kernel, the gateway's [link to it](#the-nodes-link) and the node's field bus, each with its rules apart from its I/O and unit and property tests; the node in QEMU under the [outage drill](#the-outage-drill), driving the battery simulator over RTU on a simulated field bus with each profile; the [KVM option](#the-kvm-option); and the [watchdog](#the-watchdog), the firmware's reset of a hung node checked against QEMU's TCO by `scripts/watchdog-check.sh`. RS-485 on COM2, the line's timing on real wires, the Super I/O's watchdog and JWD1 wait for the box |
+| 6 and 7 The node's updates and network | The kernel split and the node's updates (6), and an I210 driver with Modbus TCP and no OS (7) | Planned: described in [docs/roadmap.md](docs/roadmap.md). The kernel's split from the loader, which the roadmap put in milestone 6, is built (the boot rows above); the node's updates are not |
 | DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
 
-Next: COM2's RS-485 check on the box. After that, site control moves from the gateway to the node, over a serial cable.
+Next: the node on the box: COM2's RS-485 check, RTU's timing on the real lines and the watchdog's reset through JWD1. Then milestone 6, the node's updates.
 
 ## Target hardware
 
@@ -152,10 +153,12 @@ argus_governor/
 │   │       ├── main.rs             the entry point: the Handoff, the interrupt controllers, the time base, the task
 │   │       ├── executor.rs         raw Embassy executor: the __pender, and the loop that polls or halts
 │   │       ├── interrupts.rs       both 8259s masked, the local APIC, and the I/O APIC routing the COM ports
+│   │       ├── node.rs             the node's tasks and its serial lines, the control step's caller, and its status line
 │   │       ├── time.rs             embassy-time's driver: the clock, the timer queue and the APIC timer
 │   │       ├── halt.rs             how the hardware image stops: cli; hlt
 │   │       ├── panic.rs            panic handler: COM1 directly, then isa-debug-exit or a halt
-│   │       └── qemu.rs             isa-debug-exit and the time test options, in QEMU builds only
+│   │       ├── qemu.rs             isa-debug-exit, the time test options and the stall drill, in QEMU builds only
+│   │       └── watchdog.rs         which watchdog the node arms, the Super I/O's or the firmware's, and its boot line
 │   ├── loader/                 governor_loader (x86_64-unknown-uefi), EFI/BOOT/BOOTX64.EFI
 │   │   └── src/
 │   │       ├── main.rs
@@ -191,11 +194,19 @@ argus_governor/
 │   ├── node/                   governor_node: the node's rules for its serial links, without I/O
 │   │   └── src/
 │   │       ├── lib.rs
+│   │       ├── bin/node-config.rs  writes the node's configuration, refusing what the node would (the json feature)
+│   │       ├── config.rs           how the node is wired: its serial lines, the field bus and the battery, in a binary form
+│   │       ├── field.rs            the node as master of the field bus on COM2, inside its timing budget
+│   │       ├── link.rs             the node as the slave the gateway writes leases to on COM3
+│   │       ├── link/master.rs      the gateway's side of that link
 │   │       ├── list.rs             a short list kept in place, without an allocator
+│   │       ├── plc.rs              the PLC's heartbeat and state block, as the node reads them
 │   │       ├── profile.rs          a device profile as register writes and readings, and its binary form
 │   │       ├── profile/json.rs     the profile's JSON file, for the gateway (the json feature)
+│   │       ├── runtime.rs          the node between its I/O: the controller, both links and the counts
 │   │       ├── sim.rs              a simulated battery, for a bench with none
-│   │       └── site.rs             what comes with the build: the battery's limits, the host, the longest lease
+│   │       ├── site.rs             what comes with the build: the battery's limits, the host, the longest lease
+│   │       └── watchdog.rs         when the control step feeds the watchdog, and when it stops
 │   ├── platform/               governor_platform: hardware access, for the loader and the kernel
 │   │   └── src/
 │   │       ├── lib.rs
@@ -205,7 +216,7 @@ argus_governor/
 │   │       ├── comports.rs         COM1 to COM4 from the ACPI namespace: addresses, IRQs and the COM line
 │   │       ├── cpuid.rs            what CPUID says: vendor, model, feature flags, TSC leaf
 │   │       ├── devices.rs          where the node's devices are, from the ACPI tables and the PCI scan
-│   │       ├── drill.rs            fault drills for QEMU images, asked for through fw_cfg
+│   │       ├── drill.rs            fault drills for QEMU images, asked for through fw_cfg, and the stall drill's words
 │   │       ├── elf.rs              the kernel's ELF: its segments, loaded and relocated
 │   │       ├── fault.rs            what a fault prints, and what happens after
 │   │       ├── frames.rs           physical frames to hand out: free RAM only, never reserved or runtime memory
@@ -223,8 +234,10 @@ argus_governor/
 │   │       ├── port.rs             x86 I/O port access
 │   │       ├── qemu.rs             isa-debug-exit's codes
 │   │       ├── serial.rs           SerialPort trait and the write!/writeln! adapter
-│   │       └── serial/
-│   │           └── uart16550.rs    SerialPort over a 16550, and the COM port probe
+│   │       ├── serial/
+│   │       │   └── uart16550.rs    SerialPort over a 16550, and the COM port probe
+│   │       ├── superio.rs          the NCT6106D Super I/O's watchdog
+│   │       └── wdat.rs             the firmware's WDAT: the table checked, and its watchdog's actions run
 │   ├── proto/                  governor_proto: BootInfo and the Handoff, what the loader hands on
 │   │   └── src/lib.rs
 │   ├── sparkplug/              governor_sparkplug: the Sparkplug B rules, without I/O
@@ -379,7 +392,8 @@ argus_governor/
 │   ├── plc-defines.sh          compares the editor's comms block for the Opta with the one the project states
 │   ├── outage-drill.sh         the host and the gateway through five failures, the last with the node in QEMU on a simulated field bus, then both promises, the node's timing and the battery's own timeout checked; with --sparkplug, the first four over the broker; with --netem, over a bad link; with --plc, drill 2, the PLC tripping on its own
 │   ├── qemu-run.sh             boots an ESP directory (or with --netboot a TFTP root) in QEMU and maps the exit code
-│   └── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
+│   ├── sparkplug-e2e.sh        the host and the gateway, both over Sparkplug, through the bench's broker
+│   └── watchdog-check.sh       the node's watchdog in QEMU: fed while healthy, and a hung node reset by q35's TCO
 ├── profiles/                   device profiles: a battery's register map as data
 │   ├── sunspec.json            SunSpec models 1, 701, 704, 713 and 802, and the project's vendor model
 │   ├── make_sunspec.py         makes sunspec.json from SunSpec's model definitions
@@ -529,16 +543,17 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 8. both images booted under TCG: the QEMU image must report success, with its Embassy task's four 25 ms timers run out on the HPET clock and each woken by the APIC timer (the CPU halted at least four times, so every interrupt was ended), once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
 9. the [KVM option](#the-kvm-option)'s launch script (`scripts/node-kvm-check.sh`): its refusals, the command line it prints, its `prepare` against a stand-in for sysfs, and the hardware image with a node configuration booted through it under TCG, with a gateway hearing the node on COM3;
-10. the dependency policy in `deny.toml` (`cargo deny`);
-11. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
-12. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
-13. drill 2, [the PLC tripping on its own](#drill-2-the-plc-trips-on-its-own) (`scripts/outage-drill.sh --plc`);
-14. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
-15. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
-16. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
-17. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, the serial ports visible to the units that open them, the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's, and the [netboot server](docs/netboot.md#whats-checked-where): its refusals, and dnsmasq's DHCP offers and TFTP answers on a veth pair, which skips without CAP_NET_ADMIN except in CI;
-18. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
-19. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
+10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL;
+11. the dependency policy in `deny.toml` (`cargo deny`);
+12. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
+13. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
+14. drill 2, [the PLC tripping on its own](#drill-2-the-plc-trips-on-its-own) (`scripts/outage-drill.sh --plc`);
+15. the outage drill on a slow disk (`scripts/outage-drill.sh --slow-disk`), which needs strace and ptrace, and says SKIP without them except in CI;
+16. the outage drill [over a bad link](#over-a-bad-link), with each profile (`scripts/outage-drill.sh --netem flapping`, `slow` and `lossy`), which skip where they lack CAP_NET_ADMIN or netem, after checking their nftables ruleset with `nft -c` wherever nft can;
+17. the [update drill](docs/ota.md#the-drill) (`scripts/update-drill.sh`);
+18. the deployment files (`scripts/deploy-check.sh`): every unit in `deploy/` through `systemd-analyze verify`, with nothing for it to warn about, the serial ports visible to the units that open them, the gateway's ready, watchdog and stopping messages, heard on a socket standing in for systemd's, and the [netboot server](docs/netboot.md#whats-checked-where): its refusals, and dnsmasq's DHCP offers and TFTP answers on a veth pair, which skips without CAP_NET_ADMIN except in CI;
+19. the site key in a TPM (`scripts/tpm-check.sh`), against swtpm, which says SKIP without swtpm and tpm2-tools except in CI;
+20. the [remote access drill](docs/remote-access.md#the-drill) (`scripts/access-drill.sh`), which needs root and OpenSSH, and says SKIP without them except in CI.
 
 Run it before pushing. The scan is there because the xtask's guard only sees `target-cpu` in RUSTFLAGS. A flag set in a Cargo config file gets past the guard, but not past the scan: built for Haswell that way, the loader picks up `andn` and `mulx`, which fault on the box.
 
@@ -558,6 +573,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [An update](docs/ota.md#the-updates-states): from idle through the download, the checks, the install and a trial in the inactive slot, to confirmed or rolled back, with what a power cut does in each state, in `crates/updater/src/machine.rs`, for the gateway and the host OS. The node's kernel follows with milestone 6.
 - [A grant](docs/remote-access.md#as-built): requested, active, ended or revoked, replayed from the record in `crates/access/src/ledger.rs`, which refuses an approval twice, after a revocation, or out of order.
 - [The reaper's sessions](docs/remote-access.md#the-reaper): watched from the accepted line until the grant's end or its revocation, each ended once, in `crates/access/src/reaper.rs`, with no I/O; `governor_reaper` follows sshd's log and ends the processes.
+- [The watchdog's feeding](#the-watchdog): feeding, waiting and starving, in `governor_node::watchdog`, with no I/O; the node's control step acts on it.
 - [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/governor_plc/pous/programs/trip.st`, checked row by row by `plc/check_trip.py`.
 
 ## Leases and limits
@@ -1197,6 +1213,38 @@ cargo run -p governor_node --features json --bin node-config -- --out target/nod
 GOVERNOR_NODE_CONFIG=target/node.bin cargo xtask build --release      # or: cargo xtask usb /media/$USER/<stick>
 ```
 
+### The watchdog
+
+**Built, checked in QEMU under TCG, not run on the box.** A node that hangs is reset by a hardware watchdog, so it starts again instead of sitting with its heartbeats stopped until someone notices. Its outputs don't wait for that: the PLC and the battery go to 0 by themselves within their own timeouts (drill 2), and the watchdog brings the node back.
+
+The node arms one once it runs, the first it finds of:
+
+- **The Super I/O's**, an NCT6106D at 0x2E or 0x4E, by its chip ID: watchdog 1, in seconds, with the keyboard and mouse kept from resetting it. The board's JWD1 jumper connects it to the reset line (`crates/platform/src/superio.rs`).
+- **The firmware's**, described in a WDAT, Microsoft's Watchdog Action Table: the table's instructions for setting the countdown, starting, reloading and reading the status, run as written, with the table checked first (`crates/platform/src/wdat.rs`).
+
+With neither, the node runs unwatched, and its boot line says so: `No watchdog, so nothing resets a node that hangs: ...`. A KVM guest is one of those, since the host keeps the Super I/O.
+
+The countdown is 8 s. Only the control step, in the local APIC timer's interrupt, feeds it, once a second, and only while the node's tasks have run within the last 3 s, which the status task marks each second. So a task that never yields stops the feeding as surely as a loop with interrupts masked, where the step doesn't run at all. The rules are in `governor_node::watchdog`, with no I/O:
+
+| The control step finds | It |
+| --- | --- |
+| the tasks silent for more than 3 s, counted from arming until they first run | stops feeding: the watchdog runs out and resets the machine |
+| less than 1 s since it last fed | waits |
+| otherwise | feeds |
+
+The boot line says which watchdog, its countdown and whether it fired before the last reset, and the status line carries `watchdog_fed_ms` (how long ago it was fed, or -1 unwatched), `watchdog_failed` (feeds that failed) and `nmis`. A watchdog may raise an NMI at its first timeout and reset at its second, as the chipset's TCO does, so the node takes NMIs once a watchdog is armed and counts them.
+
+`scripts/watchdog-check.sh`, run by `scripts/ci.sh`, checks it on QEMU's q35, whose ICH9 has a TCO watchdog and no table for it: the script hands the firmware a WDAT for the TCO and boots the QEMU image under TCG. Healthy, the node is fed within a second for 20 s, the TCO never times out, and an NMI sent from QEMU's monitor is counted while the node carries on. With the stall drill (`opt/governor/stall` in fw_cfg, `tasks:5` or `masked:5`), the node hangs 5 s after its tasks start, the TCO times out twice, and the second timeout resets the machine, which QEMU's trace of the TCO and `-no-reboot` show. The hardware image built for the bench check below goes through the same reset.
+
+Nothing here checks the NCT6106D, whose datasheet isn't public, or JWD1. The box's check is a bench build that hangs its node on purpose, which says so on COM1 at boot, and is never one to leave on the box:
+
+```bash
+cargo run -p governor_node --features json --bin node-config -- --out target/node.bin --field 19200,8E1 --plc 1 --battery 2:profiles/sunspec.json
+GOVERNOR_NODE_CONFIG=target/node.bin GOVERNOR_STALL=tasks:60 cargo xtask usb /media/$USER/<stick>
+```
+
+With the board's own watchdog off in setup (step 2 above) and JWD1 on its reset setting, the boot line should name the Super I/O's watchdog, the status line should show `watchdog_fed_ms` under 1500 for the first minute, and the box should reset 9 to 11 s after `Stall drill: hanging the node now` (the 3 s grace, counted from the status task's last mark up to a second before the hang, then the 8 s countdown from the last feed), then boot and hang again. `masked:60` is the other hang, where the feeding stops at once and the reset comes 7 to 8 s after the line. Build the stick again without GOVERNOR_STALL afterwards.
+
 ### The KVM option
 
 **Built, checked in QEMU under TCG, not run on the box or under KVM.** The box can also run the node as a KVM guest on its own Ubuntu, on the M.2 SSD, beside the gateway. The bare metal stays the main configuration; the guest is a fallback if the node misbehaves there, and a way to run the node's image on the box with Linux's tools around it. It costs what the main configuration avoids: Ubuntu under the node, and RTU's timing at one remove (below).
@@ -1382,9 +1430,9 @@ The firmware started its built-in UEFI shell instead of the stick. Type `map -r`
 
 ## Later
 
-[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7. The boot work before them is built (the [Status](#status) table's rows from "Boot before milestone 5" to "Netboot"). What's left, in short:
+[docs/roadmap.md](docs/roadmap.md) describes milestones 5 to 7. The boot work before them is built (the [Status](#status) table's rows from "Boot before milestone 5" to "Netboot"), and so is milestone 5, the node's control. What's left, in short:
 
-- Milestone 5: the core under Embassy on the node, with Modbus RTU to the gateway on COM3 and to the field on COM2, the 16550 with parity and RTU's timing, and the Super I/O's watchdog as the backstop.
+- Milestone 5, built and checked in QEMU: its runs on the box (RS-485 on COM2, RTU's timing on real wires, and the Super I/O's watchdog through JWD1).
 - Milestone 6: a signature on the kernel with A/B fallback, the node's updates over netboot, Secure Boot with keys of our own, and the TPM's measurements.
 - Milestone 7: an I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later), with embassy-net and Modbus TCP from the node.
 - The TPM, an SLB9665 TPM 2.0, only with ECC keys: its firmware has the ROCA flaw in RSA key generation.

@@ -27,7 +27,7 @@ Netboot comes with this work (built: [docs/netboot.md](netboot.md)), for faster 
 
 ## Milestone 5: the core on bare metal
 
-**What moves.** The dispatch state machine runs as Embassy tasks on the node. The lease check runs in the run loop first, then in the local APIC timer's interrupt, so a stalled task can't hold a lapsed lease. The time base is the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET (built with the boot work). The backstop is a driver for the Super I/O's watchdog timer with a timeout of a few seconds (to start); the firmware's 5-minute watchdog is no backstop.
+**What moves.** The dispatch state machine runs as Embassy tasks on the node. The lease check runs in the run loop first, then in the local APIC timer's interrupt, so a stalled task can't hold a lapsed lease. The time base is the invariant TSC, with its frequency from CPUID leaf 0x15 or calibrated against the HPET (built with the boot work). The backstop is a driver for the Super I/O's watchdog timer with a timeout of a few seconds (to start); the firmware's 5-minute watchdog is no backstop. As built, the countdown is 8 s, fed from the control step only while the tasks are alive, with the firmware's WDAT as the second choice ([the README](../README.md#the-watchdog)).
 
 The node has two serial roles:
 
@@ -36,7 +36,7 @@ The node has two serial roles:
 
 The node clamps every setpoint to the limits built into its image, exactly as the gateway does today, and nothing over either serial link changes them. It runs in QEMU first, with both ports as sockets to pymodbus serving RTU over TCP, then on the box.
 
-**What exists for it.** `governor_core` is `no_std` with no allocator, and takes time as an argument, so it was written to move without changes; the node is where that gets shown. `governor_modbus` frames RTU messages with their CRC and tells a receiver how long a frame will be from its first bytes (`rtu::request_length` and `rtu::response_length`), and its tests check frames against pymodbus's RTU framer; nothing uses its RTU side yet. The 16550 driver prints on COM1 today, with 8N1 hardcoded.
+**What exists for it.** Built, checked in QEMU under TCG, not run on the box: the node runs `governor_core` unchanged as Embassy tasks in the kernel, with the control step in the local APIC timer's interrupt, both serial roles below over the 16550 with parity, stop bits and RTU's timing, and the watchdog. The [README's Status table](../README.md#status) has what was checked where. Before it, `governor_core` was already `no_std` with no allocator and took time as an argument, so it was written to move without changes, and `governor_modbus` framed RTU messages with their CRC.
 
 ### The RTU checklist
 
