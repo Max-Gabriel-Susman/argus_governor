@@ -648,3 +648,36 @@ pub async fn status(mut com1: Uart16550<PortIo>) {
         );
     }
 }
+
+/// The watchdog drill's hang: after `stall.after_s` seconds it says so on
+/// COM1 and then never yields, with interrupts on (the other tasks stop, the
+/// control step goes on) or masked (everything stops). Either way the
+/// watchdog has to reset the machine, which `scripts/watchdog-check.sh`
+/// checks in QEMU and the box's checks with an image built with
+/// GOVERNOR_STALL.
+#[embassy_executor::task]
+pub async fn stall(stall: governor_platform::drill::Stall) {
+    use governor_platform::drill::Hang;
+
+    Timer::after_secs(u64::from(stall.after_s)).await;
+    // A port of its own, as the panic handler makes: the status task has
+    // COM1, and writes only while it runs, which this task now keeps it from
+    // doing.
+    // SAFETY: COM1 is a 16550 at its usual port.
+    let regs = unsafe { PortIo::new(uart16550::COM1_BASE) };
+    let mut com1 = Uart16550::new(regs, uart16550::BAUD_115200);
+    let how = match stall.how {
+        Hang::Tasks => "a task that never yields",
+        Hang::Masked => "a loop with interrupts masked",
+    };
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "Stall drill: hanging the node now, with {how}"
+    );
+    if stall.how == Hang::Masked {
+        let _ = interrupts::mask();
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}

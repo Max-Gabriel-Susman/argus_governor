@@ -79,3 +79,16 @@ pub fn node_config(out: &mut [u8]) -> usize {
     }
     length
 }
+
+/// The hang the run asks the node to put on itself, if any. A file that
+/// doesn't parse ends the run, as in time_limits().
+pub fn stall() -> Option<governor_platform::drill::Stall> {
+    use governor_platform::drill::{STALL_FILE, stall_requested};
+
+    // SAFETY: as in drill().
+    let registers = unsafe { governor_platform::fw_cfg::PortIo::new() };
+    match stall_requested(registers) {
+        Ok(stall) => stall,
+        Err(bad) => panic!("{STALL_FILE}: {bad}"),
+    }
+}

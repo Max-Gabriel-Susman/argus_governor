@@ -6,6 +6,10 @@
 //! which src/main.rs embeds. With none named, it embeds an empty file, and
 //! the kernel then runs without the node, as before it had one. QEMU runs
 //! take theirs from fw_cfg instead (src/qemu.rs).
+//!
+//! It also checks GOVERNOR_STALL, which src/main.rs reads with
+//! `option_env!`, so a bench build that's meant to hang its node on purpose
+//! fails here with a typo rather than at boot on the box.
 
 use std::env;
 use std::fs;
@@ -13,6 +17,16 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=GOVERNOR_NODE_CONFIG");
+    println!("cargo::rerun-if-env-changed=GOVERNOR_STALL");
+    if let Some(stall) = env::var_os("GOVERNOR_STALL") {
+        let stall = stall.to_string_lossy();
+        let good = stall.split_once(':').is_some_and(|(how, after)| {
+            matches!(how, "tasks" | "masked") && after.parse::<u32>().is_ok()
+        });
+        if !good {
+            panic!("GOVERNOR_STALL is tasks:<s> or masked:<s>, not {stall}");
+        }
+    }
     let out =
         PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("node-config.bin");
     match env::var_os("GOVERNOR_NODE_CONFIG") {

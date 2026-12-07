@@ -91,6 +91,81 @@ impl Drill {
     }
 }
 
+/// The fw_cfg file that asks the QEMU image's node to hang on purpose, so
+/// the watchdog drill (`scripts/watchdog-check.sh`) sees the watchdog reset
+/// it. A hardware image takes the same words from GOVERNOR_STALL when it's
+/// built, for the same check on the box.
+pub const STALL_FILE: &str = "opt/governor/stall";
+
+/// A hang the node puts on itself, some seconds after it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stall {
+    /// Seconds after the tasks start.
+    pub after_s: u32,
+    /// How it hangs.
+    pub how: Hang,
+}
+
+/// The two ways a node hangs that the watchdog has to catch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hang {
+    /// A task that never yields: the timer's interrupt and the control step
+    /// still run, but no other task does.
+    Tasks,
+    /// A loop with interrupts masked: nothing runs, the control step
+    /// included.
+    Masked,
+}
+
+/// Words that aren't `tasks:<s>` or `masked:<s>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadStall;
+
+impl core::fmt::Display for BadStall {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a stall is tasks:<s> or masked:<s>")
+    }
+}
+
+/// The stall `opt/governor/stall` asks for, if any: `tasks:<s>` or
+/// `masked:<s>`. Anything else is an error, so a typo in a test can't
+/// quietly run without its hang.
+pub fn stall_requested<R: Registers>(registers: R) -> Result<Option<Stall>, BadStall> {
+    let Some(mut cfg) = FwCfg::probe(registers) else {
+        return Ok(None);
+    };
+    let mut buf = [0u8; 32];
+    let Some(len) = cfg.read_file(STALL_FILE, &mut buf) else {
+        return Ok(None);
+    };
+    let text = buf.get(..len).ok_or(BadStall)?;
+    Stall::parse(core::str::from_utf8(text).map_err(|_| BadStall)?).map(Some)
+}
+
+impl Stall {
+    /// The stall `text` asks for: `tasks:<s>` or `masked:<s>`.
+    pub fn parse(text: &str) -> Result<Stall, BadStall> {
+        let (how, after) = text.trim_end().split_once(':').ok_or(BadStall)?;
+        let how = match how {
+            "tasks" => Hang::Tasks,
+            "masked" => Hang::Masked,
+            _ => return Err(BadStall),
+        };
+        let after_s = after.parse().map_err(|_| BadStall)?;
+        Ok(Stall { after_s, how })
+    }
+}
+
+impl core::fmt::Display for Stall {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let how = match self.how {
+            Hang::Tasks => "a task that never yields",
+            Hang::Masked => "a loop with interrupts masked",
+        };
+        write!(f, "{how}, {} s after the tasks start", self.after_s)
+    }
+}
+
 /// Calls itself with a frame big enough that the stack runs out quickly.
 /// black_box keeps the compiler from turning the recursion into a loop.
 #[allow(unconditional_recursion)]
@@ -114,6 +189,35 @@ mod tests {
             parse("kernel:df\n", "kernel"),
             Some(Drill::DoubleFault)
         ));
+    }
+
+    #[test]
+    fn a_stall_names_its_hang_and_when() {
+        assert_eq!(
+            Stall::parse("tasks:12\n"),
+            Ok(Stall {
+                after_s: 12,
+                how: Hang::Tasks
+            })
+        );
+        assert_eq!(
+            Stall::parse("masked:0"),
+            Ok(Stall {
+                after_s: 0,
+                how: Hang::Masked
+            })
+        );
+        for text in [
+            "",
+            "tasks",
+            "tasks:",
+            "spin:3",
+            "masked:-1",
+            "tasks:3s",
+            ":3",
+        ] {
+            assert_eq!(Stall::parse(text), Err(BadStall), "{text:?}");
+        }
     }
 
     #[test]

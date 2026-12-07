@@ -246,6 +246,18 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
     // The node's tasks start with the executor; its status line takes COM1
     // over once `hello` is done with it.
     let with_node = node.is_some();
+    // The watchdog drill's hang, which only a test run or a bench build asks
+    // for.
+    #[cfg(feature = "qemu")]
+    let stall = with_node.then(qemu::stall).flatten();
+    #[cfg(not(feature = "qemu"))]
+    let stall = with_node.then(embedded_stall).flatten();
+    if let Some(stall) = stall {
+        let _ = writeln!(
+            SerialWriter(&mut com1),
+            "Stall drill: this run hangs the node on purpose, with {stall}"
+        );
+    }
     executor::run(
         move |spawner| {
             spawner.spawn(hello(com1, spawner, with_node).unwrap());
@@ -254,6 +266,9 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
                 spawner.spawn(node::link().unwrap());
                 if node::has_field_bus() {
                     spawner.spawn(node::field().unwrap());
+                }
+                if let Some(stall) = stall {
+                    spawner.spawn(node::stall(stall).unwrap());
                 }
             }
         },
@@ -279,6 +294,18 @@ fn com1_interrupt(_frame: &Frame) {
 /// when it was built (build.rs); empty without one.
 #[cfg(not(feature = "qemu"))]
 static EMBEDDED_CONFIG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/node-config.bin"));
+
+/// The hang the hardware image was built to put on its node, from
+/// GOVERNOR_STALL (build.rs checks its words), for the watchdog's check on
+/// the box.
+#[cfg(not(feature = "qemu"))]
+fn embedded_stall() -> Option<governor_platform::drill::Stall> {
+    let text = option_env!("GOVERNOR_STALL")?;
+    match governor_platform::drill::Stall::parse(text) {
+        Ok(stall) => Some(stall),
+        Err(bad) => panic!("GOVERNOR_STALL is {text}, but {bad}"),
+    }
+}
 
 /// Set by `hello` once it has printed.
 static HELLO_DONE: AtomicBool = AtomicBool::new(false);

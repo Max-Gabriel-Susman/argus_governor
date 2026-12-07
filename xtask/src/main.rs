@@ -90,6 +90,11 @@ environment:
              the hardware image (build, usb, netboot), which then runs the
              node; without it the hardware image boots and halts. The QEMU
              image takes its configuration from fw_cfg instead
+  GOVERNOR_STALL=tasks:S or masked:S
+             a bench build only: the hardware image's node hangs on purpose
+             S seconds after its tasks start, with a task that never yields
+             or with interrupts masked, to check that its watchdog resets
+             the box. The QEMU image takes the same words from fw_cfg
 ";
 
 /// The command on the command line.

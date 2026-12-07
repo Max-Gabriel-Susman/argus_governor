@@ -66,9 +66,14 @@
 #      refuses, the command line it prints, its prepare against a stand-in
 #      for sysfs, and the hardware image with a node configuration booted
 #      through it under TCG, with a gateway hearing the node on COM3;
-#  10. the dependency policy in deny.toml: licenses, banned crates, RustSec
+#  10. the node's watchdog in QEMU under TCG (scripts/watchdog-check.sh): a
+#      WDAT for q35's TCO handed to the firmware, the node fed while healthy
+#      and an NMI from the monitor counted, then the node reset by the TCO's
+#      second timeout when a task never yields, when interrupts are masked,
+#      and in the hardware image built with GOVERNOR_STALL;
+#  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
-#  11. the outage drill (scripts/outage-drill.sh): the stand-in host and the
+#  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
 #      gateway through a stopped host, a frozen host, a gateway restarted
 #      while the host is down and a gateway killed, then the site's two
 #      promises checked from the host's side, for real and reactive power,
@@ -79,7 +84,7 @@
 #      lease, its control steps undelayed by the slave that times out, a
 #      lapsed lease ramped to 0 W, and then the node killed and the
 #      battery's own heartbeat timeout checked from the simulator's side;
-#  12. the outage drill over Sparkplug (scripts/outage-drill.sh
+#  13. the outage drill over Sparkplug (scripts/outage-drill.sh
 #      --sparkplug): the same four outages through the bench's broker, the
 #      same two promises, and from the host's side, each birth heard before
 #      any data, a killed gateway's will, and history (replays and an
@@ -91,12 +96,12 @@
 #      checked from the PLC's and the battery's own lines, and the latch
 #      held through the node's and the gateway's restart until a press,
 #      over JSON lines and over Sparkplug;
-#  13. the outage drill on a slow disk (scripts/outage-drill.sh
+#  14. the outage drill on a slow disk (scripts/outage-drill.sh
 #      --slow-disk): the gateway under strace with every fsync held up 2 s,
 #      its control loop still at 10 Hz and its output still at its
 #      setpoints. It needs strace and ptrace; without them it says SKIP
 #      and passes, unless DRILL_SLOW_DISK_STRICT is 1, as in CI;
-#  14. the outage drill over a bad link (scripts/outage-drill.sh --netem),
+#  15. the outage drill over a bad link (scripts/outage-drill.sh --netem),
 #      with each profile: flapping, slow and lossy, each with two cuts of
 #      13 s, checks 1 and 2 judged from the cuts, and check 6, the gateway
 #      noticing each cut before it ends. Each needs nft and
@@ -108,7 +113,7 @@
 #      rejects or a `ct original proto-dst` without `meta l4proto tcp` in
 #      front of it, which nftables 1.0.2 rejects; this script fails if nft
 #      could have checked it and the drill doesn't say it did;
-#  15. the update drill (scripts/update-drill.sh): an update server, two
+#  16. the update drill (scripts/update-drill.sh): an update server, two
 #      sites (each an updater supervising a gateway) and the stand-in host,
 #      as plain processes on loopback, through every case docs/ota.md
 #      lists: a forged targets list and expired metadata refused, a bundle
@@ -117,18 +122,18 @@
 #      its health check rolled back, and a release below the security floor
 #      refused; and first, a report for one site posted with another's
 #      certificate refused;
-#  16. the deployment files (scripts/deploy-check.sh): every systemd unit in
+#  17. the deployment files (scripts/deploy-check.sh): every systemd unit in
 #      deploy/ through systemd-analyze verify, with nothing for it to warn
 #      about, every unit they name present, the archive snapshot script's
 #      sources and its refusals, and the gateway's notify messages (ready,
 #      the watchdog, stopping) as systemd would hear them;
-#  17. the site key in a TPM (scripts/tpm-check.sh), against swtpm: an ECC
+#  18. the site key in a TPM (scripts/tpm-check.sh), against swtpm: an ECC
 #      P-256 key made under a PCR policy, its signature checked by openssl,
 #      the updater's TLS handshake to the update server signed with it, and
 #      the TPM refusing to sign once a PCR changes. Without swtpm and
 #      tpm2-tools it says SKIP and passes, unless TPM_CHECK_STRICT is 1, as
 #      in CI;
-#  18. the remote access drill (scripts/access-drill.sh), as root, on
+#  19. the remote access drill (scripts/access-drill.sh), as root, on
 #      loopback: the access service, the relay's sshd, the gateway's sshd,
 #      the tunnel and the reaper, through grants for the PLC and for a
 #      shell, refused certificates (another site, another CA, a plain key,
@@ -465,6 +470,9 @@ echo "ci: the hardware image reached its Embassy task and halted, as it should"
 
 step "The KVM option's launch script, under TCG"
 scripts/node-kvm-check.sh
+
+step "The node's watchdog, under TCG"
+scripts/watchdog-check.sh
 
 step "Dependency policy"
 cargo deny check
