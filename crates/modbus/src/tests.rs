@@ -3,6 +3,7 @@
 //! arbitrary bytes never panicking.
 
 use std::string::ToString;
+use std::vec;
 use std::vec::Vec;
 
 use proptest::prelude::*;
@@ -447,6 +448,76 @@ fn an_mbap_header_that_isnt_modbus_or_whose_length_is_wrong_is_an_error() {
     assert_eq!(tcp::split(&frame[..6]), Err(Error::TooShort));
 }
 
+/// Every frame a stream yields, fed `bytes` in pieces of the given sizes.
+fn gathered(bytes: &[u8], pieces: &[usize]) -> Vec<Result<(Header, Vec<u8>), Error>> {
+    let mut stream = tcp::Stream::new();
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    let mut sizes = pieces.iter().copied().cycle();
+    while !rest.is_empty() {
+        let size = sizes.next().unwrap_or(1).clamp(1, rest.len());
+        let mut piece = &rest[..size];
+        rest = &rest[size..];
+        loop {
+            let n = stream.push(piece);
+            piece = &piece[n..];
+            match stream.frame() {
+                Some(Ok((h, pdu))) => out.push(Ok((h, pdu.to_vec()))),
+                Some(Err(e)) => {
+                    out.push(Err(e));
+                    return out;
+                }
+                None => {}
+            }
+            if piece.is_empty() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_stream_gives_back_frames_split_and_run_together() {
+    let read = [0x15, 0x01, 0, 0, 0, 6, 0x11, 0x03, 0, 0x6B, 0, 3];
+    let write = [0x15, 0x02, 0, 0, 0, 6, 0x11, 0x06, 0, 1, 0, 3];
+    let both: Vec<u8> = read.iter().chain(&write).copied().collect();
+    let want = vec![
+        Ok((
+            Header {
+                transaction: 0x1501,
+                unit: 0x11,
+            },
+            read[7..].to_vec(),
+        )),
+        Ok((
+            Header {
+                transaction: 0x1502,
+                unit: 0x11,
+            },
+            write[7..].to_vec(),
+        )),
+    ];
+    // Whole, a byte at a time, the header split, and both in one piece.
+    for pieces in [&[12][..], &[1], &[3, 9], &[24], &[5, 14, 5]] {
+        assert_eq!(gathered(&both, pieces), want, "pieces {pieces:?}");
+    }
+    // Half a frame is nothing yet.
+    assert_eq!(gathered(&read[..11], &[11]), []);
+}
+
+#[test]
+fn a_bad_header_spoils_the_stream_for_good() {
+    let mut stream = tcp::Stream::new();
+    assert_eq!(stream.push(&[0, 1, 0, 9, 0, 6, 1, 3]), 7);
+    assert_eq!(stream.frame(), Some(Err(Error::Protocol(9))));
+    assert_eq!(stream.push(&[0, 1, 0, 0, 0, 2, 1, 3]), 0);
+    assert_eq!(stream.frame(), Some(Err(Error::Protocol(9))));
+    let mut stream = tcp::Stream::new();
+    assert_eq!(stream.push(&[0, 1, 0, 0, 0, 0, 1]), 7);
+    assert_eq!(stream.frame(), Some(Err(Error::Length(0))));
+}
+
 // Modbus RTU: CRC-16/MODBUS, and the frame around a PDU.
 
 #[test]
@@ -708,6 +779,39 @@ proptest! {
         prop_assert_eq!(decoded.answers(&request), Ok(()));
         let len = tcp::encode(&mut buf, Header { transaction: 9, unit: 1 }, &response).unwrap();
         prop_assert_eq!(tcp::decode_response(&buf[..len]).map(|(_, r)| r), Ok(response));
+    }
+
+    #[test]
+    fn a_stream_gives_back_every_frame_however_the_bytes_arrive(
+        frames in proptest::collection::vec(
+            (any::<u16>(), any::<u8>(), proptest::collection::vec(any::<u8>(), 1..=253)),
+            1..6,
+        ),
+        pieces in proptest::collection::vec(1..300_usize, 1..8),
+    ) {
+        let mut bytes = Vec::new();
+        let mut want = Vec::new();
+        for (transaction, unit, pdu) in &frames {
+            bytes.extend_from_slice(&transaction.to_be_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&(pdu.len() as u16 + 1).to_be_bytes());
+            bytes.push(*unit);
+            bytes.extend_from_slice(pdu);
+            want.push(Ok((Header { transaction: *transaction, unit: *unit }, pdu.clone())));
+        }
+        prop_assert_eq!(gathered(&bytes, &pieces), want);
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic_a_stream(
+        bytes in proptest::collection::vec(any::<u8>(), 0..600),
+        pieces in proptest::collection::vec(1..300_usize, 1..8),
+    ) {
+        let got = gathered(&bytes, &pieces);
+        // Only the last thing it gives can be an error.
+        for g in got.iter().rev().skip(1) {
+            prop_assert!(g.is_ok());
+        }
     }
 
     #[test]

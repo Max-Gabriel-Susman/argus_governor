@@ -76,3 +76,96 @@ pub fn encode(buf: &mut [u8], header: Header, pdu: &(impl Pdu + ?Sized)) -> Resu
     out.u8(header.unit)?;
     Ok(HEADER + n)
 }
+
+/// Gathers the frames of a TCP stream, which arrive in pieces of any size:
+/// a header split across two reads, or two frames in one. Feed it what the
+/// stream gives with [`Stream::push`], and take each whole frame with
+/// [`Stream::frame`] until it has none.
+///
+/// A header that fails [`header`] leaves no way to find where the next
+/// frame starts, so the stream is spoiled: `frame` keeps returning the
+/// error, and the connection has to be closed and made again, with a fresh
+/// `Stream`.
+pub struct Stream {
+    buf: [u8; MAX_ADU],
+    len: usize,
+    /// The frame `frame` last returned, still at the front of `buf`.
+    taken: usize,
+    spoiled: Option<Error>,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stream {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; MAX_ADU],
+            len: 0,
+            taken: 0,
+            spoiled: None,
+        }
+    }
+
+    /// Takes as many of `bytes` as fit before the end of the frame being
+    /// gathered, and returns how many. Call it again with the rest after
+    /// taking the frame. Takes nothing once the stream is spoiled.
+    pub fn push(&mut self, bytes: &[u8]) -> usize {
+        self.drop_taken();
+        if self.spoiled.is_some() {
+            return 0;
+        }
+        let want = match self.wanted() {
+            Ok(n) => n,
+            Err(e) => {
+                self.spoiled = Some(e);
+                return 0;
+            }
+        };
+        let n = want.saturating_sub(self.len).min(bytes.len());
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        n
+    }
+
+    /// The next whole frame, its header and PDU, if one has arrived; or the
+    /// header that spoiled the stream.
+    pub fn frame(&mut self) -> Option<Result<(Header, &[u8]), Error>> {
+        self.drop_taken();
+        if let Some(e) = self.spoiled {
+            return Some(Err(e));
+        }
+        let want = match self.wanted() {
+            Ok(n) => n,
+            Err(e) => {
+                self.spoiled = Some(e);
+                return Some(Err(e));
+            }
+        };
+        if self.len < want {
+            return None;
+        }
+        self.taken = want;
+        Some(split(&self.buf[..want]))
+    }
+
+    /// How many bytes the frame being gathered has in all: the header's
+    /// seven until they're in, then the header and its PDU.
+    fn wanted(&self) -> Result<usize, Error> {
+        match self.buf[..self.len].first_chunk::<HEADER>() {
+            None => Ok(HEADER),
+            Some(head) => header(head).map(|(_, n)| HEADER + n),
+        }
+    }
+
+    fn drop_taken(&mut self) {
+        if self.taken > 0 {
+            self.buf.copy_within(self.taken..self.len, 0);
+            self.len -= self.taken;
+            self.taken = 0;
+        }
+    }
+}
