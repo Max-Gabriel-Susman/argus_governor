@@ -1,5 +1,6 @@
-//! How the node is wired: its two serial lines, what's on the field bus, and
-//! where its battery is. The node reads it in a binary form, from QEMU's
+//! How the node is wired: the serial line to the gateway, what carries the
+//! field (the RS-485 bus or the field network) and what's on it, and where
+//! its battery is. The node reads it in a binary form, from QEMU's
 //! fw_cfg or from the image it was built into, and `node-config` (the json
 //! feature) writes that form from the command line.
 //!
@@ -15,11 +16,18 @@
 //! | 4 | `GNOD` |
 //! | 1 | the version, 1 |
 //! | 7 | COM3, the link: the baud rate (4), the parity (0 none, 1 odd, 2 even), the stop bits (1 or 2), the direction control (0 automatic, 1 RTS) |
-//! | 1 | 1 when there's a field bus on COM2, else 0 |
-//! | 17 | with a field bus: its line as above (7), the cycle's period, the slave timeout and the turnaround allowance in ms (2 each), the retries (1), the heartbeat timeout in ms (2), the PLC's unit ID (1, 0 for none), and 1 spare byte, 0 |
+//! | 1 | the field: 0 none, 1 the RS-485 bus on COM2, 2 the field network on the second Ethernet port |
+//! | 17 | on the bus: its line as above (7), the cycle's period, the slave timeout and the turnaround allowance in ms (2 each), the retries (1), the heartbeat timeout in ms (2), the PLC's unit ID (1, 0 for none), and 1 spare byte, 0 |
+//! | 28 | on the network: the node's IPv4 address (4) and prefix length (1), the timings as on the bus (9), the PLC's unit ID (1, 0 for none), the PLC's IPv4 address (4) and TCP port (2), the battery controller's IPv4 address (4) and TCP port (2), and 1 spare byte, 0. An address and port with nothing there are 0 |
 //! | 1 | the battery: 0 simulated in the node, 1 on the field bus |
 //! | 3 + n | a battery on the field bus: its unit ID (1), its profile's length (2), the profile in its own binary form (n) |
 //! | 2 | the CRC-16 of everything before it, Modbus's, low byte first as on the wire |
+//!
+//! The field network has no router and no name service: the PLC and the
+//! battery's controller are on the node's own subnet, by address. Field 2
+//! came after the rest, in the same version, as the bytes of a
+//! configuration without it didn't change; a node from before it refuses
+//! one with it, as a byte that can only be 0 or 1.
 
 use core::fmt;
 use core::time::Duration;
@@ -33,7 +41,7 @@ const MAGIC: [u8; 4] = *b"GNOD";
 const VERSION: u8 = 1;
 
 /// The longest configuration in binary.
-pub const MAX_ENCODED: usize = 4 + 1 + 7 + 1 + 17 + 1 + 3 + profile::MAX_ENCODED + 2;
+pub const MAX_ENCODED: usize = 4 + 1 + 7 + 1 + 28 + 1 + 3 + profile::MAX_ENCODED + 2;
 
 /// The fastest line the node takes: a 16550 at its base clock's divisor 1.
 pub const MAX_BAUD: u32 = 115_200;
@@ -64,13 +72,73 @@ impl Serial {
     }
 }
 
-/// The field bus on COM2, with the node as its master.
+/// The field, with the node as its master.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
-    pub serial: Serial,
+    pub carrier: Carrier,
+    /// Its timings. `bus.wire` follows `carrier`.
     pub bus: field::Config,
-    /// The PLC's unit ID, if there's a PLC on the bus.
+    /// The PLC's unit ID, if there's a PLC on the field.
     pub plc: Option<u8>,
+}
+
+/// What carries the field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    /// The RS-485 bus on COM2.
+    Serial(Serial),
+    /// The field network on the second Ethernet port.
+    Network(Network),
+}
+
+/// The node on the field network, and where its slaves listen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    /// The node's own IPv4 address.
+    pub address: [u8; 4],
+    /// The subnet's prefix length, 8 to 30.
+    pub prefix: u8,
+    /// The PLC, with a PLC.
+    pub plc: Option<Endpoint>,
+    /// The battery's controller, with the battery on the field.
+    pub battery: Option<Endpoint>,
+}
+
+/// An IPv4 address and TCP port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub address: [u8; 4],
+    pub port: u16,
+}
+
+impl Network {
+    /// Whether `address` is a host on the node's subnet: not the subnet's
+    /// own address or its broadcast.
+    pub fn on_link(&self, address: [u8; 4]) -> bool {
+        let host_bits = 32_u32.saturating_sub(u32::from(self.prefix));
+        let mask = u32::MAX.checked_shl(host_bits).unwrap_or(0);
+        let ours = u32::from_be_bytes(self.address);
+        let theirs = u32::from_be_bytes(address);
+        theirs & mask == ours & mask && theirs & !mask != 0 && theirs & !mask != !mask
+    }
+}
+
+impl Field {
+    /// The serial line, on the RS-485 bus.
+    pub fn serial(&self) -> Option<&Serial> {
+        match &self.carrier {
+            Carrier::Serial(serial) => Some(serial),
+            Carrier::Network(_) => None,
+        }
+    }
+
+    /// The network, on the field network.
+    pub fn network(&self) -> Option<&Network> {
+        match &self.carrier {
+            Carrier::Network(network) => Some(network),
+            Carrier::Serial(_) => None,
+        }
+    }
 }
 
 /// Where the node's battery is.
@@ -88,7 +156,7 @@ pub enum Battery {
 pub struct Config {
     /// COM3, to the gateway.
     pub link: Serial,
-    /// COM2, if the node has a field bus.
+    /// The field, if the node has one.
     pub field: Option<Field>,
     pub battery: Battery,
 }
@@ -116,6 +184,14 @@ pub enum Invalid {
     /// The battery is on the field bus, and there's no field bus.
     NoFieldBus,
     Profile(profile::Invalid),
+    /// The node's address or prefix on the field network won't do.
+    Address,
+    /// A slave's address or port on the field network won't do: off the
+    /// node's subnet, the node's own, or port 0.
+    Endpoint,
+    /// A slave on the field network with no address, or an address with no
+    /// slave.
+    Endpoints,
 }
 
 impl fmt::Display for Invalid {
@@ -136,6 +212,15 @@ impl fmt::Display for Invalid {
             Self::Timing => f.write_str("a field bus timing of 0"),
             Self::NoFieldBus => f.write_str("the battery is on a field bus the node doesn't have"),
             Self::Profile(problem) => write!(f, "the battery's profile: {problem}"),
+            Self::Address => f.write_str(
+                "the node's address on the field network isn't a host address, or its prefix isn't 8 to 30",
+            ),
+            Self::Endpoint => f.write_str(
+                "a slave's address on the field network is off the node's subnet or the node's own, or its port is 0",
+            ),
+            Self::Endpoints => f.write_str(
+                "the field network's slaves and their addresses don't match: each needs one, and only they",
+            ),
         }
     }
 }
@@ -162,15 +247,29 @@ impl Config {
         match &self.field {
             None => w.bytes(&[0])?,
             Some(field) => {
-                w.bytes(&[1])?;
-                w.serial(&field.serial)?;
+                match &field.carrier {
+                    Carrier::Serial(serial) => {
+                        w.bytes(&[1])?;
+                        w.serial(serial)?;
+                    }
+                    Carrier::Network(network) => {
+                        w.bytes(&[2])?;
+                        w.bytes(&network.address)?;
+                        w.bytes(&[network.prefix])?;
+                    }
+                }
                 let bus = &field.bus;
                 w.bytes(&millis(bus.period).to_be_bytes())?;
                 w.bytes(&millis(bus.timeout).to_be_bytes())?;
                 w.bytes(&millis(bus.turnaround).to_be_bytes())?;
                 w.bytes(&[bus.retries])?;
                 w.bytes(&millis(bus.heartbeat_timeout).to_be_bytes())?;
-                w.bytes(&[field.plc.unwrap_or(0), 0])?;
+                w.bytes(&[field.plc.unwrap_or(0)])?;
+                if let Carrier::Network(network) = &field.carrier {
+                    w.endpoint(network.plc)?;
+                    w.endpoint(network.battery)?;
+                }
+                w.bytes(&[0])?;
             }
         }
         match &self.battery {
@@ -208,16 +307,38 @@ impl Config {
             return Err(Invalid::Version(version));
         }
         let link = r.serial()?;
-        let field = match r.flag()? {
-            false => None,
-            true => {
-                let serial = r.serial()?;
+        let field = match r.array()? {
+            [0] => None,
+            [kind @ (1 | 2)] => {
+                let (carrier, wire) = if kind == 1 {
+                    let serial = r.serial()?;
+                    (Carrier::Serial(serial), field::Wire::Rtu(serial.format))
+                } else {
+                    let address = r.array()?;
+                    let [prefix] = r.array()?;
+                    let network = Network {
+                        address,
+                        prefix,
+                        plc: None,
+                        battery: None,
+                    };
+                    (Carrier::Network(network), field::Wire::Tcp)
+                };
                 let period = r.millis()?;
                 let timeout = r.millis()?;
                 let turnaround = r.millis()?;
                 let [retries] = r.array()?;
                 let heartbeat_timeout = r.millis()?;
-                let [plc, spare] = r.array()?;
+                let [plc] = r.array()?;
+                let carrier = match carrier {
+                    Carrier::Network(mut network) => {
+                        network.plc = r.endpoint()?;
+                        network.battery = r.endpoint()?;
+                        Carrier::Network(network)
+                    }
+                    serial => serial,
+                };
+                let [spare] = r.array()?;
                 if spare != 0 {
                     return Err(Invalid::Flag(spare));
                 }
@@ -229,9 +350,9 @@ impl Config {
                     unit => Some(unit_id(unit)?),
                 };
                 Some(Field {
-                    serial,
+                    carrier,
                     bus: field::Config {
-                        format: serial.format,
+                        wire,
                         period,
                         timeout,
                         retries,
@@ -241,6 +362,7 @@ impl Config {
                     plc,
                 })
             }
+            [other] => return Err(Invalid::Flag(other)),
         };
         let battery = match r.array()? {
             [0] => Battery::Simulated,
@@ -259,12 +381,43 @@ impl Config {
         if !r.bytes.is_empty() {
             return Err(Invalid::Trailing);
         }
+        if let Some(network) = field.as_ref().and_then(Field::network) {
+            check_network(
+                network,
+                field.as_ref().is_some_and(|f| f.plc.is_some()),
+                matches!(battery, Battery::Field { .. }),
+            )?;
+        }
         Ok(Self {
             link,
             field,
             battery,
         })
     }
+}
+
+/// The node's address and its slaves', as [`Invalid::Address`],
+/// [`Invalid::Endpoint`] and [`Invalid::Endpoints`] say.
+fn check_network(network: &Network, plc: bool, battery: bool) -> Result<(), Invalid> {
+    if !(8..=30).contains(&network.prefix) || !network.on_link(network.address) {
+        return Err(Invalid::Address);
+    }
+    let [first, ..] = network.address;
+    // Loopback, multicast and the reserved block above it aren't host
+    // addresses on a wire.
+    if first == 127 || first >= 224 {
+        return Err(Invalid::Address);
+    }
+    if network.plc.is_some() != plc || network.battery.is_some() != battery {
+        return Err(Invalid::Endpoints);
+    }
+    // A port of 0 was refused as it was read.
+    for end in network.plc.iter().chain(network.battery.iter()) {
+        if end.address == network.address || !network.on_link(end.address) {
+            return Err(Invalid::Endpoint);
+        }
+    }
+    Ok(())
 }
 
 fn unit_id(unit: u8) -> Result<u8, Invalid> {
@@ -286,6 +439,15 @@ impl Out<'_> {
         self.out.get_mut(self.at..end)?.copy_from_slice(bytes);
         self.at = end;
         Some(())
+    }
+
+    fn endpoint(&mut self, end: Option<Endpoint>) -> Option<()> {
+        let end = end.unwrap_or(Endpoint {
+            address: [0; 4],
+            port: 0,
+        });
+        self.bytes(&end.address)?;
+        self.bytes(&end.port.to_be_bytes())
     }
 
     fn serial(&mut self, serial: &Serial) -> Option<()> {
@@ -324,11 +486,15 @@ impl<'a> In<'a> {
         Ok(out)
     }
 
-    fn flag(&mut self) -> Result<bool, Invalid> {
-        match self.array()? {
-            [0] => Ok(false),
-            [1] => Ok(true),
-            [other] => Err(Invalid::Flag(other)),
+    /// An address and port, or None for all zeros. A zero address with a
+    /// port, or a port of 0 with an address, is one that won't do.
+    fn endpoint(&mut self) -> Result<Option<Endpoint>, Invalid> {
+        let address: [u8; 4] = self.array()?;
+        let port = u16::from_be_bytes(self.array()?);
+        match (address == [0; 4], port == 0) {
+            (true, true) => Ok(None),
+            (false, false) => Ok(Some(Endpoint { address, port })),
+            _ => Err(Invalid::Endpoint),
         }
     }
 

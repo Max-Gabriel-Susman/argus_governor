@@ -1,8 +1,20 @@
-//! The node as master of the RS-485 field bus on COM2: the PLC and the
-//! battery's controller, each at a unit ID of its own (docs/register-map.md).
-//! No I/O here. The serial layer around it sends the frame `poll` writes,
-//! hands back each frame the line's receiver yields, and calls `poll` again
-//! by the instant it returns.
+//! The node as master of the field: the PLC and the battery's controller,
+//! each at a unit ID of its own (docs/register-map.md), over the RS-485 bus
+//! on COM2 (Modbus RTU) or the field network on the second Ethernet port
+//! (Modbus TCP, a connection to each). No I/O here. The layer around it
+//! sends the frame `poll` writes, hands back each reply, and calls `poll`
+//! again by the instant it returns.
+//!
+//! Over TCP the rules are the same, with three differences. A request goes
+//! to the slave [`Master::sending_to`] names, on that slave's connection.
+//! Each request carries a transaction identifier of its own, and a reply
+//! counts only with the identifier of the request still waiting: a TCP
+//! stream delivers a reply that came too late after all, where RS-485
+//! loses it, and that reply mustn't be taken for the next request's. And
+//! the wire time is only the turnaround allowance, as the network's own
+//! time is too short to count beside it. A slave whose connection is down
+//! gets its request dropped by the layer around, and so times out as a
+//! silent one does.
 //!
 //! A cycle polls each slave in turn, one request at a time, the PLC first:
 //! its heartbeat, then its state block. Then the battery: its setpoints and
@@ -32,8 +44,8 @@ use core::time::Duration;
 use governor_core::time::Instant;
 use governor_core::units::Soc;
 use governor_modbus::rtu::line::{Format, Timing};
-use governor_modbus::rtu::{self, MAX_ADU};
 use governor_modbus::{ExceptionCode, Registers, Request, Response};
+use governor_modbus::{rtu, tcp};
 
 use crate::List;
 use crate::Odd;
@@ -65,10 +77,23 @@ pub const BATTERY_JOBS: u16 = 6;
 /// The highest unit ID a slave may have.
 pub const MAX_UNIT: u8 = 247;
 
+/// The longest frame the master writes: Modbus TCP's, which is longer than
+/// RTU's.
+pub const MAX_FRAME: usize = tcp::MAX_ADU;
+
+/// What carries the requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire {
+    /// The RS-485 bus, Modbus RTU in this format.
+    Rtu(Format),
+    /// The field network, Modbus TCP.
+    Tcp,
+}
+
 /// How the node runs the bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub format: Format,
+    pub wire: Wire,
     /// How often a cycle starts, at most.
     pub period: Duration,
     /// How long a slave has to answer, from the request's last byte to the
@@ -84,11 +109,20 @@ pub struct Config {
 }
 
 impl Config {
-    /// The defaults: a 100 ms period, a 50 ms timeout, one retry, a 10 ms
-    /// turnaround and the PLC's 1 s heartbeat timeout.
+    /// The defaults on the RS-485 bus: a 100 ms period, a 50 ms timeout,
+    /// one retry, a 10 ms turnaround and the PLC's 1 s heartbeat timeout.
     pub const fn new(format: Format) -> Self {
+        Self::on(Wire::Rtu(format))
+    }
+
+    /// The same defaults on the field network.
+    pub const fn tcp() -> Self {
+        Self::on(Wire::Tcp)
+    }
+
+    const fn on(wire: Wire) -> Self {
         Self {
-            format,
+            wire,
             period: Duration::from_millis(100),
             timeout: Duration::from_millis(50),
             retries: 1,
@@ -320,6 +354,8 @@ struct Cycle {
 struct Pending {
     who: Who,
     unit: u8,
+    /// Its transaction identifier, over TCP.
+    transaction: u16,
     job: Job,
     deadline: Instant,
 }
@@ -327,7 +363,8 @@ struct Pending {
 /// The field bus's master.
 pub struct Master {
     config: Config,
-    timing: Timing,
+    /// The line's timing, on the RS-485 bus.
+    timing: Option<Timing>,
     budget: Budget,
     plc: Option<PlcSlave>,
     battery: Option<BatterySlave>,
@@ -339,6 +376,8 @@ pub struct Master {
     timeouts: u32,
     strays: u32,
     cycle_time: Option<Duration>,
+    /// The next request's transaction identifier, over TCP.
+    transaction: u16,
 }
 
 /// The bytes of a write's request and its reply.
@@ -374,13 +413,18 @@ impl Master {
         {
             return Err(Refused::SameUnit(p));
         }
-        let timing = Timing::new(config.format);
-        let (budget, longest_reply) = Self::reckon(&config, &timing, plc, battery.as_ref());
-        // A reply can't end sooner than its bytes take, plus the silence
-        // that tells the receiver it has ended.
-        let needs = nanos(longest_reply * timing.char_ns + timing.inter_frame_ns);
-        if config.timeout <= needs {
-            return Err(Refused::TimeoutTooShort { needs });
+        let timing = match config.wire {
+            Wire::Rtu(format) => Some(Timing::new(format)),
+            Wire::Tcp => None,
+        };
+        let (budget, longest_reply) = Self::reckon(&config, timing.as_ref(), plc, battery.as_ref());
+        // On the bus, a reply can't end sooner than its bytes take, plus
+        // the silence that tells the receiver it has ended.
+        if let Some(timing) = &timing {
+            let needs = nanos(longest_reply * timing.char_ns + timing.inter_frame_ns);
+            if config.timeout <= needs {
+                return Err(Refused::TimeoutTooShort { needs });
+            }
         }
         if budget.worst().saturating_mul(2) > config.heartbeat_timeout {
             return Err(Refused::OverBudget {
@@ -415,20 +459,24 @@ impl Master {
             timeouts: 0,
             strays: 0,
             cycle_time: None,
+            transaction: 0,
         })
     }
 
     /// The budget, and the longest reply in bytes. Every request of a slave
-    /// is counted as its longest, so the wire time errs long.
+    /// is counted as its longest, so the wire time errs long. Over TCP an
+    /// exchange is the turnaround allowance alone.
     fn reckon(
         config: &Config,
-        timing: &Timing,
+        timing: Option<&Timing>,
         plc: Option<u8>,
         battery: Option<&(u8, Profile)>,
     ) -> (Budget, u64) {
         let exchange = |(request, reply): (u64, u64)| {
-            nanos((request + reply) * timing.char_ns + 2 * timing.inter_frame_ns)
-                + config.turnaround
+            let line = timing.map_or(Duration::ZERO, |t| {
+                nanos((request + reply) * t.char_ns + 2 * t.inter_frame_ns)
+            });
+            line + config.turnaround
         };
         let mut wire = Duration::ZERO;
         let mut slaves = 0_u32;
@@ -458,7 +506,7 @@ impl Master {
     }
 
     /// What to do now, with `command` the control loop's latest.
-    pub fn poll(&mut self, now: Instant, command: &Command, out: &mut [u8; MAX_ADU]) -> Action {
+    pub fn poll(&mut self, now: Instant, command: &Command, out: &mut [u8; MAX_FRAME]) -> Action {
         if let Some(p) = self.pending {
             if now < p.deadline {
                 return Action::Wait(p.deadline);
@@ -485,15 +533,25 @@ impl Master {
             let who = self.cycle.as_ref().map(|c| c.who).unwrap_or(Who::Plc);
             match self.next_job(command, now) {
                 Some((unit, job)) => {
-                    let Ok(len) = rtu::encode(out, unit, &job.request()) else {
+                    let transaction = self.transaction;
+                    let encoded = match self.timing {
+                        Some(_) => rtu::encode(out, unit, &job.request()),
+                        None => tcp::encode(out, tcp::Header { transaction, unit }, &job.request()),
+                    };
+                    let Ok(len) = encoded else {
                         self.fail(who, Fault::Protocol(governor_modbus::Error::NoRoom), now);
                         continue;
                     };
-                    // The timeout counts from the request's last byte.
-                    let sending = nanos(len as u64 * self.timing.char_ns);
+                    self.transaction = transaction.wrapping_add(1);
+                    // On the bus the timeout counts from the request's last
+                    // byte; over TCP, from when it's handed over.
+                    let sending = self
+                        .timing
+                        .map_or(Duration::ZERO, |t| nanos(len as u64 * t.char_ns));
                     self.pending = Some(Pending {
                         who,
                         unit,
+                        transaction,
                         job,
                         deadline: now.saturating_add(sending + self.config.timeout),
                     });
@@ -507,6 +565,25 @@ impl Master {
                     }
                 }
             }
+        }
+    }
+
+    /// The slave the request that `poll` last wrote is for, while it waits
+    /// for its reply: over TCP, whose connection it goes on.
+    pub fn sending_to(&self) -> Option<Who> {
+        self.pending.map(|p| p.who)
+    }
+
+    /// A frame from slave `from`'s connection, over TCP: its MBAP header
+    /// and PDU. It counts only as the reply to the request waiting, from
+    /// that slave and with that request's transaction identifier; anything
+    /// else, a reply that came too late included, is a stray.
+    pub fn received_tcp(&mut self, from: Who, header: tcp::Header, pdu: &[u8], now: Instant) {
+        match self.pending {
+            Some(p) if p.who == from && p.transaction == header.transaction => {
+                self.received(header.unit, pdu, now);
+            }
+            _ => self.strays = self.strays.wrapping_add(1),
         }
     }
 

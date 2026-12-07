@@ -3,21 +3,26 @@
 //! the hardware image (`GOVERNOR_NODE_CONFIG=... cargo xtask build`), and
 //! reads one back.
 //!
-//! It refuses a field bus the node would refuse: unit IDs out of range or
-//! shared, a timeout too short for the longest reply, or a worst cycle that
-//! two of wouldn't fit in the heartbeat timeout.
+//! It refuses a field the node would refuse: unit IDs out of range or
+//! shared, a timeout too short for the longest reply, a worst cycle that
+//! two of wouldn't fit in the heartbeat timeout, or on the field network an
+//! address off the node's subnet.
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use governor_core::time::Instant;
 use governor_modbus::rtu::line::{Format, Parity};
-use governor_node::config::{Battery, Config, Direction, Field, MAX_ENCODED, Serial};
+use governor_node::config::{
+    Battery, Carrier, Config, Direction, Endpoint, Field, MAX_ENCODED, Network, Serial,
+};
 use governor_node::field::{self, Master};
 use governor_node::profile::json;
 
-const USAGE: &str = "usage: node-config --out FILE [--link LINE] [--field LINE]
+const USAGE: &str = "usage: node-config --out FILE [--link LINE]
+                   [--field LINE | --field-net ADDRESS/PREFIX]
                    [--plc UNIT] [--battery simulated|UNIT:PROFILE]
+                   [--plc-at ADDRESS:PORT] [--battery-at ADDRESS:PORT]
                    [--period-ms N] [--timeout-ms N] [--retries N]
                    [--turnaround-ms N] [--heartbeat-timeout-ms N]
        node-config --show FILE
@@ -27,10 +32,16 @@ const USAGE: &str = "usage: node-config --out FILE [--link LINE] [--field LINE]
   9600,8N1,rts.
   --link     COM3, the line to the gateway
   --field    COM2, the field bus, with the node as its master; without
-             it the node has no field bus
+             it or --field-net the node has no field bus
+  --field-net  the field network on the second Ethernet port instead,
+             Modbus TCP, with the node at this IPv4 address and prefix
+             length: 192.168.50.10/24
   --plc      the PLC's unit ID on the field bus
   --battery  simulated, in the node (the default), or on the field bus at
              UNIT, read and written as the profile file says
+  --plc-at, --battery-at  on the field network, where the PLC and the
+             battery's controller listen, on the node's subnet:
+             192.168.50.20:502
   The field bus's timings default to a 100 ms period, a 50 ms timeout,
   1 retry, a 10 ms turnaround and a 1000 ms heartbeat timeout.";
 
@@ -49,6 +60,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let mut out = None;
     let mut link = Serial::rtu(19_200);
     let mut field = None;
+    let mut net = None;
+    let mut plc_at = None;
+    let mut battery_at = None;
     let mut plc = None;
     let mut battery = None;
     let mut timings: [Option<u64>; 5] = [None; 5];
@@ -62,6 +76,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--out" => out = Some(value()?),
             "--link" => link = serial(&value()?)?,
             "--field" => field = Some(serial(&value()?)?),
+            "--field-net" => net = Some(network(&value()?)?),
+            "--plc-at" => plc_at = Some(endpoint(&value()?)?),
+            "--battery-at" => battery_at = Some(endpoint(&value()?)?),
             "--plc" => plc = Some(unit(&value()?)?),
             "--battery" => battery = Some(value()?),
             "--period-ms" => timings[0] = Some(number(&value()?)?),
@@ -78,15 +95,31 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     let out = out.ok_or_else(|| format!("--out is needed\n{USAGE}"))?;
 
-    let field = match field {
+    let carrier = match (field, net) {
+        (Some(_), Some(_)) => return Err("--field and --field-net don't go together".into()),
+        (Some(serial), None) => Some(Carrier::Serial(serial)),
+        (None, Some(mut network)) => {
+            network.plc = plc_at;
+            network.battery = battery_at;
+            Some(Carrier::Network(network))
+        }
+        (None, None) => None,
+    };
+    if !matches!(carrier, Some(Carrier::Network(_))) && (plc_at.is_some() || battery_at.is_some()) {
+        return Err("--plc-at and --battery-at need --field-net".into());
+    }
+    let field = match carrier {
         None => {
             if plc.is_some() || timings.iter().any(Option::is_some) {
-                return Err("--plc and the field bus's timings need --field".into());
+                return Err("--plc and the field bus's timings need --field or --field-net".into());
             }
             None
         }
-        Some(serial) => {
-            let mut bus = field::Config::new(serial.format);
+        Some(carrier) => {
+            let mut bus = match carrier {
+                Carrier::Serial(serial) => field::Config::new(serial.format),
+                Carrier::Network(_) => field::Config::tcp(),
+            };
             let ms = Duration::from_millis;
             if let Some(n) = timings[0] {
                 bus.period = ms(n);
@@ -103,7 +136,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if let Some(n) = timings[4] {
                 bus.heartbeat_timeout = ms(n);
             }
-            Some(Field { serial, bus, plc })
+            Some(Field { carrier, bus, plc })
         }
     };
     let battery = match battery.as_deref() {
@@ -132,11 +165,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let n = config
         .encode(&mut bytes)
         .ok_or("the configuration doesn't fit its binary form")?;
-    // Read back, so a value its field can't hold is caught here.
+    // Read back, so a value its field can't hold, or an address the node
+    // would refuse, is caught here.
     match Config::decode(&bytes[..n]) {
         Ok(back) if back == config => {}
         Ok(_) => return Err("a timing doesn't fit its field (65535 ms at most)".into()),
-        Err(problem) => return Err(problem.to_string()),
+        Err(problem) => return Err(network_hint(problem.to_string(), &config)),
     }
     std::fs::write(&out, &bytes[..n]).map_err(|e| format!("{out}: {e}"))?;
     println!("{}", Described(&config));
@@ -173,6 +207,22 @@ fn check(config: &Config) -> Result<Option<field::Budget>, String> {
     }
 }
 
+/// On the field network, a slave's address that's missing gets named.
+fn network_hint(problem: String, config: &Config) -> String {
+    let Some(network) = config.field.as_ref().and_then(Field::network) else {
+        return problem;
+    };
+    let plc = config.field.as_ref().is_some_and(|f| f.plc.is_some());
+    let battery = matches!(config.battery, Battery::Field { .. });
+    if plc != network.plc.is_some() {
+        format!("{problem}: --plc and --plc-at go together")
+    } else if battery != network.battery.is_some() {
+        format!("{problem}: a battery on the field and --battery-at go together")
+    } else {
+        problem
+    }
+}
+
 fn show(path: &str) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let config = Config::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
@@ -192,6 +242,40 @@ fn unit(text: &str) -> Result<u8, String> {
             field::MAX_UNIT
         )),
     }
+}
+
+fn address(text: &str) -> Result<[u8; 4], String> {
+    text.parse::<std::net::Ipv4Addr>()
+        .map(|a| a.octets())
+        .map_err(|_| format!("{text} isn't an IPv4 address"))
+}
+
+fn network(text: &str) -> Result<Network, String> {
+    let (at, prefix) = text
+        .split_once('/')
+        .ok_or_else(|| format!("{text} isn't ADDRESS/PREFIX"))?;
+    let prefix = prefix
+        .parse()
+        .map_err(|_| format!("{prefix} isn't a prefix length"))?;
+    Ok(Network {
+        address: address(at)?,
+        prefix,
+        plc: None,
+        battery: None,
+    })
+}
+
+fn endpoint(text: &str) -> Result<Endpoint, String> {
+    let (at, port) = text
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{text} isn't ADDRESS:PORT"))?;
+    let port = port
+        .parse()
+        .map_err(|_| format!("{port} isn't a TCP port"))?;
+    Ok(Endpoint {
+        address: address(at)?,
+        port,
+    })
 }
 
 fn serial(text: &str) -> Result<Serial, String> {
@@ -256,10 +340,17 @@ impl std::fmt::Display for Described<'_> {
             None => write!(f, "; COM2: no field bus")?,
             Some(field) => {
                 let bus = &field.bus;
+                let carrier = match &field.carrier {
+                    Carrier::Serial(serial) => format!("COM2, the field bus: {}", line(serial)),
+                    Carrier::Network(network) => format!(
+                        "COM2: no field bus; the field network on the second Ethernet port, Modbus TCP, the node at {}/{}",
+                        std::net::Ipv4Addr::from(network.address),
+                        network.prefix
+                    ),
+                };
                 write!(
                     f,
-                    "; COM2, the field bus: {}, a cycle every {} ms at most, a {} ms timeout, {} {}, a {} ms turnaround, a {} ms heartbeat timeout",
-                    line(&field.serial),
+                    "; {carrier}, a cycle every {} ms at most, a {} ms timeout, {} {}, a {} ms turnaround, a {} ms heartbeat timeout",
                     bus.period.as_millis(),
                     bus.timeout.as_millis(),
                     bus.retries,
@@ -267,8 +358,18 @@ impl std::fmt::Display for Described<'_> {
                     bus.turnaround.as_millis(),
                     bus.heartbeat_timeout.as_millis(),
                 )?;
+                let at = |end: Option<Endpoint>| {
+                    end.map_or(String::new(), |e| {
+                        format!(" at {}:{}", std::net::Ipv4Addr::from(e.address), e.port)
+                    })
+                };
+                let network = field.network();
                 match field.plc {
-                    Some(unit) => write!(f, ", the PLC at unit {unit}")?,
+                    Some(unit) => write!(
+                        f,
+                        ", the PLC at unit {unit}{}",
+                        at(network.and_then(|n| n.plc))
+                    )?,
                     None => write!(f, ", no PLC")?,
                 }
             }
@@ -276,7 +377,15 @@ impl std::fmt::Display for Described<'_> {
         match &config.battery {
             Battery::Simulated => write!(f, "; the battery: simulated in the node"),
             Battery::Field { unit, .. } => {
-                write!(f, "; the battery: on the field bus at unit {unit}")
+                let at = config
+                    .field
+                    .as_ref()
+                    .and_then(Field::network)
+                    .and_then(|n| n.battery)
+                    .map_or(String::new(), |e| {
+                        format!(" at {}:{}", std::net::Ipv4Addr::from(e.address), e.port)
+                    });
+                write!(f, "; the battery: on the field bus at unit {unit}{at}")
             }
         }
     }

@@ -12,7 +12,8 @@
 //! - [`Runtime::link_frame`] takes a whole, good frame from COM3 and gives
 //!   the reply.
 //! - [`Runtime::field_poll`] and [`Runtime::field_frame`] drive the field
-//!   bus, with the latest output and heartbeat.
+//!   bus, with the latest output and heartbeat; over TCP,
+//!   [`Runtime::field_tcp`] takes the place of `field_frame`.
 
 use core::time::Duration;
 
@@ -21,6 +22,7 @@ use governor_core::lease::{BootNonce, Lease, Rejected};
 use governor_core::time::Instant;
 use governor_core::units::Soc;
 use governor_modbus::rtu::MAX_ADU;
+use governor_modbus::tcp;
 
 use crate::config::{Battery as Wired, Config};
 use crate::field::{self, Action, Command, Master};
@@ -222,7 +224,7 @@ impl Runtime {
     }
 
     /// The field bus's next step, or None with no field bus.
-    pub fn field_poll(&mut self, now: Instant, out: &mut [u8; MAX_ADU]) -> Option<Action> {
+    pub fn field_poll(&mut self, now: Instant, out: &mut [u8; field::MAX_FRAME]) -> Option<Action> {
         let command = Command {
             beat: self.beat,
             output_mw: self.controller.output_milliwatts(),
@@ -235,6 +237,13 @@ impl Runtime {
     pub fn field_frame(&mut self, address: u8, pdu: &[u8], at: Instant) {
         if let Some(field) = &mut self.field {
             field.received(address, pdu, at);
+        }
+    }
+
+    /// A whole frame over TCP from slave `from`'s connection.
+    pub fn field_tcp(&mut self, from: field::Who, header: tcp::Header, pdu: &[u8], at: Instant) {
+        if let Some(field) = &mut self.field {
+            field.received_tcp(from, header, pdu, at);
         }
     }
 

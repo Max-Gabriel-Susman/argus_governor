@@ -6,7 +6,7 @@ use governor_modbus::rtu::{self, line::Format};
 use governor_modbus::{Registers, Request, Response};
 
 use super::*;
-use crate::config::{Field, Serial};
+use crate::config::{Carrier, Field, Serial};
 use crate::plc::{self, Trip};
 
 const NONCE: BootNonce = BootNonce(0x0000_1234_5678_9ABC);
@@ -27,7 +27,7 @@ fn simulated() -> Config {
 fn with_plc() -> Config {
     Config {
         field: Some(Field {
-            serial: Serial::rtu(19_200),
+            carrier: Carrier::Serial(Serial::rtu(19_200)),
             bus: field::Config::new(Format::rtu(19_200)),
             plc: Some(1),
         }),
@@ -164,7 +164,7 @@ fn frames_for_another_unit_get_no_reply_and_offer_nothing() {
 fn the_heartbeat_moves_once_a_control_step_and_only_then() {
     let mut node = Runtime::new(&simulated(), NONCE, BootRecord::SIMULATED, at(0)).unwrap();
     assert_eq!(node.beat(), 0);
-    let mut out = [0; MAX_ADU];
+    let mut out = [0; field::MAX_FRAME];
     // Nothing else moves it: frames, telemetry, a field poll.
     read_telemetry(&mut node, at(5));
     assert_eq!(node.field_poll(at(5), &mut out), None);
@@ -244,7 +244,7 @@ impl Plc {
 /// once (a quick PLC, so the test is about the beat, not the timing).
 fn poll_until(node: &mut Runtime, plc: &mut Plc, from: u64, until: u64) {
     let mut now = from;
-    let mut out = [0; MAX_ADU];
+    let mut out = [0; field::MAX_FRAME];
     let mut reply = [0; MAX_ADU];
     while now < until {
         match node.field_poll(at(now), &mut out).unwrap() {

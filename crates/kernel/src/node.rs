@@ -158,6 +158,9 @@ pub enum Problem {
     NoRoute(&'static str, u8),
     /// No RDRAND, or it gave nothing, so no boot nonce.
     NoRandom,
+    /// The configuration puts the field on the field network, which this
+    /// kernel doesn't run.
+    NoNetwork,
 }
 
 impl core::fmt::Display for Problem {
@@ -169,6 +172,9 @@ impl core::fmt::Display for Problem {
             Self::Line(name, problem) => write!(f, "{name}: {problem}"),
             Self::NoRoute(name, irq) => write!(f, "{name}'s IRQ {irq} reaches no I/O APIC input"),
             Self::NoRandom => f.write_str("RDRAND gave no random number for the boot nonce"),
+            Self::NoNetwork => {
+                f.write_str("the field is on the field network, which this kernel doesn't run")
+            }
         }
     }
 }
@@ -196,15 +202,15 @@ impl core::fmt::Display for Started {
             direction_words(link.direction),
         )?;
         match (&self.config.field, &self.field) {
-            (Some(field), Some(port)) => write!(
+            (Some(field), Some(port)) if let Some(serial) = field.serial() => write!(
                 f,
                 "; the field bus on COM2 at {:#x} (IRQ {}), {} baud 8{}{}{}, {}",
                 port.base,
                 port.irq,
-                field.serial.format.baud,
-                parity_letter(field.serial.format.parity),
-                field.serial.format.stop_bits,
-                direction_words(field.serial.direction),
+                serial.format.baud,
+                parity_letter(serial.format.parity),
+                serial.format.stop_bits,
+                direction_words(serial.direction),
                 PlcWords(field.plc),
             )?,
             _ => f.write_str("; no field bus")?,
@@ -311,7 +317,11 @@ pub fn start(
     runtime.attest(attestation);
     let (link_port, link) = open("COM3", ports[2], &config.link)?;
     let field = match &config.field {
-        Some(f) => Some(open("COM2", ports[1], &f.serial)?),
+        Some(f) => Some(open(
+            "COM2",
+            ports[1],
+            f.serial().ok_or(Problem::NoNetwork)?,
+        )?),
         None => None,
     };
     let field_port = field.as_ref().map(|(p, _)| *p);
@@ -551,7 +561,7 @@ fn restart() -> ! {
 /// COM2: the field bus's master, a request at a time.
 #[embassy_executor::task]
 pub async fn field() {
-    let mut out = [0u8; MAX_ADU];
+    let mut out = [0u8; governor_node::field::MAX_FRAME];
     loop {
         let now = time::now_ns();
         let (action, receiving) = with_node(|n| {

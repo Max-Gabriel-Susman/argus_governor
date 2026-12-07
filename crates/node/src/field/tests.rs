@@ -14,8 +14,10 @@ const AWKWARD: &str = include_str!("../../../../profiles/vendor-awkward.json");
 const PLC: u8 = 1;
 const BATTERY: u8 = 2;
 
+const FORMAT: Format = Format::rtu(19_200);
+
 fn config() -> Config {
-    Config::new(Format::rtu(19_200))
+    Config::new(FORMAT)
 }
 
 fn sunspec() -> Profile {
@@ -132,12 +134,14 @@ fn awkward_device() -> Device {
     }
 }
 
-/// One request on the bus: when it was sent, to whom, and its PDU.
+/// One request on the bus: when it was sent, to whom, and its PDU; over
+/// TCP, its transaction identifier too.
 #[derive(Clone, Debug)]
 struct Sent {
     at: Instant,
     unit: u8,
     pdu: Vec<u8>,
+    transaction: Option<u16>,
 }
 
 impl Sent {
@@ -157,23 +161,36 @@ impl Sent {
 
 /// A simulated RS-485 bus in simulated time: the master's frames go out
 /// at the line's rate, the slaves answer after their turnaround, and the
-/// master hears a reply once the silence after it has passed.
+/// master hears a reply once the silence after it has passed. Or, made
+/// with [`Bus::tcp`], a field network: each slave on a connection of its
+/// own, a request there at once and its reply after the slave's
+/// turnaround.
 struct Bus {
-    timing: Timing,
+    /// The line's timing; None on the network.
+    timing: Option<Timing>,
     devices: BTreeMap<u8, Device>,
     now: Instant,
     command: Command,
     sent: Vec<Sent>,
-    /// A reply on its way: when the master hears it, from whom, its PDU.
-    reply: Option<(Instant, u8, Vec<u8>)>,
+    /// A reply on its way: when the master hears it, from whom, its PDU,
+    /// and over TCP the transaction it answers.
+    reply: Option<(Instant, u8, Vec<u8>, Option<u16>)>,
     /// Replies that came after the master had stopped waiting.
     late: usize,
 }
 
 impl Bus {
     fn new(format: Format, devices: impl IntoIterator<Item = (u8, Device)>) -> Self {
+        Self::on(Some(Timing::new(format)), devices)
+    }
+
+    fn tcp(devices: impl IntoIterator<Item = (u8, Device)>) -> Self {
+        Self::on(None, devices)
+    }
+
+    fn on(timing: Option<Timing>, devices: impl IntoIterator<Item = (u8, Device)>) -> Self {
         Self {
-            timing: Timing::new(format),
+            timing,
             devices: devices.into_iter().collect(),
             now: Instant::ZERO,
             command: Command::default(),
@@ -193,7 +210,7 @@ impl Bus {
 
     /// Runs the master until `until`.
     fn run(&mut self, master: &mut Master, until: Instant) {
-        let mut out = [0; MAX_ADU];
+        let mut out = [0; MAX_FRAME];
         while self.now < until {
             match master.poll(self.now, &self.command, &mut out) {
                 Action::Send(len) => {
@@ -201,38 +218,58 @@ impl Bus {
                         assert!(at > self.now);
                         self.late += 1;
                     }
-                    let (unit, pdu) = rtu::split(&out[..len]).unwrap();
+                    let (unit, pdu, transaction) = match self.timing {
+                        Some(_) => {
+                            let (unit, pdu) = rtu::split(&out[..len]).unwrap();
+                            (unit, pdu, None)
+                        }
+                        None => {
+                            let (header, pdu) = tcp::split(&out[..len]).unwrap();
+                            // It goes on its slave's connection.
+                            assert_eq!(master.sending_to(), Some(who(header.unit)));
+                            (header.unit, pdu, Some(header.transaction))
+                        }
+                    };
                     self.sent.push(Sent {
                         at: self.now,
                         unit,
                         pdu: pdu.to_vec(),
+                        transaction,
                     });
-                    let char_ns = self.timing.char_ns;
+                    let (char_ns, inter_frame_ns) = self
+                        .timing
+                        .map_or((0, 0), |t| (t.char_ns, t.inter_frame_ns));
                     let done = self.after(len as u64 * char_ns);
                     let device = self.devices.get_mut(&unit);
                     if let Some((reply, turnaround)) =
                         device.and_then(|d| Some((d.serve(pdu)?, d.turnaround)))
                     {
                         let bytes = (reply.len() + 3) as u64;
-                        let heard = done.saturating_add(
-                            turnaround
-                                + Duration::from_nanos(
-                                    bytes * char_ns + self.timing.inter_frame_ns,
-                                ),
-                        );
-                        self.reply = Some((heard, unit, reply));
+                        let line = match self.timing {
+                            Some(_) => Duration::from_nanos(bytes * char_ns + inter_frame_ns),
+                            None => Duration::ZERO,
+                        };
+                        let heard = done.saturating_add(turnaround + line);
+                        self.reply = Some((heard, unit, reply, transaction));
                     }
                     // The line is busy until the request has gone and the
                     // silence after it has passed.
-                    self.now =
-                        done.saturating_add(Duration::from_nanos(self.timing.inter_frame_ns));
+                    self.now = done.saturating_add(Duration::from_nanos(inter_frame_ns));
                 }
                 Action::Wait(t) => {
                     assert!(t > self.now, "a wait for {t:?} at {:?}", self.now);
                     match self.reply.take() {
-                        Some((heard, unit, pdu)) if heard <= t => {
+                        Some((heard, unit, pdu, transaction)) if heard <= t => {
                             self.now = self.now.max(heard);
-                            master.received(unit, &pdu, self.now);
+                            match transaction {
+                                None => master.received(unit, &pdu, self.now),
+                                Some(transaction) => master.received_tcp(
+                                    who(unit),
+                                    tcp::Header { transaction, unit },
+                                    &pdu,
+                                    self.now,
+                                ),
+                            }
                         }
                         reply => {
                             self.reply = reply;
@@ -256,6 +293,11 @@ fn ms(n: u64) -> Instant {
     Instant::from_millis(n)
 }
 
+/// The slave at a unit ID, as these tests number them.
+fn who(unit: u8) -> Who {
+    if unit == PLC { Who::Plc } else { Who::Battery }
+}
+
 fn master(battery: Option<Profile>) -> Master {
     Master::new(
         config(),
@@ -269,10 +311,7 @@ fn master(battery: Option<Profile>) -> Master {
 #[test]
 fn a_cycle_beats_the_plc_first_then_connects_the_battery_then_polls_it() {
     let mut m = master(Some(sunspec()));
-    let mut bus = Bus::new(
-        config().format,
-        [(PLC, plc_device()), (BATTERY, sunspec_device())],
-    );
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, sunspec_device())]);
     bus.command = Command {
         beat: 5,
         output_mw: 2_000_000,
@@ -351,10 +390,7 @@ fn a_cycle_beats_the_plc_first_then_connects_the_battery_then_polls_it() {
 #[test]
 fn the_awkward_profile_is_unlocked_first_then_takes_its_setpoints_then_its_heartbeat() {
     let mut m = master(Some(awkward()));
-    let mut bus = Bus::new(
-        config().format,
-        [(PLC, plc_device()), (BATTERY, awkward_device())],
-    );
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, awkward_device())]);
     bus.command = Command {
         beat: 9,
         output_mw: 2_500_000,
@@ -391,7 +427,7 @@ fn the_heartbeats_count_control_steps_not_cycles() {
     // carry the same beat.
     let mut lossy = plc_device();
     lossy.lose = vec![4, 9];
-    let mut bus = Bus::new(config().format, [(PLC, lossy), (BATTERY, awkward_device())]);
+    let mut bus = Bus::new(FORMAT, [(PLC, lossy), (BATTERY, awkward_device())]);
     bus.command.beat = 3;
     bus.run(&mut m, ms(1000));
     let beats = |bus: &Bus, unit: u8, address: u16| -> Vec<u16> {
@@ -419,7 +455,7 @@ fn the_heartbeats_count_control_steps_not_cycles() {
 fn a_cycle_starts_at_most_once_a_period_and_a_long_one_is_followed_at_once() {
     // The PLC alone takes about 31 ms at 19200: one cycle a period.
     let mut m = Master::new(config(), Some(PLC), None, Instant::ZERO).unwrap();
-    let mut bus = Bus::new(config().format, [(PLC, plc_device())]);
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device())]);
     bus.run(&mut m, ms(1000));
     let starts: Vec<u128> = bus
         .to(PLC)
@@ -437,10 +473,7 @@ fn a_cycle_starts_at_most_once_a_period_and_a_long_one_is_followed_at_once() {
     // 19200: the next cycle starts as soon as one ends, with no catching
     // up.
     let mut m = master(Some(awkward()));
-    let mut bus = Bus::new(
-        config().format,
-        [(PLC, plc_device()), (BATTERY, awkward_device())],
-    );
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, awkward_device())]);
     for d in bus.devices.values_mut() {
         d.turnaround = Duration::from_millis(5);
     }
@@ -471,10 +504,7 @@ fn a_silent_plc_gets_its_retries_then_one_try_after_a_wait_and_the_battery_goes_
     let mut m = master(Some(awkward()));
     let mut silent = plc_device();
     silent.silent = true;
-    let mut bus = Bus::new(
-        config().format,
-        [(PLC, silent), (BATTERY, awkward_device())],
-    );
+    let mut bus = Bus::new(FORMAT, [(PLC, silent), (BATTERY, awkward_device())]);
     bus.run(&mut m, ms(150));
     // The heartbeat, sent twice: one try and one retry.
     let plc = bus.to(PLC);
@@ -518,7 +548,7 @@ fn the_retries_are_a_slaves_for_the_whole_cycle_not_each_request() {
     let mut m = master(Some(awkward()));
     let mut flaky = plc_device();
     flaky.lose = vec![0, 2];
-    let mut bus = Bus::new(config().format, [(PLC, flaky), (BATTERY, awkward_device())]);
+    let mut bus = Bus::new(FORMAT, [(PLC, flaky), (BATTERY, awkward_device())]);
     bus.run(&mut m, ms(150));
     // The heartbeat got its retry; the state block's loss was the second
     // miss in the cycle, so the PLC went down without a second retry.
@@ -532,7 +562,7 @@ fn the_retries_are_a_slaves_for_the_whole_cycle_not_each_request() {
     let mut m = Master::new(config, Some(PLC), None, Instant::ZERO).unwrap();
     let mut flaky = plc_device();
     flaky.lose = vec![0, 2];
-    let mut bus = Bus::new(config.format, [(PLC, flaky)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, flaky)]);
     bus.run(&mut m, ms(99));
     assert_eq!(bus.to(PLC).len(), 4);
     assert_eq!(m.state(Who::Plc), Some(State::Up));
@@ -542,13 +572,13 @@ fn the_retries_are_a_slaves_for_the_whole_cycle_not_each_request() {
 #[test]
 fn the_timeout_counts_from_the_requests_last_byte() {
     let config = config();
-    let timing = Timing::new(config.format);
+    let timing = Timing::new(FORMAT);
     // The state block's reply (13 bytes) heard just inside the timeout.
     let reply = |bytes: u64| Duration::from_nanos(bytes * timing.char_ns + timing.inter_frame_ns);
     let mut slow = plc_device();
     slow.turnaround = config.timeout - reply(13) - Duration::from_micros(10);
     let mut m = Master::new(config, Some(PLC), None, Instant::ZERO).unwrap();
-    let mut bus = Bus::new(config.format, [(PLC, slow)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, slow)]);
     bus.run(&mut m, ms(500));
     assert_eq!(m.timeouts(), 0);
     assert!(matches!(m.plc(bus.now), link::Plc::Fresh(_)));
@@ -556,7 +586,7 @@ fn the_timeout_counts_from_the_requests_last_byte() {
     let mut slower = plc_device();
     slower.turnaround = config.timeout - reply(8) + Duration::from_micros(10);
     let mut m = Master::new(config, Some(PLC), None, Instant::ZERO).unwrap();
-    let mut bus = Bus::new(config.format, [(PLC, slower)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, slower)]);
     bus.run(&mut m, ms(500));
     assert!(m.timeouts() >= 2);
     assert_eq!(m.plc(bus.now), link::Plc::Silent);
@@ -567,7 +597,7 @@ fn a_refused_write_takes_the_battery_down_and_it_connects_again_later() {
     let mut m = master(Some(awkward()));
     let mut refusing = awkward_device();
     refusing.refuse = Some(1014);
-    let mut bus = Bus::new(config().format, [(PLC, plc_device()), (BATTERY, refusing)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, refusing)]);
     bus.run(&mut m, ms(150));
     assert_eq!(
         m.state(Who::Battery),
@@ -599,7 +629,7 @@ fn a_battery_without_a_register_the_map_needs_goes_down() {
     let mut m = master(Some(sunspec()));
     let mut device = sunspec_device();
     device.registers.remove(&40296);
-    let mut bus = Bus::new(config().format, [(PLC, plc_device()), (BATTERY, device)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, device)]);
     bus.run(&mut m, ms(350));
     assert_eq!(
         m.state(Who::Battery),
@@ -621,7 +651,7 @@ fn a_scale_factor_the_profile_cant_use_takes_the_battery_down() {
     let mut m = master(Some(sunspec()));
     let mut device = sunspec_device();
     device.registers.insert(40186, 7);
-    let mut bus = Bus::new(config().format, [(PLC, plc_device()), (BATTERY, device)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, device)]);
     bus.run(&mut m, ms(100));
     assert!(matches!(
         m.state(Who::Battery),
@@ -637,7 +667,7 @@ fn a_reading_that_isnt_a_value_takes_the_battery_down() {
     let mut device = sunspec_device();
     // SunSpec's "not implemented" for an int16.
     device.registers.insert(40080, 0x8000);
-    let mut bus = Bus::new(config().format, [(PLC, plc_device()), (BATTERY, device)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, device)]);
     bus.run(&mut m, ms(350));
     assert_eq!(
         m.state(Who::Battery),
@@ -653,7 +683,7 @@ fn a_state_block_the_map_doesnt_allow_takes_the_plc_down() {
     let mut m = Master::new(config(), Some(PLC), None, Instant::ZERO).unwrap();
     let mut device = plc_device();
     device.registers.insert(plc::STATE_BLOCK + 2, 2);
-    let mut bus = Bus::new(config().format, [(PLC, device)]);
+    let mut bus = Bus::new(FORMAT, [(PLC, device)]);
     bus.run(&mut m, ms(50));
     assert_eq!(
         m.state(Who::Plc),
@@ -668,7 +698,7 @@ fn a_state_block_the_map_doesnt_allow_takes_the_plc_down() {
 #[test]
 fn a_reply_that_doesnt_answer_the_request_is_a_fault_and_strays_are_ignored() {
     let mut m = Master::new(config(), Some(PLC), None, Instant::ZERO).unwrap();
-    let mut out = [0; MAX_ADU];
+    let mut out = [0; MAX_FRAME];
     // Nothing asked: a stray.
     m.received(PLC, &[0x10, 0, 0, 0, 1], Instant::ZERO);
     assert_eq!(m.strays(), 1);
@@ -696,10 +726,7 @@ fn a_reply_that_doesnt_answer_the_request_is_a_fault_and_strays_are_ignored() {
 #[test]
 fn readings_count_only_while_they_are_fresh() {
     let mut m = master(Some(awkward()));
-    let mut bus = Bus::new(
-        config().format,
-        [(PLC, plc_device()), (BATTERY, awkward_device())],
-    );
+    let mut bus = Bus::new(FORMAT, [(PLC, plc_device()), (BATTERY, awkward_device())]);
     bus.run(&mut m, ms(300));
     assert!(m.soc(bus.now).is_some());
     for d in bus.devices.values_mut() {
@@ -721,7 +748,7 @@ fn readings_count_only_while_they_are_fresh() {
 #[test]
 fn no_plc_on_the_bus_reads_as_absent() {
     let mut m = Master::new(config(), None, Some((BATTERY, awkward())), Instant::ZERO).unwrap();
-    let mut bus = Bus::new(config().format, [(BATTERY, awkward_device())]);
+    let mut bus = Bus::new(FORMAT, [(BATTERY, awkward_device())]);
     bus.run(&mut m, ms(300));
     assert_eq!(m.plc(bus.now), link::Plc::Absent);
     assert_eq!(m.state(Who::Plc), None);
@@ -762,7 +789,7 @@ fn the_budget_at_the_defaults_fits_the_heartbeat_and_the_default_lease() {
     let budget = m.budget();
     // The PLC's two exchanges and the battery's six at their widest, each
     // with two silences and the 10 ms turnaround.
-    let timing = Timing::new(config().format);
+    let timing = Timing::new(FORMAT);
     let exchange = |bytes: u64| {
         Duration::from_nanos(bytes * timing.char_ns + 2 * timing.inter_frame_ns)
             + Duration::from_millis(10)
@@ -781,9 +808,105 @@ fn the_budget_at_the_defaults_fits_the_heartbeat_and_the_default_lease() {
     assert!(!budget.fits_lease(Duration::from_secs(1)));
     // 8N1, as the Opta has it, is a shorter character, so a shorter cycle.
     let mut opta = config();
-    opta.format.parity = Parity::None;
+    opta.wire = Wire::Rtu(Format {
+        parity: Parity::None,
+        ..FORMAT
+    });
     let opta = Master::new(opta, Some(PLC), Some((BATTERY, sunspec())), Instant::ZERO).unwrap();
     assert!(opta.budget().wire < budget.wire);
+}
+
+fn tcp_master(battery: Option<Profile>) -> Master {
+    Master::new(
+        Config::tcp(),
+        Some(PLC),
+        battery.map(|p| (BATTERY, p)),
+        Instant::ZERO,
+    )
+    .unwrap()
+}
+
+#[test]
+fn over_tcp_a_cycle_asks_what_it_asks_on_the_bus_each_on_its_slaves_connection() {
+    let devices = || [(PLC, plc_device()), (BATTERY, sunspec_device())];
+    let mut rtu = master(Some(sunspec()));
+    let mut bus = Bus::new(FORMAT, devices());
+    bus.run(&mut rtu, ms(1000));
+    let mut tcp = tcp_master(Some(sunspec()));
+    let mut net = Bus::tcp(devices());
+    net.run(&mut tcp, ms(1000));
+    // Bus::run checks each request against sending_to.
+    let asked = |b: &Bus| -> Vec<(u8, Vec<u8>)> {
+        b.sent.iter().map(|s| (s.unit, s.pdu.clone())).collect()
+    };
+    assert!(net.sent.len() > 50);
+    assert_eq!(asked(&net), asked(&bus));
+    for (n, s) in net.sent.iter().enumerate() {
+        assert_eq!(s.transaction, Some(n as u16));
+    }
+    assert!(matches!(tcp.plc(net.now), link::Plc::Fresh(_)));
+    assert!(tcp.battery(net.now).is_some());
+    assert_eq!((tcp.timeouts(), tcp.strays()), (0, 0));
+}
+
+#[test]
+fn over_tcp_a_late_reply_is_a_stray_and_not_taken_for_the_next_requests() {
+    let mut m = Master::new(Config::tcp(), Some(PLC), None, Instant::ZERO).unwrap();
+    let mut out = [0; MAX_FRAME];
+    let command = Command::default();
+    let send = |m: &mut Master, at: Instant, out: &mut [u8; MAX_FRAME]| {
+        let Action::Send(len) = m.poll(at, &command, out) else {
+            panic!("a request at {at:?}");
+        };
+        let (header, pdu) = tcp::split(&out[..len]).unwrap();
+        (header, pdu.to_vec())
+    };
+    let (first, heartbeat) = send(&mut m, Instant::ZERO, &mut out);
+    assert_eq!(
+        first,
+        tcp::Header {
+            transaction: 0,
+            unit: PLC
+        }
+    );
+    assert_eq!(m.sending_to(), Some(Who::Plc));
+    // No reply within the timeout: the retry, under a new transaction.
+    let timeout = Config::tcp().timeout;
+    let (retry, again) = send(&mut m, Instant::ZERO.saturating_add(timeout), &mut out);
+    assert_eq!(retry.transaction, 1);
+    assert_eq!(again, heartbeat);
+    // The first reply comes after all. It answers the same request, but it
+    // isn't the retry's: a stray, and the retry still waits.
+    let echo = heartbeat[..5].to_vec();
+    m.received_tcp(Who::Plc, first, &echo, ms(55));
+    assert_eq!(m.strays(), 1);
+    assert!(matches!(
+        m.poll(ms(55), &command, &mut out),
+        Action::Wait(_)
+    ));
+    // The retry's reply on the battery's connection is a stray too.
+    m.received_tcp(Who::Battery, retry, &echo, ms(56));
+    assert_eq!(m.strays(), 2);
+    // On the PLC's, it's the answer, and the state block comes next.
+    m.received_tcp(Who::Plc, retry, &echo, ms(57));
+    let (next, read) = send(&mut m, ms(57), &mut out);
+    assert_eq!(next.transaction, 2);
+    assert_eq!(read[0], 3);
+    assert_eq!((m.timeouts(), m.strays()), (1, 2));
+    assert_eq!(m.state(Who::Plc), Some(State::Up));
+}
+
+#[test]
+fn over_tcp_the_budget_is_the_turnaround_allowance_and_the_timeouts() {
+    let budget = tcp_master(Some(sunspec())).budget();
+    // Two PLC exchanges and six battery ones at the 10 ms allowance.
+    assert_eq!(budget.wire, Duration::from_millis(80));
+    assert_eq!(budget.lost, Duration::from_millis(200));
+    assert!(budget.wire < master(Some(sunspec())).budget().wire);
+    // No timeout is too short for the bytes: there are none to count.
+    let mut quick = Config::tcp();
+    quick.timeout = Duration::from_millis(1);
+    assert!(Master::new(quick, Some(PLC), Some((BATTERY, sunspec())), Instant::ZERO).is_ok());
 }
 
 /// The awkward profile or SunSpec, at random.
@@ -812,6 +935,7 @@ proptest! {
         lose in proptest::collection::vec(0_usize..120, 0..40),
         silences in proptest::collection::vec((0_u64..3000, 0_u64..1500), 0..4),
         refuse in proptest::option::of(prop_oneof![Just(1014_u16), Just(40249), Just(1011)]),
+        tcp in any::<bool>(),
     ) {
         let profile = if sunspec { super::tests::sunspec() } else { awkward() };
         device.turnaround = Duration::from_micros(turnaround_us);
@@ -819,9 +943,12 @@ proptest! {
         device.refuse = refuse;
         let mut plc = plc_device();
         plc.turnaround = Duration::from_micros(plc_turnaround_us);
-        let mut m = master(Some(profile));
+        let (mut m, mut bus) = if tcp {
+            (tcp_master(Some(profile)), Bus::tcp([(PLC, plc), (BATTERY, device)]))
+        } else {
+            (master(Some(profile)), Bus::new(FORMAT, [(PLC, plc), (BATTERY, device)]))
+        };
         let budget = m.budget();
-        let mut bus = Bus::new(config().format, [(PLC, plc), (BATTERY, device)]);
         let mut cycles = Vec::new();
         let mut silences = silences;
         silences.sort();
@@ -858,20 +985,29 @@ proptest! {
     fn the_master_asks_one_thing_at_a_time_and_only_what_the_map_allows(
         lose_plc in proptest::collection::vec(0_usize..60, 0..20),
         lose_battery in proptest::collection::vec(0_usize..120, 0..40),
+        tcp in any::<bool>(),
     ) {
         let mut plc = plc_device();
         plc.lose = lose_plc;
         let mut battery = awkward_device();
         battery.lose = lose_battery;
-        let mut m = master(Some(awkward()));
-        let mut bus = Bus::new(config().format, [(PLC, plc), (BATTERY, battery)]);
+        let (mut m, mut bus) = if tcp {
+            (tcp_master(Some(awkward())), Bus::tcp([(PLC, plc), (BATTERY, battery)]))
+        } else {
+            (master(Some(awkward())), Bus::new(FORMAT, [(PLC, plc), (BATTERY, battery)]))
+        };
         bus.run(&mut m, ms(3000));
         prop_assert_eq!(bus.late, 0);
-        let timing = Timing::new(config().format);
+        let timing = Timing::new(FORMAT);
         for w in bus.sent.windows(2) {
-            let len = (w[0].pdu.len() + 3) as u64;
             let gap = w[1].at.saturating_duration_since(w[0].at);
-            prop_assert!(gap >= Duration::from_nanos(len * timing.char_ns + timing.inter_frame_ns));
+            if tcp {
+                // Each request its own transaction, one after another.
+                prop_assert_eq!(w[1].transaction, w[0].transaction.map(|t| t.wrapping_add(1)));
+            } else {
+                let len = (w[0].pdu.len() + 3) as u64;
+                prop_assert!(gap >= Duration::from_nanos(len * timing.char_ns + timing.inter_frame_ns));
+            }
         }
         for s in &bus.sent {
             let allowed = match s.unit {

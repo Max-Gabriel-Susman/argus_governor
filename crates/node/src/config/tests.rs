@@ -21,12 +21,119 @@ fn simulated() -> Config {
 fn with_plc(plc: u8) -> Config {
     Config {
         field: Some(Field {
-            serial: Serial::rtu(19_200),
+            carrier: Carrier::Serial(Serial::rtu(19_200)),
             bus: field::Config::new(Format::rtu(19_200)),
             plc: Some(plc),
         }),
         ..simulated()
     }
+}
+
+/// The field network: the node at 192.168.50.10/24, the PLC at .20 and the
+/// battery's controller at .30, both on port 502.
+fn on_the_network() -> Config {
+    let profile = Profile::decode(SAMPLE_PROFILE).unwrap();
+    Config {
+        field: Some(Field {
+            carrier: Carrier::Network(Network {
+                address: [192, 168, 50, 10],
+                prefix: 24,
+                plc: Some(Endpoint {
+                    address: [192, 168, 50, 20],
+                    port: 502,
+                }),
+                battery: Some(Endpoint {
+                    address: [192, 168, 50, 30],
+                    port: 502,
+                }),
+            }),
+            bus: field::Config::tcp(),
+            plc: Some(1),
+        }),
+        battery: Battery::Field { unit: 2, profile },
+        ..simulated()
+    }
+}
+
+#[test]
+fn the_field_network_round_trips() {
+    let config = on_the_network();
+    let bytes = encoded(&config);
+    assert!(bytes.len() <= MAX_ENCODED);
+    assert_eq!(Config::decode(&bytes), Ok(config));
+}
+
+#[test]
+fn each_field_of_the_network_is_checked() {
+    let base = encoded(&on_the_network());
+    // Offsets: field kind 12, address 13..17, prefix 17, period 18..20,
+    // timeout 20..22, turnaround 22..24, retries 24, heartbeat 25..27,
+    // PLC 27, its address 28..32 and port 32..34, the battery's address
+    // 34..38 and port 38..40, spare 40, battery 41.
+    assert_eq!(base[12], 2);
+    assert_eq!(base[41..43], [1, 2]);
+    let cases: [(usize, &[u8], Invalid); 17] = [
+        (12, &[3], Invalid::Flag(3)),
+        (17, &[7], Invalid::Address),
+        (17, &[31], Invalid::Address),
+        (13, &[192, 168, 50, 0], Invalid::Address),
+        (13, &[192, 168, 50, 255], Invalid::Address),
+        (13, &[127, 0, 0, 1], Invalid::Address),
+        (18, &[0, 0], Invalid::Timing),
+        (27, &[0], Invalid::Endpoints),
+        (28, &[0, 0, 0, 0, 0, 0], Invalid::Endpoints),
+        (28, &[192, 168, 51, 20], Invalid::Endpoint),
+        (28, &[192, 168, 50, 10], Invalid::Endpoint),
+        (28, &[192, 168, 50, 255], Invalid::Endpoint),
+        (32, &[0, 0], Invalid::Endpoint),
+        (34, &[0, 0, 0, 0], Invalid::Endpoint),
+        (34, &[10, 0, 0, 30], Invalid::Endpoint),
+        (40, &[1], Invalid::Flag(1)),
+        (41, &[0], Invalid::Endpoints),
+    ];
+    for (at, patch, problem) in cases {
+        let mut bytes = base.clone();
+        bytes[at..at + patch.len()].copy_from_slice(patch);
+        if at == 41 {
+            // A simulated battery: the profile goes, and the battery's
+            // address is left with nothing there.
+            bytes.truncate(42);
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        recrc(&mut bytes);
+        assert_eq!(Config::decode(&bytes), Err(problem), "patch at {at}");
+    }
+}
+
+#[test]
+fn on_link_means_a_host_on_the_nodes_subnet() {
+    let Some(Field {
+        carrier: Carrier::Network(network),
+        ..
+    }) = on_the_network().field
+    else {
+        unreachable!()
+    };
+    assert!(network.on_link([192, 168, 50, 1]));
+    assert!(network.on_link([192, 168, 50, 254]));
+    for off in [
+        [192, 168, 50, 0],
+        [192, 168, 50, 255],
+        [192, 168, 49, 1],
+        [10, 0, 0, 1],
+    ] {
+        assert!(!network.on_link(off), "{off:?}");
+    }
+    let wide = Network {
+        prefix: 0,
+        ..network
+    };
+    assert!(wide.on_link([10, 0, 0, 1]));
+    let past = Network {
+        prefix: 40,
+        ..network
+    };
+    assert!(!past.on_link([192, 168, 50, 11]));
 }
 
 #[test]
@@ -103,7 +210,7 @@ fn each_field_is_checked() {
         (9, &[3], Invalid::Parity(3)),
         (10, &[0], Invalid::StopBits(0)),
         (11, &[2], Invalid::Direction(2)),
-        (12, &[2], Invalid::Flag(2)),
+        (12, &[3], Invalid::Flag(3)),
         (20, &[0, 0], Invalid::Timing),
         (22, &[0, 0], Invalid::Timing),
         (27, &[0, 0], Invalid::Timing),
@@ -178,9 +285,55 @@ fn any_serial() -> impl Strategy<Value = Serial> {
         })
 }
 
+/// The node's subnet 10.20.0.0/16 or 192.168.7.0/24, its address and two
+/// more hosts on it.
+fn any_network() -> impl Strategy<Value = (Network, Endpoint, Endpoint)> {
+    (
+        any::<bool>(),
+        1u16..=200,
+        201u16..=400,
+        401u16..=600,
+        any::<u16>(),
+        any::<u16>(),
+    )
+        .prop_map(|(wide, me, plc, battery, p1, p2)| {
+            let host = |n: u16| {
+                if wide {
+                    [10, 20, (n >> 8) as u8, n as u8]
+                } else {
+                    [192, 168, 7, (n % 254 + 1) as u8]
+                }
+            };
+            let (plc, battery) = if wide {
+                (plc, battery)
+            } else {
+                (me + 1, me + 2)
+            };
+            let me = if wide { me } else { me % 200 };
+            let end = |n, port: u16| Endpoint {
+                address: host(n),
+                port: port.max(1),
+            };
+            (
+                Network {
+                    address: host(me),
+                    prefix: if wide { 16 } else { 24 },
+                    plc: None,
+                    battery: None,
+                },
+                end(plc, p1),
+                end(battery, p2),
+            )
+        })
+}
+
 fn any_config() -> impl Strategy<Value = Config> {
+    let carrier = prop_oneof![
+        any_serial().prop_map(|s| (Carrier::Serial(s), None)),
+        any_network().prop_map(|(n, plc, battery)| (Carrier::Network(n), Some((plc, battery)))),
+    ];
     let field = (
-        any_serial(),
+        carrier,
         1u64..=60_000,
         1u64..=60_000,
         0u64..=60_000,
@@ -189,17 +342,25 @@ fn any_config() -> impl Strategy<Value = Config> {
         proptest::option::of(1u8..=MAX_UNIT),
     )
         .prop_map(
-            |(serial, period, timeout, turnaround, retries, heartbeat, plc)| Field {
-                serial,
-                bus: field::Config {
-                    format: serial.format,
-                    period: Duration::from_millis(period),
-                    timeout: Duration::from_millis(timeout),
-                    retries,
-                    turnaround: Duration::from_millis(turnaround),
-                    heartbeat_timeout: Duration::from_millis(heartbeat),
-                },
-                plc,
+            |((carrier, ends), period, timeout, turnaround, retries, heartbeat, plc)| {
+                (
+                    Field {
+                        carrier,
+                        bus: field::Config {
+                            wire: match carrier {
+                                Carrier::Serial(serial) => field::Wire::Rtu(serial.format),
+                                Carrier::Network(_) => field::Wire::Tcp,
+                            },
+                            period: Duration::from_millis(period),
+                            timeout: Duration::from_millis(timeout),
+                            retries,
+                            turnaround: Duration::from_millis(turnaround),
+                            heartbeat_timeout: Duration::from_millis(heartbeat),
+                        },
+                        plc,
+                    },
+                    ends,
+                )
             },
         );
     let profile = Profile::decode(SAMPLE_PROFILE).unwrap();
@@ -208,13 +369,24 @@ fn any_config() -> impl Strategy<Value = Config> {
         proptest::option::of(field),
         proptest::option::of(1u8..=MAX_UNIT),
     )
-        .prop_map(move |(link, field, unit)| Config {
-            link,
-            battery: match (field, unit) {
+        .prop_map(move |(link, field, unit)| {
+            let battery = match (field, unit) {
                 (Some(_), Some(unit)) => Battery::Field { unit, profile },
                 _ => Battery::Simulated,
-            },
-            field,
+            };
+            // On the network, each slave there has an address.
+            let field = field.map(|(mut field, ends)| {
+                if let (Carrier::Network(network), Some((plc, at))) = (&mut field.carrier, ends) {
+                    network.plc = field.plc.map(|_| plc);
+                    network.battery = matches!(battery, Battery::Field { .. }).then_some(at);
+                }
+                field
+            });
+            Config {
+                link,
+                battery,
+                field,
+            }
         })
 }
 
