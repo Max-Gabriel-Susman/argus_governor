@@ -201,6 +201,21 @@ class OnASteppedClock(unittest.TestCase):
         self.assertEqual(t.s.read(19, 2), standin.ILLEGAL_DATA_ADDRESS)
         self.assertEqual(t.s.write(20, [1], 0), standin.ILLEGAL_DATA_ADDRESS)
 
+    def test_coils_and_discrete_inputs_are_the_boards_own_io(self):
+        t = Stepped()
+        t.wait(20)
+        # Tripped: the outputs off, the USER button released (TRUE), the
+        # feedback open.
+        self.assertEqual(t.s.read_bits('QX', 0, 8), [0] * 8)
+        self.assertEqual(t.s.read_bits('IX', 0, 2), [1, 0])
+        t.running(self)
+        self.assertEqual(t.s.read_bits('QX', 0, 8), [1, 1, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(t.s.read_bits('IX', 0, 2), [1, 1])
+        # Nine inputs and eight outputs, as the project's I/O mapping has.
+        self.assertEqual(t.s.read_bits('IX', 8, 1), [0])
+        self.assertEqual(t.s.read_bits('IX', 8, 2), standin.ILLEGAL_DATA_ADDRESS)
+        self.assertEqual(t.s.read_bits('QX', 7, 2), standin.ILLEGAL_DATA_ADDRESS)
+
     def test_a_power_cycle_restarts_tripped(self):
         t = Stepped()
         t.running(self)
@@ -397,6 +412,13 @@ class OnASerialLine(unittest.TestCase):
             # Holding register 20 and input register 0: exception 2.
             self.assertEqual(ask(bytes([3, 0, 20, 0, 1]))[:3], bytes([1, 0x83, 2]))
             self.assertEqual(ask(bytes([4, 0, 0, 0, 1]))[:3], bytes([1, 0x84, 2]))
+            # Coil 0, relay 1, and discrete inputs 0 and 1, the USER button
+            # (released) and the feedback (open), from the board's own I/O;
+            # past the eight outputs, and a coil write, exception 2.
+            self.assertEqual(ask(bytes([1, 0, 0, 0, 1]))[:4], bytes([1, 1, 1, 0]))
+            self.assertEqual(ask(bytes([2, 0, 0, 0, 2]))[:4], bytes([1, 2, 1, 1]))
+            self.assertEqual(ask(bytes([1, 0, 8, 0, 1]))[:3], bytes([1, 0x81, 2]))
+            self.assertEqual(ask(bytes([5, 0, 2, 0xFF, 0]))[:3], bytes([1, 0x85, 2]))
             # A write, read back.
             self.assertEqual(ask(bytes([6, 0, 1, 0x12, 0x34]))[:6], bytes([1, 6, 0, 1, 0x12, 0x34]))
             self.assertEqual(ask(bytes([3, 0, 1, 0, 1]))[:5], bytes([1, 3, 2, 0x12, 0x34]))

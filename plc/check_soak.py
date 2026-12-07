@@ -209,7 +209,10 @@ class AgainstTheStandIn(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('soak: the trip is RUNNING', out)
         self.assertIn('passed: 6 s within one boot (token 4242 held on both), relay 1 changed once, relay 2 once, '
-                      'both maps matched, but shorter than the acceptance test', out)
+                      'relay 4 0 times, both maps matched, but shorter than the acceptance test', out)
+        # The stand-in answers coil 3 as the board answers coil 0, so relay 4
+        # is watched over Modbus.
+        self.assertIn('soak: coil 3 (relay 4, O4) answers, so its changes are counted', out)
         self.assertIn('counts: tcp: requests', out)
         self.assertRegex(out, r'counts: tcp: requests \d+, answered \d+, exceptions 0, no answer 0')
         self.assertIn('counts: rtu: requests', out)

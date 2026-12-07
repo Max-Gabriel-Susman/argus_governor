@@ -14,12 +14,14 @@ works the same way on either.
 scripts/plc-check.sh bench runs it. By default it does three things, in order:
 
 1. Checks the register map, one address at a time: holding registers 0 to
-   19 must answer, and holding register 20 (the first past the block),
-   input register 0, coil 0 and discrete input 0 must each answer
-   exception 2, illegal data address, since the project's Modbus server
-   publishes 20 %MW words and nothing else (docs/register-map.md). A
-   mismatch is reported and the bench goes on; the exit status says
-   whether the map matched.
+   19, coil 0 and discrete input 0 must answer, and holding register 20
+   (the first past the block) and input register 0 must each answer
+   exception 2, illegal data address. The project's Modbus server
+   publishes 20 %MW words and nothing else, but the board's firmware sizes
+   its coil and discrete input blocks from the board's own I/O, so those
+   two answer, as they did on the board (docs/register-map.md). A mismatch
+   is reported and the bench goes on; the exit status says whether the map
+   matched.
 2. Writes the heartbeat, holding register 0, every 100 ms, counting up
    and wrapping at 65535. It is the only thing a default run writes. Enter
    toggles it, so the heartbeat can go stale on purpose and the trip can
@@ -95,12 +97,14 @@ NOTE = ('readings show order, not timing: a change is stamped when the poll saw 
         'up to 100 ms and a round trip after the Opta made it')
 
 # The map check, in order: what is read, at which address, and whether it
-# should answer with a value or with exception 2.
+# should answer with a value or with exception 2. Coil 0 (relay 1) and
+# discrete input 0 (the USER button) answer from the board's own I/O,
+# though the project's server asks for neither.
 CHECKS = ([('holding register', 'read_holding_registers', a, 'value') for a in range(HOLDING_COUNT)]
           + [('holding register', 'read_holding_registers', HOLDING_COUNT, 'exception 2'),
              ('input register', 'read_input_registers', 0, 'exception 2'),
-             ('coil', 'read_coils', 0, 'exception 2'),
-             ('discrete input', 'read_discrete_inputs', 0, 'exception 2')])
+             ('coil', 'read_coils', 0, 'value'),
+             ('discrete input', 'read_discrete_inputs', 0, 'value')])
 
 
 class Out:
@@ -129,7 +133,7 @@ def ask(client, method, address, unit):
         return 'no answer', str(e)
     if r.isError():
         return f'exception {getattr(r, "exception_code", "?")}', None
-    return 'value', list(getattr(r, 'registers', None) or getattr(r, 'bits', [])[:1])
+    return 'value', list(getattr(r, 'registers', None) or [int(b) for b in getattr(r, 'bits', [])[:1]])
 
 
 def check_map(client, unit, out):

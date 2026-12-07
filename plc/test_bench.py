@@ -22,7 +22,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
 
-READ_COILS, READ_HOLDING, WRITE_COIL, WRITE_SINGLE, WRITE_MULTIPLE = 1, 3, 5, 6, 16
+READ_COILS, READ_DISCRETE, READ_HOLDING, WRITE_COIL, WRITE_SINGLE, WRITE_MULTIPLE = 1, 2, 3, 5, 6, 16
+# The board's own outputs and inputs, from the project's I/O mapping: the
+# firmware sizes its coil and discrete input blocks from them.
+BOARD_BITS = {READ_COILS: 8, READ_DISCRETE: 9}
 
 
 def free_port():
@@ -32,23 +35,24 @@ def free_port():
 
 
 class SimulatedOpta:
-    """Holding registers 0 to 19, as the project's server publishes them, in
-    a thread of its own. `extra` adds function codes that answer at address
-    0 (a coil, say), to stand in for a map that doesn't match. Every write
-    is recorded as (address, values).
+    """Holding registers 0 to 19, as the project's server publishes them,
+    and the coils and discrete inputs of the board's own I/O, reading off,
+    as the Opta answered them on the bench, in a thread of its own.
+    `refused` names function codes that answer exception 2 at address 0
+    instead (reading coils, say), to stand in for a map that doesn't match.
+    Every write is recorded as (address, values).
 
-    `coil2` stands in for the three ways the Opta might take the probe's
-    write to coil 2: None refuses it with exception 2, as the project's
-    server would by its counts; 'keep' takes it and keeps it on; 'clear'
-    takes it and reads on once, then off, as a program that holds the
-    output off would on its next scan; 'off' takes it and reads off from
-    the start. Coil writes, taken or refused, are recorded as (address,
-    values) in `coil_writes`."""
+    `coil2` stands in for the ways the Opta might take the probe's write to
+    coil 2: None refuses it with exception 2; 'keep' takes it and keeps it
+    on; 'clear' takes it and reads on once, then off, as a program that
+    holds the output off would on its next scan; 'off' takes it and reads
+    off from the start. Coil writes, taken or refused, are recorded as
+    (address, values) in `coil_writes`."""
 
-    def __init__(self, extra=(), coil2=None):
+    def __init__(self, refused=(), coil2=None):
         self.regs = [0] * bench.HOLDING_COUNT
         self.writes = []
-        self.extra = set(extra)
+        self.refused = set(refused)
         self.coil2 = coil2
         self.coil = 0
         self.coil_writes = []
@@ -74,8 +78,12 @@ class SimulatedOpta:
             return None
         if function_code == WRITE_COIL and set_values is not None:
             self.coil_writes.append((address, [int(v) for v in set_values]))
-        if function_code in self.extra and address == 0:
-            registers[address - start_address:address - start_address + count] = [1] * count
+        if function_code in self.refused and address == 0:
+            return ExcCodes.ILLEGAL_ADDRESS
+        if function_code in BOARD_BITS:
+            # Off, which leaves the scratch registers' bits at 0.
+            if address + count > BOARD_BITS[function_code]:
+                return ExcCodes.ILLEGAL_ADDRESS
             return None
         if function_code not in (READ_HOLDING, WRITE_SINGLE, WRITE_MULTIPLE):
             return ExcCodes.ILLEGAL_ADDRESS
@@ -128,7 +136,9 @@ class Bench(unittest.TestCase):
             code, text = self.run_bench(opta, '--map-only')
         self.assertEqual(code, 0, text)
         self.assertIn(f'map: {len(bench.CHECKS)} of {len(bench.CHECKS)} as expected', text)
-        self.assertIn('map: coil 0: exception 2, as expected', text)
+        self.assertIn('map: coil 0: value (0), as expected', text)
+        self.assertIn('map: discrete input 0: value (0), as expected', text)
+        self.assertIn('map: input register 0: exception 2, as expected', text)
         self.assertEqual(opta.writes, [])
         self.assertEqual(opta.coil_writes, [])
 
@@ -153,11 +163,11 @@ class Bench(unittest.TestCase):
             'inputRegisters': {'iwCount': 0},
         })
 
-    def test_a_coil_that_answers_is_a_mismatch_and_fails_the_run(self):
-        with SimulatedOpta(extra=[1]) as opta:
+    def test_a_coil_that_doesnt_answer_is_a_mismatch_and_fails_the_run(self):
+        with SimulatedOpta(refused=[READ_COILS]) as opta:
             code, text = self.run_bench(opta, '--map-only')
         self.assertEqual(code, 1)
-        self.assertIn('map: coil 0: value, expected exception 2  MISMATCH', text)
+        self.assertIn('map: coil 0: exception 2, expected value  MISMATCH', text)
         self.assertIn(f'map: {len(bench.CHECKS) - 1} of {len(bench.CHECKS)} as expected', text)
 
     def test_the_heartbeat_is_the_only_write_and_it_counts_up_every_100_ms(self):
@@ -209,7 +219,7 @@ class Bench(unittest.TestCase):
         with SimulatedOpta() as opta:
             code, text = self.run_bench(opta, '--probe-coil-2')
         self.assertEqual(code, 0, text)
-        self.assertIn('probe: coil 2 before the write: exception 2', text)
+        self.assertIn('probe: coil 2 before the write: value (off)', text)
         self.assertIn('probe: refused: the write answered exception 2, so coil 2 can\'t be written', text)
         self.assertNotIn('read back', text)
         self.assertEqual(opta.coil_writes, [(bench.PROBE_COIL, [1])])

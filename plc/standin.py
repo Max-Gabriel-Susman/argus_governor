@@ -8,8 +8,10 @@ loads that library and scans it every 10 ms, the project's task interval,
 on the real clock, and serves its registers the way the project's Modbus
 server publishes them on the Opta (docs/register-map.md, "The PLC's
 trip"): holding registers 0 to 19 are %MW0 to %MW19, and holding register
-20, input registers, coils and discrete inputs answer exception 2. It
-serves them over Modbus TCP, over Modbus RTU framed on a TCP stream (what
+20 and input registers answer exception 2. Reading coils and discrete
+inputs gives the board's own outputs and inputs, as the Opta's firmware
+answers them; writing a coil answers exception 2, until the coil 2 probe
+on the board says what the Opta does with one. It serves them over Modbus TCP, over Modbus RTU framed on a TCP stream (what
 QEMU's `-serial tcp:` gives a guest's COM port), and over Modbus RTU on a
 serial line, any of them at once.
 
@@ -78,9 +80,26 @@ ILLEGAL_FUNCTION, ILLEGAL_DATA_ADDRESS = 1, 2
 READ_COILS, READ_DISCRETE, READ_HOLDING, READ_INPUT = 1, 2, 3, 4
 WRITE_COIL, WRITE_SINGLE, WRITE_COILS, WRITE_MULTIPLE = 5, 6, 15, 16
 HOLDING_CODES = {READ_HOLDING, WRITE_SINGLE, WRITE_MULTIPLE}
-# Function codes for the blocks the project's server has no entries in:
-# the Opta answers them with exception 2, as for an address past a block.
-EMPTY_BLOCK_CODES = {READ_COILS, READ_DISCRETE, READ_INPUT, WRITE_COIL, WRITE_COILS}
+# Function codes the stand-in answers with exception 2, as for an address
+# past a block: input registers, which the board has none of, and coil
+# writes, which the board hasn't been seen to take or refuse yet.
+EMPTY_BLOCK_CODES = {READ_INPUT, WRITE_COIL, WRITE_COILS}
+# Reading coils and discrete inputs: the board's firmware sizes those
+# blocks from the board's own I/O, so they answer, though the project's
+# server asks for neither.
+BIT_CODES = {READ_COILS: 'QX', READ_DISCRETE: 'IX'}
+
+
+def board_bits():
+    """How many coils and discrete inputs the board has, from the project's
+    I/O mapping: its digital outputs and inputs."""
+    import json
+
+    path = os.path.join(HERE, 'governor_plc', 'devices', 'configuration.json')
+    with open(path) as f:
+        entries = json.load(f)['vendorScreenData']['io-mapping']['entries']
+    kinds = [e['channelType'] for e in entries]
+    return {'QX': kinds.count('digitalOutput'), 'IX': kinds.count('digitalInput')}
 
 STATES = {0: 'TRIPPED', 1: 'STARTING', 2: 'RUNNING', 3: 'STOPPING'}
 RELEASED, HELD = 1, 0  # the USER button's bit: TRUE at rest, FALSE while held
@@ -167,6 +186,7 @@ class StandIn:
         for n in range(HOLDING_COUNT):
             address = f'%MW{n}'
             self.words[n] = self.plc.index.get(address)
+        self.bit_counts = board_bits()
         self.power_up(start_ms)
 
     def power_up(self, now_ms):
@@ -191,6 +211,19 @@ class StandIn:
         if address < 0 or count < 1 or address + count > HOLDING_COUNT:
             return ILLEGAL_DATA_ADDRESS
         return [self.word(n) for n in range(address, address + count)]
+
+    def read_bits(self, kind, address, count):
+        """Coils (kind 'QX') or discrete inputs ('IX') `address` on, eight
+        to a byte as %QX0.0 to %QX0.7, %QX1.0 and so on: a list of `count`
+        0s and 1s, or an exception code. A bit no variable is located at
+        reads 0."""
+        if address < 0 or count < 1 or address + count > self.bit_counts[kind]:
+            return ILLEGAL_DATA_ADDRESS
+        bits = []
+        for n in range(address, address + count):
+            i = self.plc.index.get(f'%{kind}{n // 8}.{n % 8}')
+            bits.append(1 if i is not None and self.plc.lib.trip_located_read(i) else 0)
+        return bits
 
     def word(self, n):
         i = self.words[n]
@@ -318,6 +351,26 @@ def make_action(standin, clock):
     async def action(function_code, start_address, address, count, registers, set_values):
         if function_code in EMPTY_BLOCK_CODES:
             return ExcCodes.ILLEGAL_ADDRESS
+        if function_code in BIT_CODES:
+            # For bits, pymodbus passes the bit address and the number of
+            # 16-bit registers the request spans, bit (address % 16) of
+            # register `address` first. The bit count isn't passed, so the
+            # stand-in answers every bit the span holds: a read that starts
+            # in the block and runs past its end isn't refused.
+            first = address % 16
+            span = [address - first + k for k in range(count * 16)]
+            with standin.lock:
+                kind = BIT_CODES[function_code]
+                if address >= standin.bit_counts[kind]:
+                    return ExcCodes.ILLEGAL_ADDRESS
+                inside = [n for n in span if address <= n < standin.bit_counts[kind]]
+                bits = dict(zip(inside, standin.read_bits(kind, inside[0], len(inside))))
+            words = [0] * count
+            for k, n in enumerate(span):
+                if bits.get(n):
+                    words[k // 16] |= 1 << (k % 16)
+            registers[address - start_address:address - start_address + count] = words
+            return None
         if function_code not in HOLDING_CODES:
             return ExcCodes.ILLEGAL_FUNCTION
         with standin.lock:
