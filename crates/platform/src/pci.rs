@@ -277,6 +277,128 @@ pub fn bars(config: &impl Config, function: &Function) -> [Option<Bar>; 6] {
     found
 }
 
+/// The command register's bits a driver turns on: answer memory accesses,
+/// master the bus (for DMA), and keep the legacy interrupt line quiet.
+pub const MEMORY_SPACE: u32 = 1 << 1;
+pub const BUS_MASTER: u32 = 1 << 2;
+pub const INTX_DISABLE: u32 = 1 << 10;
+
+/// The status register's capability-list bit, in the dword at 0x04, and
+/// where the list starts.
+const CAPABILITY_LIST: u32 = 1 << 20;
+const CAPABILITY_POINTER: u16 = 0x34;
+
+/// The capability IDs used here (PCI Local Bus Specification 3.0, appendix
+/// H).
+pub const MSI: u8 = 0x05;
+pub const PCI_EXPRESS: u8 = 0x10;
+
+/// Where capability `id` starts in the function's configuration space, if
+/// it has one. The list lives in the 192 bytes after the header, so at most
+/// 48 entries are followed, and a list that loops ends there.
+pub fn capability(config: &impl Config, at: Bdf, id: u8) -> Option<u16> {
+    if config.read(at, COMMAND)? & CAPABILITY_LIST == 0 {
+        return None;
+    }
+    let mut pointer = (config.read(at, CAPABILITY_POINTER)? & 0xFC) as u16;
+    for _ in 0..48 {
+        if pointer < 0x40 {
+            return None;
+        }
+        let header = config.read(at, pointer)?;
+        if header as u8 == id {
+            return Some(pointer);
+        }
+        pointer = ((header >> 8) & 0xFC) as u16;
+    }
+    None
+}
+
+/// Lets a device's driver run it: memory space and bus mastering on, the
+/// legacy interrupt line off. Writes zeros to the status half, which
+/// changes nothing there.
+pub fn enable_driver(config: &impl Config, at: Bdf) -> bool {
+    let Some(value) = config.read(at, COMMAND) else {
+        return false;
+    };
+    config.write(
+        at,
+        COMMAND,
+        (value & 0xFFFF) | MEMORY_SPACE | BUS_MASTER | INTX_DISABLE,
+    )
+}
+
+/// The MSI message that reaches local APIC `apic_id` at `vector`: fixed
+/// delivery, edge-triggered, physical destination (SDM 3A, 11.11). Without
+/// interrupt remapping the destination is 8 bits.
+pub const fn msi_message(apic_id: u8, vector: u8) -> (u64, u16) {
+    (0xFEE0_0000 | ((apic_id as u64) << 12), vector as u16)
+}
+
+/// Why MSI couldn't be set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsiProblem {
+    /// The function has no MSI capability.
+    NoCapability,
+    /// Its configuration space stopped answering.
+    Unreachable,
+}
+
+impl fmt::Display for MsiProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MsiProblem::NoCapability => write!(f, "it has no MSI capability"),
+            MsiProblem::Unreachable => write!(f, "its configuration space didn't answer"),
+        }
+    }
+}
+
+/// Points the function's MSI at `address` with `data` (from
+/// [`msi_message`]), one vector, unmasked, and enables it; disabled while
+/// the message is written. The capability's offset.
+pub fn enable_msi(
+    config: &impl Config,
+    at: Bdf,
+    address: u64,
+    data: u16,
+) -> Result<u16, MsiProblem> {
+    let cap = capability(config, at, MSI).ok_or(MsiProblem::NoCapability)?;
+    let header = config.read(at, cap).ok_or(MsiProblem::Unreachable)?;
+    let control = (header >> 16) as u16;
+    let wide = control & MSI_64_BIT != 0;
+    // One vector (multiple message enable 0), and off for now.
+    let off = control & !(MSI_MULTIPLE_ENABLE | MSI_ENABLE);
+    config.write(at, cap, (header & 0xFFFF) | (u32::from(off) << 16));
+    config.write(at, cap + 4, address as u32);
+    let data_at = if wide {
+        config.write(at, cap + 8, (address >> 32) as u32);
+        cap + 0x0C
+    } else {
+        cap + 8
+    };
+    // The data register is the dword's low half; the high half is reserved,
+    // or the extended data, which stays off.
+    let old = config.read(at, data_at).ok_or(MsiProblem::Unreachable)?;
+    config.write(at, data_at, (old & 0xFFFF_0000) | u32::from(data));
+    if control & MSI_PER_VECTOR_MASK != 0 {
+        let mask_at = if wide { cap + 0x10 } else { cap + 0x0C };
+        let mask = config.read(at, mask_at).ok_or(MsiProblem::Unreachable)?;
+        config.write(at, mask_at, mask & !1);
+    }
+    config.write(
+        at,
+        cap,
+        (header & 0xFFFF) | (u32::from(off | MSI_ENABLE) << 16),
+    );
+    Ok(cap)
+}
+
+/// MSI's message control bits.
+const MSI_ENABLE: u16 = 1 << 0;
+const MSI_MULTIPLE_ENABLE: u16 = 0b111 << 4;
+const MSI_64_BIT: u16 = 1 << 7;
+const MSI_PER_VECTOR_MASK: u16 = 1 << 8;
+
 /// A BAR's value, and what reads back after writing all ones to it; the
 /// value is put back before returning.
 fn probe(config: &impl Config, at: Bdf, offset: u16) -> Option<(u32, u32)> {
@@ -445,6 +567,96 @@ mod tests {
             r.insert((at, offset), stored);
             true
         }
+    }
+
+    /// A function with a capability list: power management at 0x40, MSI at
+    /// 0x50 (64-bit when `wide`, with per-vector masking), PCI Express at
+    /// 0x70.
+    fn with_capabilities(wide: bool) -> (Model, Bdf) {
+        let mut m = Model::default();
+        let at = bdf(0, 2, 0);
+        m.function(at, 0x10c9_8086, 0x0200_0000, 0);
+        let mut r = m.registers.borrow_mut();
+        r.insert((at, 0x04), 0x0010_0000);
+        r.insert((at, 0x34), 0x40);
+        r.insert((at, 0x40), 0x0003_5001);
+        let control: u32 = if wide { 0x0180 } else { 0x0100 } | (0b011 << 1);
+        r.insert((at, 0x50), (control << 16) | 0x7005);
+        r.insert((at, 0x5c), 0xffff_0000);
+        r.insert((at, 0x60), 0x1);
+        r.insert((at, 0x58), 0xabcd_0000);
+        r.insert((at, 0x70), 0x0002_0010);
+        drop(r);
+        (m, at)
+    }
+
+    #[test]
+    fn capabilities_are_found_along_the_list() {
+        let (m, at) = with_capabilities(true);
+        assert_eq!(capability(&m, at, MSI), Some(0x50));
+        assert_eq!(capability(&m, at, PCI_EXPRESS), Some(0x70));
+        assert_eq!(capability(&m, at, 0x11), None);
+        // Without the status bit there is no list.
+        m.registers.borrow_mut().insert((at, 0x04), 0);
+        assert_eq!(capability(&m, at, MSI), None);
+    }
+
+    #[test]
+    fn a_capability_list_that_loops_ends() {
+        let (m, at) = with_capabilities(true);
+        m.registers.borrow_mut().insert((at, 0x70), 0x0002_4010);
+        assert_eq!(capability(&m, at, 0x11), None);
+    }
+
+    #[test]
+    fn msi_is_written_disabled_then_enabled_with_one_vector() {
+        let (m, at) = with_capabilities(true);
+        let (address, data) = msi_message(0, 0x50);
+        assert_eq!(address, 0xFEE0_0000);
+        assert_eq!(enable_msi(&m, at, address, data), Ok(0x50));
+        let r = m.registers.borrow();
+        assert_eq!(r[&(at, 0x54)], 0xFEE0_0000);
+        assert_eq!(r[&(at, 0x58)], 0);
+        assert_eq!(r[&(at, 0x5c)], 0xffff_0050);
+        // The mask bit is clear, and the enable is the last write.
+        assert_eq!(r[&(at, 0x60)], 0);
+        let control = r[&(at, 0x50)] >> 16;
+        assert_eq!(control & 0x71, 1);
+        let writes = m.writes.borrow();
+        let first = writes.iter().position(|w| w.1 == 0x50).unwrap();
+        assert_eq!((writes[first].2 >> 16) & 1, 0);
+        assert_eq!(writes.last().unwrap().1, 0x50);
+    }
+
+    #[test]
+    fn a_32_bit_msi_keeps_its_data_after_the_address() {
+        let (m, at) = with_capabilities(false);
+        enable_msi(&m, at, 0xFEE0_1000, 0x51).unwrap();
+        let r = m.registers.borrow();
+        assert_eq!(r[&(at, 0x54)], 0xFEE0_1000);
+        assert_eq!(r[&(at, 0x58)], 0xabcd_0051);
+        assert_eq!(msi_message(1, 0x51).0, 0xFEE0_1000);
+    }
+
+    #[test]
+    fn no_msi_capability_is_said() {
+        let (m, at) = with_capabilities(true);
+        m.registers.borrow_mut().insert((at, 0x40), 0x0003_0001);
+        assert_eq!(
+            enable_msi(&m, at, 0xFEE0_0000, 0x50),
+            Err(MsiProblem::NoCapability)
+        );
+    }
+
+    #[test]
+    fn a_driver_gets_memory_bus_mastering_and_no_legacy_line() {
+        let (m, at) = with_capabilities(true);
+        m.registers.borrow_mut().insert((at, 0x04), 0xF810_0000);
+        assert!(enable_driver(&m, at));
+        let command = m.registers.borrow()[&(at, 0x04)];
+        assert_eq!(command & 0xFFFF, MEMORY_SPACE | BUS_MASTER | INTX_DISABLE);
+        // The status bits stay.
+        assert_eq!(command >> 16, 0xF810);
     }
 
     /// A host bridge, a multi-function device with an I/O and a 32-bit BAR,
