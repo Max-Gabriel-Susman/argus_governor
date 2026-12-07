@@ -1,0 +1,140 @@
+{
+  "name": "Governor",
+  "tagType": "Folder",
+  "tags": [
+    {
+      "name": "Held",
+      "tagType": "Folder",
+      "tags": [
+        {
+          "name": "setpoint_w",
+          "tagType": "AtomicTag",
+          "valueSource": "memory",
+          "dataType": "Int4",
+          "value": 0,
+          "documentation": "The real power setpoint Ignition holds, in W. Only governor.steps writes it."
+        },
+        {
+          "name": "setpoint_var",
+          "tagType": "AtomicTag",
+          "valueSource": "memory",
+          "dataType": "Int4",
+          "value": 0,
+          "documentation": "The reactive power setpoint Ignition holds, in var. Only governor.steps writes it."
+        },
+        {
+          "name": "changes",
+          "tagType": "AtomicTag",
+          "valueSource": "memory",
+          "dataType": "Int8",
+          "value": 0,
+          "documentation": "Counts every change to the held setpoints, so the lease timer sends a fresh lease at once."
+        }
+      ]
+    },
+    {
+      "name": "Site",
+      "tagType": "Folder",
+      "tags": [
+        {
+          "name": "online",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Node Info/Online",
+          "dataType": "Boolean",
+          "documentation": "Whether MQTT Engine has the site online."
+        },
+        {
+          "name": "soc_permille",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Telemetry/soc_permille",
+          "dataType": "Int4",
+          "documentation": "State of charge in tenths of a percent. The alarms' setpoints are placeholders, to set to the battery's real window.",
+          "alarms": [
+            {
+              "name": "State of charge low",
+              "mode": "BelowValue",
+              "setpointA": 100.0,
+              "priority": "Medium",
+              "label": "State of charge under 10 %"
+            },
+            {
+              "name": "State of charge high",
+              "mode": "AboveValue",
+              "setpointA": 900.0,
+              "priority": "Medium",
+              "label": "State of charge over 90 %"
+            }
+          ]
+        },
+        {
+          "name": "output_w",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Telemetry/output_w",
+          "dataType": "Int4",
+          "documentation": "Real power output, W."
+        },
+        {
+          "name": "output_var",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Telemetry/output_var",
+          "dataType": "Int4",
+          "documentation": "Reactive power output, var."
+        },
+        {
+          "name": "lease_w",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Telemetry/lease_w",
+          "dataType": "Int4",
+          "documentation": "The leased real setpoint, W; null without a valid lease."
+        },
+        {
+          "name": "lease_var",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Telemetry/lease_var",
+          "dataType": "Int4",
+          "documentation": "The leased reactive setpoint, var; null without a valid lease."
+        },
+        {
+          "name": "lease_state",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Site Health/lease_state",
+          "dataType": "Int4",
+          "documentation": "The site's word on its lease: 0 never held since it started, 1 valid, 2 lapsed.",
+          "alarms": [
+            {
+              "name": "Lease lapsed",
+              "mode": "Equality",
+              "setpointA": 2.0,
+              "priority": "High",
+              "label": "The site's lease lapsed, so its output ramps to 0 W and 0 var"
+            }
+          ]
+        },
+        {
+          "name": "plc_state",
+          "tagType": "AtomicTag",
+          "valueSource": "reference",
+          "sourceTagPath": "[MQTT Engine]Edge Nodes/bench/bench-1/Site Health/plc_state",
+          "dataType": "Int4",
+          "documentation": "The PLC's trip as the site last read it: 0 TRIPPED, 1 STARTING, 2 RUNNING, 3 STOPPING; null when unknown.",
+          "alarms": [
+            {
+              "name": "PLC tripped",
+              "mode": "Equality",
+              "setpointA": 0.0,
+              "priority": "Critical",
+              "label": "The PLC's trip is latched: reset it on site"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

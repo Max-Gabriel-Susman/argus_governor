@@ -30,7 +30,8 @@
 #      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
 #      made-up definitions, since SunSpec's own aren't in the repository,
 #      and the tests of Ignition's scripts (scada/scripts), the stepping
-#      rules against step-cases.txt among them, with the same Python;
+#      rules against step-cases.txt among them, and of the project export
+#      (scada/export), with the same Python;
 #      the PLC's trip (scripts/plc-check.sh): the editor project in
 #      plc/governor_plc checked and compiled with STruC++ the way OpenPLC
 #      Editor 4.4.0 does, with the pinned compiler fetched once into
@@ -200,6 +201,9 @@ step "Ignition's scripts"
 # Python 3, so their copy of the stepping rules can't drift from
 # step-cases.txt unnoticed. They need nothing beyond the standard library.
 .venv/bin/python -I -m unittest discover -s scada/scripts
+# The project export, written by hand, against those scripts and the
+# metric table: the tags the view binds, the buttons and the alarms.
+.venv/bin/python -I -m unittest discover -s scada/export
 
 step "The PLC's trip"
 # The compiled program on a stepped clock, the bench check's tests against

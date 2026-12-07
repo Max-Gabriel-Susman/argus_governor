@@ -78,17 +78,20 @@ cargo run -p governor_gateway -- --certs ~/governor-certs --primary-host ignitio
 
 Once it's born, MQTT Engine shows its metrics under `[MQTT Engine]Edge Nodes/bench/bench-1`: the `Site/` metrics from the NBIRTH, the `Lease/` metrics Ignition writes, and the `Telemetry/` metrics from each NDATA.
 
-### 6. The held setpoints
+### 6. The tags
 
-In the Designer, in the `default` tag provider, make three memory tags:
+`scada/export/tags.json` is a tag export for the `default` provider, written by hand, not exported from a gateway. In the Designer's Tag Browser, with the `default` provider selected, use the import button, pick JSON, and import the file at the top of the provider. Do it after step 5, once the site is born, so the reference tags find their sources. It makes two folders:
 
-| Tag | Type | Starting value |
-| --- | --- | --- |
-| `Governor/Held/setpoint_w` | Integer | 0 |
-| `Governor/Held/setpoint_var` | Integer | 0 |
-| `Governor/Held/changes` | Long | 0 |
+- `Governor/Held`, three memory tags: the setpoints Ignition holds, as the stand-in host holds its own.
 
-They're the setpoints Ignition holds, as the stand-in host holds its own. `changes` counts every change to them, which tells the lease timer to send a fresh lease at once. Only the step handler should write them.
+  | Tag | Type | Starting value |
+  | --- | --- | --- |
+  | `Governor/Held/setpoint_w` | Integer (Int4) | 0 |
+  | `Governor/Held/setpoint_var` | Integer (Int4) | 0 |
+  | `Governor/Held/changes` | Long (Int8) | 0 |
+
+  `changes` counts every change to them, which tells the lease timer to send a fresh lease at once. Only the step handler should write them.
+- `Governor/Site`, reference tags to the site's MQTT Engine tags under `[MQTT Engine]Edge Nodes/bench/bench-1`: `online` (`Node Info/Online`), `soc_permille`, `output_w`, `output_var`, `lease_w` and `lease_var` from `Telemetry/`, and `lease_state` and `plc_state` from `Site Health/`. The view binds to these and the alarms sit on them, so neither depends on how MQTT Engine keeps its own tags.
 
 ### 7. The scripts
 
@@ -115,12 +118,22 @@ Then the gateway events:
 
 ### 8. The Perspective view
 
-One view for the site:
+`scada/export/perspective/views/Governor/Site` is the view, written by hand: `view.json` and its `resource.json`. Make a Perspective project named `governor` if there isn't one, then copy the view into it, from `scada/` on the workstation:
 
-- State of charge: `Telemetry/soc_permille`, shown as a percentage (divide by 10).
-- Real and reactive output: `Telemetry/output_w` and `Telemetry/output_var`.
-- The lease: `Telemetry/lease_w` and `Telemetry/lease_var`, which are null when the site holds no valid lease, so the view shows "no lease" for a null and the leased setpoints otherwise. Beside it, the held setpoints, `Governor/Held/setpoint_w` and `setpoint_var`.
-- The four step buttons, each with an action script that calls the step handler and shows its answer:
+```
+docker compose cp export/perspective/views/Governor \
+  ignition:/usr/local/bin/ignition/data/projects/governor/com.inductiveautomation.perspective/views/
+```
+
+and in the Designer, **File > Update Project**, so the view `Governor/Site` shows under Views. It shows, from the `Governor/Site` and `Governor/Held` tags:
+
+- Whether the site is online.
+- State of charge: `soc_permille` as a percentage (divided by 10), or "unknown".
+- Real and reactive output.
+- The lease state, from the site's own word: never held, valid or lapsed.
+- The leased setpoints, or "no lease" when `lease_w` is null; beside them, the held setpoints.
+- The PLC's trip: TRIPPED, STARTING, RUNNING or STOPPING, or "unknown" when `plc_state` is null.
+- The four step buttons, each with an action script that calls the step handler and shows its answer under the buttons:
 
   ```python
   def runAction(self, event):
@@ -129,11 +142,13 @@ One view for the site:
 
   with `real-down`, `reactive-up` and `reactive-down` on the other three. The answer reads like the stand-in host's command port: `held 3500 W, 1500 var`, or `refused: real power is at its limit, 5000 W; held 5000 W, 0 var`. One answer is Ignition's own: if writing the held setpoints fails, it answers `failed: the held setpoints weren't all written; check them`, since some of the three tags may have changed. Held setpoints left outside the rating that way send no lease, and the last one runs out.
 
-Alarms, on the MQTT Engine tags:
+Alarms, on the `Governor/Site` tags, from the same import:
 
-- State of charge: low below 100 permille, high above 900. Placeholders, to set to the battery's real window.
-- A lapsed lease: `Telemetry/lease_w` null while the site is online, for longer than one lease duration.
-- The PLC's trip: later, once the trip is wired (`docs/register-map.md`).
+- State of charge: low below 100 permille, high above 900, medium priority. Placeholders, to set to the battery's real window.
+- The lease: `lease_state` equal to 2, lapsed, high priority. That's the site's own word on its lease, so the alarm doesn't have to guess a lapse from a null `lease_w` and a timer.
+- The PLC's trip: `plc_state` equal to 0, TRIPPED, critical priority. It clears when the trip is reset on site and the site's next report shows it. A null `plc_state` (the gateway run without `--plc`, or no reading in the last 500 ms) raises nothing: the view shows it as unknown.
+
+`scada/export/test_export.py` checks the files against the rest of the repository on every push (`scripts/ci.sh`): every tag the view binds is in the tag export, every reference tag points at the site's node and a metric in [the metric table](sparkplug.md), the held setpoints are the tags the scripts write, with their types, the buttons send the four step commands, and the alarms are the three above. Whether Ignition takes the files is for the first bring-up.
 
 ## The step commands
 
@@ -157,12 +172,14 @@ These are the points the files depend on that couldn't be checked without Igniti
 - The order of the adapter's tags. An NDATA updates its three `Input/` tags, and the tag change script on `Input/sequence` reads the other two. If MQTT Engine can fire it before it has updated `Input/command` and `Input/run_nonce`, a step could go out with the previous command. Watch the step handler's log (`governor.steps`) against the adapter's output on the first run.
 - The adapter's birth and the step just after it. `on_input_birth` reads `Input/sequence` after the NBIRTH has arrived, so an NDATA that came straight after it may already have changed the tag. Tags can't tell the two apart, so this can't be closed from a tag change script. Within a run the sequence only rises, so the worst it does is skip the steps in that gap as already taken; it never takes one twice. If the logs show steps skipped right after a birth, that's why.
 - How MQTT Engine shows a birth and a death, and the bdSeq of each, as tags. The step handler needs both, with the bdSeq, for the check above.
+- The export's format. `tags.json` follows Ignition's JSON tag export (`tagType`, `valueSource`, `dataType` as `Int4`, `Int8` and `Boolean`, `sourceTagPath`, and alarms with `mode` as `BelowValue`, `AboveValue` and `Equality`), and `view.json` and `resource.json` follow Perspective's resource files, as the plan read the 8.3 documentation; none of it came from a running gateway. If the import refuses a key, or the view doesn't show after the copy, fix the file, then export the working version from the gateway and replace it, so the repository holds what Ignition wrote.
+- A reference tag to an MQTT Engine tag whose metric is null. The site sends `lease_w`, `lease_var` and `plc_state` as null when it has no lease or no PLC reading; the view and the alarms assume the reference tag reads null too, with good quality. If it reads bad quality instead, the view shows the last value or an error, and the trip alarm may hold its last state.
+- The copied view's ownership. `docker compose cp` may leave the files owned by root in the container; if the Designer can't save the view after editing it, change their owner to the user the gateway runs as.
 - The image tags in `compose.yaml` (`inductiveautomation/ignition:8.3.0` and `eclipse-mosquitto:2.0.18`), and the environment variables, which follow Ignition 8.3's Docker documentation as the plan read it.
 
 ## Not done yet
 
 - `Telemetry/Ack`. Ignition doesn't acknowledge the site's telemetry, so the gateway keeps every record in its store and, once that's full, refuses new ones and counts them as dropped. The stand-in host acknowledges the highest sequence it has stored in order, once a second. Doing the same from Ignition depends on how MQTT Engine hands over the records the site sends with `is_historical`, its replays and an outage's backlog (to the historian, or as tag changes), which needs checking on the bench first. When it does acknowledge, it writes `Telemetry/ack_stream` in the same NCMD as `Telemetry/Ack`, with the stream from the site's latest NBIRTH: the site refuses an acknowledgment without it, and deletes nothing for one that names another stream.
-- An export of the Ignition project (the tags, the view and the alarms). It comes after the Designer work, from the running gateway.
 
 ## What it isn't
 

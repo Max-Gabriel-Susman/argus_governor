@@ -1,0 +1,384 @@
+{
+  "custom": {
+    "soc_permille": null,
+    "output_w": null,
+    "output_var": null,
+    "lease_w": null,
+    "lease_var": null,
+    "lease_state": null,
+    "plc_state": null,
+    "online": null,
+    "held_w": null,
+    "held_var": null,
+    "reply": ""
+  },
+  "params": {},
+  "propConfig": {
+    "custom.soc_permille": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/soc_permille"
+        }
+      }
+    },
+    "custom.output_w": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/output_w"
+        }
+      }
+    },
+    "custom.output_var": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/output_var"
+        }
+      }
+    },
+    "custom.lease_w": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/lease_w"
+        }
+      }
+    },
+    "custom.lease_var": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/lease_var"
+        }
+      }
+    },
+    "custom.lease_state": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/lease_state"
+        }
+      }
+    },
+    "custom.plc_state": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/plc_state"
+        }
+      }
+    },
+    "custom.online": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Site/online"
+        }
+      }
+    },
+    "custom.held_w": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Held/setpoint_w"
+        }
+      }
+    },
+    "custom.held_var": {
+      "binding": {
+        "type": "tag",
+        "config": {
+          "mode": "direct",
+          "tagPath": "[default]Governor/Held/setpoint_var"
+        }
+      }
+    }
+  },
+  "props": {
+    "defaultSize": {
+      "width": 480,
+      "height": 420
+    }
+  },
+  "root": {
+    "type": "ia.container.flex",
+    "meta": {
+      "name": "root"
+    },
+    "props": {
+      "direction": "column",
+      "style": {
+        "gap": "8px",
+        "padding": "12px"
+      }
+    },
+    "children": [
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Title"
+        },
+        "props": {
+          "text": "bench-1 (simulated battery)"
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Online"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "if({view.custom.online}, \"online\", \"offline\")"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "StateOfCharge"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "if(isNull({view.custom.soc_permille}), \"state of charge: unknown\", \"state of charge: \" + numberFormat({view.custom.soc_permille} / 10.0, \"0.0\") + \" %\")"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Output"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "\"output: \" + {view.custom.output_w} + \" W, \" + {view.custom.output_var} + \" var\""
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "LeaseState"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "\"lease: \" + case({view.custom.lease_state}, 0, \"never held\", 1, \"valid\", 2, \"lapsed\", \"unknown\")"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Lease"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "if(isNull({view.custom.lease_w}), \"no lease\", \"leased \" + {view.custom.lease_w} + \" W, \" + {view.custom.lease_var} + \" var\")"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Held"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "\"held \" + {view.custom.held_w} + \" W, \" + {view.custom.held_var} + \" var\""
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Plc"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "expr",
+              "config": {
+                "expression": "\"PLC: \" + case({view.custom.plc_state}, 0, \"TRIPPED\", 1, \"STARTING\", 2, \"RUNNING\", 3, \"STOPPING\", \"unknown\")"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.container.flex",
+        "meta": {
+          "name": "Steps"
+        },
+        "props": {
+          "direction": "row",
+          "style": {
+            "gap": "8px"
+          }
+        },
+        "children": [
+          {
+            "type": "ia.input.button",
+            "meta": {
+              "name": "RealUp"
+            },
+            "props": {
+              "text": "Real up"
+            },
+            "events": {
+              "component": {
+                "onActionPerformed": {
+                  "type": "script",
+                  "scope": "G",
+                  "config": {
+                    "script": "\tself.view.custom.reply = governor.steps.on_button(\"real-up\")"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "ia.input.button",
+            "meta": {
+              "name": "RealDown"
+            },
+            "props": {
+              "text": "Real down"
+            },
+            "events": {
+              "component": {
+                "onActionPerformed": {
+                  "type": "script",
+                  "scope": "G",
+                  "config": {
+                    "script": "\tself.view.custom.reply = governor.steps.on_button(\"real-down\")"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "ia.input.button",
+            "meta": {
+              "name": "ReactiveUp"
+            },
+            "props": {
+              "text": "Reactive up"
+            },
+            "events": {
+              "component": {
+                "onActionPerformed": {
+                  "type": "script",
+                  "scope": "G",
+                  "config": {
+                    "script": "\tself.view.custom.reply = governor.steps.on_button(\"reactive-up\")"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "ia.input.button",
+            "meta": {
+              "name": "ReactiveDown"
+            },
+            "props": {
+              "text": "Reactive down"
+            },
+            "events": {
+              "component": {
+                "onActionPerformed": {
+                  "type": "script",
+                  "scope": "G",
+                  "config": {
+                    "script": "\tself.view.custom.reply = governor.steps.on_button(\"reactive-down\")"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "type": "ia.display.label",
+        "meta": {
+          "name": "Reply"
+        },
+        "props": {
+          "text": ""
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "property",
+              "config": {
+                "path": "view.custom.reply"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}
