@@ -15,6 +15,9 @@
 #      0 for success, non-zero for anything else (table at the end).
 #
 # Firmware paths can be overridden: OVMF_CODE=... OVMF_VARS=... cargo run
+# QEMU_CPU_FLAGS adds features to the CPU model, never another model: for
+# example QEMU_CPU_FLAGS=+invtsc gives KVM runs the invariant TSC, so the
+# kernel's TSC clock and TSC-deadline wake-ups can be checked there.
 # A run still going after QEMU_TIMEOUT seconds (default 60) is stopped.
 # QEMU_TIMEOUT=0 waits forever, for poking around the firmware by hand.
 
@@ -80,6 +83,16 @@ else
         echo "  Fix: enable VT-x (Intel) or SVM (AMD) in the PC's firmware setup." >&2
         echo "  'sudo apt install cpu-checker && kvm-ok' reports what is missing." >&2
     fi
+fi
+if [[ -n "${QEMU_CPU_FLAGS:-}" ]]; then
+    # Only +feature and -feature words, so this can't name another model
+    # (host or max) or slip in another option.
+    if ! [[ "$QEMU_CPU_FLAGS" =~ ^[+-][a-z0-9_.-]+(,[+-][a-z0-9_.-]+)*$ ]]; then
+        echo "qemu-run: QEMU_CPU_FLAGS takes +feature or -feature words separated by commas, not: $QEMU_CPU_FLAGS" >&2
+        exit 2
+    fi
+    cpu+=",$QEMU_CPU_FLAGS"
+    echo "qemu-run: CPU model $cpu" >&2
 fi
 if [[ "$accel" == tcg ]]; then
     # TCG can't emulate a few of the model's features and drops them either
