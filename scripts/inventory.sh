@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Prints the hardware inventory from a serial console log: the lines from
-# "inventory:" up to "Hello from an Embassy task", without the carriage
-# returns and terminal escape sequences that the firmware's console adds.
+# "inventory:" up to the loader's "Handing over to the kernel", or, in logs
+# from before the kernel split, "Hello from an Embassy task", without the
+# carriage returns and terminal escape sequences that the firmware's console
+# adds.
 #
 #     scripts/inventory.sh console.log
 #
@@ -24,7 +26,7 @@ LC_ALL=C sed -E \
     -e 's/\r//g' "$1" |
     awk '
         /^inventory:$/ { on = 1 }
-        on && /^Hello from an Embassy task/ { exit }
+        on && /^(Handing over to the kernel|Hello from an Embassy task)/ { exit }
         on { print; found = 1 }
         END {
             if (!found) {

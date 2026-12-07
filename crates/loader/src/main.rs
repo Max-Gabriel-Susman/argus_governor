@@ -2,27 +2,27 @@
 //!
 //! Milestone 1: greet through the firmware, once on the UEFI console (ConOut)
 //! and once on the serial port (the Serial I/O protocol).
-//! Milestone 2: exit boot services, greet again by driving the COM1 UART
-//! directly, and end the QEMU run through isa-debug-exit.
-//! Milestone 3: hand COM1 to an Embassy task on a raw executor, which greets
-//! once more before the run ends.
+//! Milestone 2: exit boot services and greet again by driving the COM1 UART
+//! directly.
 //! Before milestone 5: right after ExitBootServices, load our own GDT, TSS
 //! and IDT, so a fault prints its vector, error code, RIP and CR2 on COM1;
 //! then page tables and a stack of our own, built from the memory map. The
 //! kernel rides inside the loader's image, and the loader copies it into
 //! loader-code pages and relocates it before ExitBootServices.
-//! Hardware inventory: before the Embassy task, print what CPUID, the memory
-//! map, the ACPI tables, the legacy COM ports and a PCI scan say about the
-//! machine, to compare QEMU with the box.
+//! Hardware inventory: print what CPUID, the memory map, the ACPI tables,
+//! the legacy COM ports and a PCI scan say about the machine, to compare
+//! QEMU with the box.
+//! Then hand over to the kernel, which runs the Embassy executor (milestone
+//! 3's task moved there) and ends the run.
 //!
-//! With the `qemu` feature, as in `cargo run`, the run ends through QEMU's
-//! isa-debug-exit device. Without it, as on the real box, the loader halts.
+//! With the `qemu` feature, as in `cargo run`, a fault drill can be asked
+//! for through fw_cfg, and a fault ends the run through QEMU's isa-debug-exit
+//! device. Without it, as on the real box, a fault halts.
 
 #![no_std]
 #![no_main]
 
 mod boot_info;
-mod executor;
 mod firmware_serial;
 mod halt;
 mod kernel;
@@ -33,7 +33,6 @@ mod qemu;
 
 use core::arch::asm;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
@@ -262,15 +261,7 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
     // device yet.
     let _ = unsafe { inventory::report(&mut SerialWriter(&mut com1), &info, &physical) };
 
-    // 7. An Embassy task. COM1 moves into it, and the executor runs until the
-    //    task says it has printed. unwrap() fails only if the task's pool,
-    //    one slot by default, is already taken.
-    executor::run(
-        move |spawner| spawner.spawn(hello(com1).unwrap()),
-        || HELLO_DONE.load(Ordering::Acquire),
-    );
-
-    // 8. Hand over to the kernel (step 4.3), on this stack and these page
+    // 7. Hand over to the kernel (step 4.3), on this stack and these page
     //    tables, with what it needs to know in a Handoff. The kernel copies
     //    the Handoff before anything else, so it can live in this frame,
     //    which nothing returns to.
@@ -288,8 +279,6 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
         page_tables: tables.0,
         nx: tables.1.into(),
     };
-    // SAFETY: the task that had COM1 has finished, and nothing else uses it.
-    let mut com1 = Uart16550::new(unsafe { PortIo::new(COM1_BASE) }, BAUD_115200);
     let _ = writeln!(
         SerialWriter(&mut com1),
         "Handing over to the kernel at {:#x}",
@@ -300,13 +289,4 @@ extern "sysv64" fn on_our_stack(state: usize) -> ! {
     // to a Handoff in the System V convention and never returns.
     let enter: extern "sysv64" fn(*const Handoff) -> ! = unsafe { core::mem::transmute(kernel.2) };
     enter(&handoff)
-}
-
-/// Set by `hello` once it has printed.
-static HELLO_DONE: AtomicBool = AtomicBool::new(false);
-
-#[embassy_executor::task]
-async fn hello(mut com1: Uart16550<PortIo>) {
-    let _ = writeln!(SerialWriter(&mut com1), "Hello from an Embassy task");
-    HELLO_DONE.store(true, Ordering::Release);
 }

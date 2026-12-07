@@ -250,7 +250,23 @@ if [[ "$stray" == true ]]; then
 fi
 
 step "QEMU image under TCG"
-cargo xtask run --tcg
+# The run reports success only from the kernel, after its Embassy task. The
+# kernel's pointers in data (vtables, string slices, the panic locations)
+# only work if the loader applied its relocations, so a count of none means
+# the check proves nothing.
+log="$target/qemu-boot.log"
+if ! cargo xtask run --tcg >"$log" 2>&1; then
+    cat "$log"
+    echo "ci: the QEMU image didn't report success" >&2
+    exit 1
+fi
+tr -d '\r' <"$log" | grep -E "^(The kernel is loaded|Handing over|Hello from)" || true
+if ! grep -Eq "^The kernel is loaded: .*, [1-9][0-9]* relocations applied" <(tr -d '\r' <"$log") ||
+    ! grep -q "^Hello from an Embassy task" <(tr -d '\r' <"$log"); then
+    cat "$log"
+    echo "ci: the kernel wasn't relocated, or its Embassy task didn't run" >&2
+    exit 1
+fi
 
 step "Fault drills under TCG"
 # The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault

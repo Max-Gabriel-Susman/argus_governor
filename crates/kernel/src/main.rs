@@ -4,7 +4,8 @@
 //! pages and relocates it before ExitBootServices (step 4.2), then jumps to
 //! [`_start`] with a [`Handoff`] (step 4.3), on the loader's stack and page
 //! tables. The kernel loads its own GDT, TSS and IDT, so it no longer needs
-//! anything from the loader's image, and reports what it was handed.
+//! anything from the loader's image, reports what it was handed, and runs
+//! the Embassy executor with its task (step 4.4).
 //!
 //! With the `qemu` feature the run ends through isa-debug-exit; without it,
 //! as on the real box, the kernel halts.
@@ -12,12 +13,14 @@
 #![no_std]
 #![no_main]
 
+mod executor;
 mod halt;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use governor_platform::frames::Kept;
 use governor_platform::serial::SerialWriter;
@@ -79,7 +82,24 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         fault.raise();
     }
 
+    // An Embassy task. COM1 moves into it, and the executor runs until the
+    // task says it has printed. unwrap() fails only if the task's pool, one
+    // slot by default, is already taken.
+    executor::run(
+        move |spawner| spawner.spawn(hello(com1).unwrap()),
+        || HELLO_DONE.load(Ordering::Acquire),
+    );
+
     finish()
+}
+
+/// Set by `hello` once it has printed.
+static HELLO_DONE: AtomicBool = AtomicBool::new(false);
+
+#[embassy_executor::task]
+async fn hello(mut com1: Uart16550<PortIo>) {
+    let _ = writeln!(SerialWriter(&mut com1), "Hello from an Embassy task");
+    HELLO_DONE.store(true, Ordering::Release);
 }
 
 /// Ends a successful run under QEMU: the success code goes to isa-debug-exit,

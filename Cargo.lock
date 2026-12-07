@@ -378,18 +378,18 @@ dependencies = [
 name = "governor_kernel"
 version = "0.1.0"
 dependencies = [
+ "embassy-executor",
  "governor_platform",
  "governor_proto",
+ "static_cell",
 ]
 
 [[package]]
 name = "governor_loader"
 version = "0.1.0"
 dependencies = [
- "embassy-executor",
  "governor_platform",
  "governor_proto",
- "static_cell",
  "uefi",
 ]
 
