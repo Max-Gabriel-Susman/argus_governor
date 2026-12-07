@@ -221,18 +221,23 @@ fn com1_interrupt(_frame: &Frame) {
 /// Set by `hello` once it has printed.
 static HELLO_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Says hello once a 100 ms timer has run out, with how long it took by the
-/// kernel's clock and how often the CPU halted meanwhile: the timer's
-/// interrupt is the only thing that can wake it while the task waits.
+/// Says hello once four 25 ms timers have run out one after another, with
+/// how long they took by the kernel's clock and how often the CPU halted
+/// meanwhile: the timer's interrupt is the only thing that can wake it while
+/// the task waits, so it halts at least once a timer. More than one timer
+/// shows each interrupt was ended: without the end of interrupt, the local
+/// APIC holds back the next one and the task never finishes.
 #[embassy_executor::task]
 async fn hello(mut com1: Uart16550<PortIo>) {
     let halts = executor::halts();
     let start = Instant::now();
-    Timer::after_millis(100).await;
+    for _ in 0..4 {
+        Timer::after_millis(25).await;
+    }
     let took = start.elapsed().as_micros();
     let _ = writeln!(
         SerialWriter(&mut com1),
-        "Hello from an Embassy task, after a 100 ms timer that took {took} us by the kernel's clock, with the CPU halted {} while it waited",
+        "Hello from an Embassy task, after four 25 ms timers that took {took} us by the kernel's clock, with the CPU halted {} while it waited",
         Times(executor::halts() - halts),
     );
     HELLO_DONE.store(true, Ordering::Release);

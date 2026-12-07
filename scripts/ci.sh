@@ -52,8 +52,8 @@
 #      guard can't see Cargo config files; this check doesn't need to;
 #   8. both images booted under TCG, which checks every instruction executed
 #      against the Goldmont model: the QEMU image must report success, with
-#      its Embassy task's 100 ms timer run out on the HPET clock and woken by
-#      the APIC timer, once more on the TSC clock, and refuse an unknown time
+#      its Embassy task's four 25 ms timers run out on the HPET clock and
+#      woken by the APIC timer, once more on the TSC clock, and refuse an unknown time
 #      option, and find COM3 and COM4 where QEMU's DSDT puts them, and
 #      boot over PXE from QEMU's TFTP server (cargo xtask netboot); the
 #      hardware image must reach its Embassy task and halt; the QEMU
@@ -279,13 +279,15 @@ check_timer() { # <log> <what the Time line must say>
         echo "ci: the time base isn't what it should be: $2" >&2
         exit 1
     fi
-    # The task's 100 ms timer: at least 100 ms by the kernel's clock and
-    # well under a second, with the CPU halted at least once while it
-    # waited, so the APIC timer's interrupt is what woke it.
-    took="$(tr -d '\r' <"$1" | sed -nE "s/^Hello from an Embassy task, after a 100 ms timer that took ([0-9]+) us by the kernel's clock, with the CPU halted (once|[1-9][0-9]* times) while it waited$/\1/p")"
+    # The task's four 25 ms timers, one after another: at least 100 ms by
+    # the kernel's clock and well under a second, with the CPU halted at
+    # least once a timer, so the APIC timer's interrupt is what woke it, each
+    # time. A missing end of interrupt holds back every timer after the
+    # first, and the boot times out.
+    took="$(tr -d '\r' <"$1" | sed -nE "s/^Hello from an Embassy task, after four 25 ms timers that took ([0-9]+) us by the kernel's clock, with the CPU halted ([4-9]|[1-9][0-9]+) times while it waited$/\1/p")"
     if [[ -z "$took" ]] || ((took < 100000 || took >= 1000000)); then
         cat "$1"
-        echo "ci: the task's 100 ms timer took ${took:-no} microseconds, or the CPU never halted" >&2
+        echo "ci: the task's four 25 ms timers took ${took:-no} microseconds, or the CPU halted fewer than four times" >&2
         exit 1
     fi
 }
@@ -356,7 +358,7 @@ fi
 for expect in \
     "NBP file downloaded successfully." \
     'BdsDxe: starting Boot0001 "UEFI PXEv4 (MAC:525400123456)"' \
-    "Hello from an Embassy task, after a 100 ms timer"; do
+    "Hello from an Embassy task, after four 25 ms timers"; do
     if ! sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' "$log" | grep -Fq "$expect"; then
         cat "$log"
         echo "ci: the netboot log has no line with: $expect" >&2

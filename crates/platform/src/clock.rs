@@ -40,6 +40,33 @@ pub fn scale_up(count: u64, from_hz: u64, to_hz: u64) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
+/// The TSC value at which to arm a TSC-deadline timer for `at`
+/// microseconds, on a TSC running at `clock_hz`: rounded up, so it never
+/// fires early. `u64::MAX` (nothing waiting) gives 0, which disarms the
+/// timer; a deadline already passed gives 1, which fires at once.
+pub fn deadline(at: u64, clock_hz: u64) -> u64 {
+    if at == u64::MAX {
+        0
+    } else {
+        scale_up(at, TICK_HZ, clock_hz).max(1)
+    }
+}
+
+/// The initial count for a one-shot APIC timer counting at `apic_hz` to
+/// reach `at` microseconds from `now`: rounded up, so it never fires early.
+/// `u64::MAX` (nothing waiting) gives 0, which stops the timer; a deadline
+/// already passed gives 1, the shortest count. A count runs out at most
+/// `u32::MAX` ticks on (about four seconds at 1 GHz); past that the timer
+/// fires early, finds nothing due, and is armed again.
+pub fn one_shot_count(at: u64, now: u64, apic_hz: u64) -> u32 {
+    if at == u64::MAX {
+        0
+    } else {
+        let ticks = scale_up(at.saturating_sub(now), TICK_HZ, apic_hz);
+        u32::try_from(ticks).unwrap_or(u32::MAX).max(1)
+    }
+}
+
 /// The frequency of a counter that advanced `counted` while a reference at
 /// `reference_hz` advanced `reference`, to the nearest hertz.
 pub fn frequency(counted: u64, reference: u64, reference_hz: u64) -> Option<u64> {
@@ -596,6 +623,8 @@ mod tests {
             Some(1_593_600_000)
         );
         assert_eq!(frequency(1, 0, 100), None);
+        assert_eq!(frequency(2, 3, 1), Some(1), "to the nearest hertz");
+        assert_eq!(frequency(1, 3, 1), Some(0), "to the nearest hertz");
         assert_eq!(ppm(1_000_001_000, 1_000_000_000), 1);
         assert_eq!(ppm(999_000_000, 1_000_000_000), -1000);
         assert_eq!(format!("{}", Mhz(19_200_000)), "19.200 MHz");
@@ -609,6 +638,29 @@ mod tests {
         assert_eq!(scale_up(1, 3, 1), 1);
         assert_eq!(scale(u64::MAX, 1, 2), u64::MAX, "saturates");
         assert_eq!(scale_up(u64::MAX, 1, 2), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn arming() {
+        // The box's TSC: 1,593.6 ticks a microsecond, rounded up.
+        assert_eq!(deadline(1, 1_593_600_000), 1594);
+        assert_eq!(deadline(100_000, 1_593_600_000), 159_360_000);
+        assert_eq!(deadline(u64::MAX, 1_593_600_000), 0, "disarms");
+        assert_eq!(deadline(0, 1_593_600_000), 1, "a passed deadline fires");
+        assert_eq!(one_shot_count(1_100, 1_000, 996_000_000), 99_600);
+        assert_eq!(one_shot_count(1, 0, 1_500_000), 2, "1.5 ticks, rounded up");
+        assert_eq!(one_shot_count(u64::MAX, 0, 996_000_000), 0, "stops");
+        assert_eq!(
+            one_shot_count(5, 9, 996_000_000),
+            1,
+            "a passed deadline fires"
+        );
+        assert_eq!(one_shot_count(9, 9, 996_000_000), 1, "a due deadline fires");
+        assert_eq!(
+            one_shot_count(10_000_000, 0, 996_000_000),
+            u32::MAX,
+            "ten seconds on, the longest count, and armed again"
+        );
     }
 
     proptest! {
@@ -629,6 +681,31 @@ mod tests {
             // fire, find nothing due, and be armed again for the same tick.
             if up < u64::MAX {
                 prop_assert!(scale(up, to, from) >= a);
+            }
+        }
+
+        #[test]
+        fn timers_never_fire_early(
+            at in 0u64..u64::MAX, now in any::<u64>(), wait in 0u64..10_000_000,
+            hz in 1_000_000u64..=10_000_000_000,
+        ) {
+            // A TSC deadline, read back as microseconds, is at or after the
+            // deadline, and never 0, which would disarm a waiting timer.
+            let tsc = deadline(at, hz);
+            prop_assert!(tsc >= 1);
+            if tsc < u64::MAX {
+                prop_assert!(scale(tsc, hz, TICK_HZ) >= at);
+            }
+            // A one-shot count never stops a waiting timer, and unless it is
+            // clamped it covers the whole wait.
+            // Waits of up to ten seconds, where rounding matters, as well as
+            // any deadline at all.
+            for (at, now) in [(at, now), (now.saturating_add(wait).min(u64::MAX - 1), now)] {
+                let count = one_shot_count(at, now, hz);
+                prop_assert!(count >= 1);
+                if count < u32::MAX {
+                    prop_assert!(scale(u64::from(count), hz, TICK_HZ) >= at.saturating_sub(now));
+                }
             }
         }
     }

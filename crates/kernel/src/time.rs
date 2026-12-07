@@ -209,25 +209,12 @@ pub fn service() {
 fn arm(at: u64) {
     let one_shot_hz = ONE_SHOT_HZ.load(Ordering::Relaxed);
     if one_shot_hz == 0 {
-        let deadline = if at == u64::MAX {
-            0
-        } else {
-            // A deadline already passed fires at once; 0 would disarm.
-            clock::scale_up(at, TICK_HZ, CLOCK_HZ.load(Ordering::Relaxed)).max(1)
-        };
+        let deadline = clock::deadline(at, CLOCK_HZ.load(Ordering::Relaxed));
         // SAFETY: init chose TSC deadlines only where CPUID offers them, and
         // put the timer's LVT entry in that mode.
         unsafe { apic::arm_tsc_deadline(deadline) };
     } else {
-        let count = if at == u64::MAX {
-            0
-        } else {
-            // A count runs out at most about four seconds on; past that the
-            // timer fires early, service finds nothing due, and arms it
-            // again. A deadline already passed gets the shortest count.
-            let ticks = clock::scale_up(at.saturating_sub(now()), TICK_HZ, one_shot_hz);
-            u32::try_from(ticks).unwrap_or(u32::MAX).max(1)
-        };
+        let count = clock::one_shot_count(at, now(), one_shot_hz);
         interrupts::local_apic().start(count);
     }
 }
