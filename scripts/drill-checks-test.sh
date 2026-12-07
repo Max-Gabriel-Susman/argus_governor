@@ -171,6 +171,37 @@ caught "check 7, a valid lease renewed past its duration" "$(check7_health 6000 
 caught "check 7, a lapse before the lease ran out" "$(check7_health 6000 250 <<<"$(hl "lease lapsed, renewed 5999 ms ago")")" 4 1
 caught "check 7, health it can't read" "$(check7_health 6000 250 <<<"$(hl "lease odd")")" 4 1
 
+# Check 8, with the trip's figures: a 1 s heartbeat timeout, 10 ms scans,
+# STOPPING's 2 s, a low current under 5 tenths and 500 ms freshness. Lines
+# as plc/standin.py prints its events.
+ev() { echo "plc event t_ms=$1 state=$2 relay1=$3 relay2=$4 feedback=$3 heartbeat_age_ms=$5 current=$6 current_age_ms=$7 estop=off"; }
+check8() { printf '%s\n' "$@" | check8_trip 1000 10 2000 5 500 2>/dev/null; }
+by_current=("$(ev 5000 STOPPING 1 0 1004 75 40)" "plc status line" "$(ev 6500 TRIPPED 0 0 2504 4 30)" "$(ev 6515 TRIPPED 0 0 2519 4 45)")
+same "check 8, a trip on a fresh low current" "1004 1500 current 1 0" "$(check8 "${by_current[@]}")"
+same "check 8, a trip at STOPPING's 2 s" "1010 2010 timer 0 0" "$(check8 "$(ev 0 STOPPING 1 0 1010 75 700)" "$(ev 2010 TRIPPED 0 0 3020 75 2700)")"
+caught "check 8, STOPPING a scan too late" "$(check8 "$(ev 5000 STOPPING 1 0 1021 75 40)" "${by_current[@]:1}")" 5 1
+caught "check 8, STOPPING before the timeout" "$(check8 "$(ev 5000 STOPPING 1 0 999 75 40)" "${by_current[@]:1}")" 5 1
+caught "check 8, the enable still closed at STOPPING" "$(check8 "$(ev 5000 STOPPING 1 1 1004 75 40)" "${by_current[@]:1}")" 5 1
+caught "check 8, straight to TRIPPED" "$(check8 "$(ev 5000 TRIPPED 0 0 1004 75 40)" "${by_current[@]:2}")" 5 1
+caught "check 8, a trip early on a stale low current" "$(check8 "${by_current[0]}" "$(ev 6500 TRIPPED 0 0 2504 4 500)")" 5 1
+caught "check 8, a trip early on a current that isn't low" "$(check8 "${by_current[0]}" "$(ev 6500 TRIPPED 0 0 2504 5 30)")" 5 1
+caught "check 8, a trip past 2 s and two scans" "$(check8 "${by_current[0]}" "$(ev 7021 TRIPPED 0 0 3025 75 900)")" 5 1
+caught "check 8, the contactor left closed at the trip" "$(check8 "${by_current[0]}" "$(ev 6500 TRIPPED 1 0 2504 4 30)")" 5 1
+caught "check 8, leaving TRIPPED after the trip" "$(check8 "${by_current[@]}" "$(ev 7000 STARTING 1 0 3004 0 30)")" 5 1
+caught "check 8, no trip at all" "$(check8 "${by_current[0]}")" 5 1
+
+# Check 9, with a 3000 W setpoint and the battery's own 2 s timeout. Lines
+# as the simulator prints them, linked to the PLC.
+bl() { echo "battery t_ms=1 output_w=$1 output_var=0 soc_permille=500 state=running w_zero_age_ms=none var_zero_age_ms=none heartbeat_age_ms=$2 plc_enable=$3 contactor=$4"; }
+check9() { printf '%s\n' "$@" | check9_battery 3000 2000 2>/dev/null; }
+ramp9=("$(bl 3000 900 1 closed)" "$(bl 3000 1100 0 closed)" "battery plc t_ms=1 plc_enable=0" "$(bl 1800 1700 0 closed)" "$(bl 1000 2100 0 closed)" "$(bl 0 2600 0 closed)" "$(bl 0 2700 0 open)")
+same "check 9, the enable drops first and the battery ramps to 0" "1100 1000 2600 2700 0" "$(check9 "${ramp9[@]}")"
+caught "check 9, the enable dropping only at the battery's own timeout" "$(check9 "$(bl 3000 1900 1 closed)" "$(bl 3000 2000 0 closed)" "${ramp9[@]:5}")" 5 2
+caught "check 9, the output rising" "$(check9 "${ramp9[@]:0:4}" "$(bl 1900 2100 0 closed)" "${ramp9[@]:5}")" 5 1
+caught "check 9, the contactor opening with the enable on" "$(check9 "$(bl 3000 900 1 open)" "${ramp9[@]:1}")" 5 1
+caught "check 9, the output never reaching 0" "$(check9 "${ramp9[@]:0:5}")" 5 2
+caught "check 9, a status line without the PLC" "$(check9 "${ramp9[@]}" "battery t_ms=1 output_w=0 heartbeat_age_ms=3000")" 5 1
+
 if ((failed > 0)); then
     echo "drill-checks-test: $failed of $ran cases failed"
     exit 1

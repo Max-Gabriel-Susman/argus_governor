@@ -444,3 +444,122 @@ bandwidth_steady() {
 bandwidth_replays() {
     awk "$drill_fields"'{ n += f("replays"); b += f("replay_bytes") } END { printf "%d %d %d\n", n, b, missing }'
 }
+
+# A field's value on a line of key=value fields, as text, or "absent".
+drill_value='
+    function v(name,    i) {
+        for (i = 1; i <= NF; i++)
+            if (index($i, name "=") == 1) return substr($i, length(name) + 2)
+        return "absent"
+    }'
+
+# Check 8 on the PLC's event lines on stdin, from the gateway's kill on
+# (plc/standin.py's "plc event" lines; any other line is skipped), with the
+# heartbeat timeout ($1), the scan interval ($2), STOPPING's longest wait
+# ($3), the low current ($4, tenths of an amp, a reading strictly inside it
+# either way is low) and how long a current reading stays fresh ($5), in
+# milliseconds. The register map's rules: the first event is STOPPING with
+# relay 1 still closed and relay 2 open, within the timeout plus two scans of
+# the last beat; the trip comes next, TRIPPED with both relays open, either
+# on a fresh low current or once STOPPING's wait is over, and no later than
+# the wait plus two scans; after it nothing leaves TRIPPED or closes a relay.
+# Prints "stop_age trip_after trip_by later wrong": the heartbeat's age at
+# STOPPING, the time from STOPPING to TRIPPED, current or timer, the events
+# after the trip, and how many rules were broken (the first five described
+# on stderr). A figure it never saw prints -1, or none for trip_by.
+check8_trip() {
+    awk -v timeout="$1" -v scan="$2" -v wait_ms="$3" -v low="$4" -v fresh="$5" "$drill_value"'
+        function complain(what) {
+            wrong++
+            if (wrong <= 5) print "    " what > "/dev/stderr"
+        }
+        BEGIN { stop_age = -1; trip_after = -1; by = "none" }
+        index($0, "plc event ") != 1 { next }
+        {
+            t = v("t_ms") + 0; state = v("state"); r1 = v("relay1"); r2 = v("relay2")
+            if (stage == 0) {
+                if (state != "STOPPING" || r1 != "1" || r2 != "0")
+                    complain(sprintf("the first event after the kill is %s with relay 1 %s and relay 2 %s, not STOPPING, 1, 0", state, r1, r2))
+                stop_at = t
+                stop_age = v("heartbeat_age_ms") + 0
+                if (stop_age < timeout || stop_age > timeout + 2 * scan)
+                    complain(sprintf("STOPPING %d ms after the last beat, outside %d to %d", stop_age, timeout, timeout + 2 * scan))
+                stage = 1
+                next
+            }
+            if (stage == 1 && state == "STOPPING") {
+                if (r1 != "1" || r2 != "0") complain(sprintf("STOPPING with relay 1 %s and relay 2 %s", r1, r2))
+                next
+            }
+            if (stage == 1) {
+                if (state != "TRIPPED" || r1 != "0" || r2 != "0")
+                    complain(sprintf("after STOPPING came %s with relay 1 %s and relay 2 %s, not TRIPPED, 0, 0", state, r1, r2))
+                trip_after = t - stop_at
+                current = v("current") + 0
+                age = v("current_age_ms")
+                if (age != "none" && age + 0 < fresh && current > -low && current < low) by = "current"
+                else by = "timer"
+                if (trip_after > wait_ms + 2 * scan)
+                    complain(sprintf("TRIPPED %d ms after STOPPING, past %d", trip_after, wait_ms + 2 * scan))
+                if (by == "timer" && trip_after < wait_ms)
+                    complain(sprintf("TRIPPED %d ms after STOPPING, with no fresh low current (%d, %s ms old)", trip_after, current, age))
+                stage = 2
+                next
+            }
+            later++
+            if (state != "TRIPPED" || r1 != "0" || r2 != "0")
+                complain(sprintf("after the trip, %s with relay 1 %s and relay 2 %s", state, r1, r2))
+        }
+        END {
+            if (stage < 2) complain(stage == 0 ? "no event after the kill" : "no trip after STOPPING")
+            printf "%d %d %s %d %d\n", stop_age, trip_after, by, later + 0, wrong + 0
+        }
+    '
+}
+
+# Check 9 on the battery simulator's lines on stdin, from the gateway's kill
+# on, linked to the PLC (each status line ends in plc_enable and contactor;
+# other lines are skipped), with the setpoint ($1, W) and the battery's own
+# heartbeat timeout ($2, ms). The PLC must act first: the enable drops while
+# the heartbeat is younger than the battery's own timeout, and by the first
+# line at or past that timeout the output is already below the setpoint.
+# From the kill on, the output's magnitude never rises; it reaches 0; and
+# the contactor opens only after the enable has dropped. Prints "enable_age
+# at_timeout zero_age open_age wrong": the heartbeat ages at which the
+# enable dropped, the output at the first line at the timeout, the ages at
+# which the output reached 0 and the contactor opened (each -1 if never
+# seen), and how many rules were broken (the first five on stderr).
+check9_battery() {
+    awk -v setpoint="$1" -v timeout="$2" "$drill_value"'
+        function complain(what) {
+            wrong++
+            if (wrong <= 5) print "    " what > "/dev/stderr"
+        }
+        BEGIN { enable_age = -1; at_timeout = -1; zero_age = -1; open_age = -1; before = -1 }
+        index($0, "battery t_ms=") != 1 { next }
+        {
+            w = v("output_w") + 0; age = v("heartbeat_age_ms") + 0
+            en = v("plc_enable"); con = v("contactor")
+            if (en == "absent" || con == "absent") { complain("a status line without the PLC: " $0); next }
+            size = w < 0 ? -w : w
+            if (before >= 0 && size > before) complain(sprintf("rising, %d W to %d W, %d ms after the last beat", last_w, w, age))
+            before = size; last_w = w
+            if (en == "0" && enable_age < 0) enable_age = age
+            if (age >= timeout && at_timeout < 0) at_timeout = w
+            if (w == 0 && zero_age < 0) zero_age = age
+            if (con == "open" && open_age < 0) {
+                open_age = age
+                if (enable_age < 0) complain(sprintf("the contactor opened with the enable still on, %d ms after the last beat", age))
+            }
+        }
+        END {
+            if (enable_age < 0) complain("the enable never dropped")
+            else if (enable_age >= timeout) complain(sprintf("the enable dropped %d ms after the last beat, not before the battery'"'"'s own %d ms", enable_age, timeout))
+            if (at_timeout < 0) complain("no line at the battery'"'"'s own timeout")
+            else if (at_timeout >= setpoint || at_timeout <= -setpoint) complain(sprintf("still at %d W at the battery'"'"'s own timeout", at_timeout))
+            if (zero_age < 0) complain("the output never reached 0")
+            if (open_age < 0) complain("the contactor never opened")
+            printf "%d %d %d %d %d\n", enable_age, at_timeout, zero_age, open_age, wrong + 0
+        }
+    '
+}

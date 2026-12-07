@@ -150,6 +150,42 @@
 # `meta l4proto tcp` in front of it, which nftables 1.0.2, Ubuntu 22.04's,
 # can't parse.
 #
+#     scripts/outage-drill.sh --plc
+#
+# runs drill 2: site control dies and the PLC trips on its own. It runs the
+# PLC stand-in (plc/standin.py, simulated: the trip program compiled from
+# plc/ by scripts/plc-check.sh, behind a Modbus TCP server), the battery
+# simulator linked to it (--plc, simulated: relay 2 is the battery's
+# enable, the feedback its contactor, and it writes the DC current into
+# the PLC's registers), the stand-in host, and a gateway driving the battery
+# with --battery modbus and writing the PLC's heartbeat with --plc. A press
+# of the PLC's reset, through the stand-in's control port, takes it to
+# RUNNING, and the gateway to full output. Then the gateway gets kill -9,
+# and nothing writes either heartbeat. Two checks, from the PLC's and the
+# battery's own lines, so the gateway doesn't grade itself:
+#   8. The PLC trips on its own, by the register map's rules: STOPPING,
+#      with the enable (relay 2) open and the contactor (relay 1) still
+#      closed, within 1 s plus two scans of the last beat; then TRIPPED,
+#      with both open, on a fresh current reading under 0.5 A or once 2 s
+#      have passed, no later than 2 s plus two scans; then nothing leaves
+#      TRIPPED.
+#   9. The battery stops because the PLC dropped its enable: the enable
+#      drops before the battery's own heartbeat timeout, the output is
+#      already below full by that timeout, it never rises and reaches 0, and
+#      the contactor opens only after the enable has dropped.
+# Then the latch: the gateway starts again, and for 3 s the PLC stays
+# TRIPPED and the battery at 0 W, though leases arrive; only a press brings
+# it back to RUNNING and the gateway back to full output. The whole drill
+# runs once over JSON lines and then again over Sparkplug, through the
+# bench's broker, and each time the host must hear the PLC's state in the
+# site's health: RUNNING before the kill, TRIPPED after the restart and
+# RUNNING again after the press.
+# Its files go in target/drill-plc. It needs the venv, the compiled program
+# (target/plc/build/libtrip.so, from scripts/plc-check.sh compile, which
+# scripts/ci.sh runs first), mosquitto and openssl. DRILL_PLC_PORT is the
+# stand-in's Modbus TCP port (default 1504) and DRILL_PLC_CONTROL its
+# control port (default 1604).
+#
 # Everything goes in target/drill, emptied first: the logs, the host's record
 # file and the gateway's store, left there to read afterwards. Needs sqlite3,
 # to read the store. DRILL_PORT is the host's port (default 7421, so a host
@@ -168,6 +204,9 @@ profile=
 if [[ "${1:-}" == --sparkplug ]]; then
     sparkplug=true
     dir="$target/drill-sparkplug"
+elif [[ "${1:-}" == --plc ]]; then
+    sparkplug=false
+    dir="$target/drill-plc"
 elif [[ "${1:-}" == --netem ]]; then
     profile="${2:-}"
     case "$profile" in
@@ -196,6 +235,9 @@ store="$dir/telemetry.db"
 # When each gateway run started, by the wall clock, one per line.
 starts="$dir/starts.txt"
 modbus_port="${DRILL_MODBUS_PORT:-1503}"
+plc_port="${DRILL_PLC_PORT:-1504}"
+plc_control="${DRILL_PLC_CONTROL:-1604}"
+plc_lib="$target/plc/build/libtrip.so"
 python=.venv/bin/python
 host_pid=
 gateway_pid=
@@ -203,6 +245,7 @@ strace_pid=
 battery_pid=
 broker_pid=
 watch_pid=
+plc_pid=
 # The line the last await found.
 found=
 # For --netem: the port the gateway dials, which nftables forwards to the
@@ -275,7 +318,7 @@ fail() {
 
 # However the drill ends, Ctrl-C included, nothing it started keeps running.
 cleanup() {
-    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $watch_pid $broker_pid; do
+    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $watch_pid $broker_pid $plc_pid; do
         kill -KILL "$pid" 2>/dev/null || true
     done
     if [[ -n "$certs" ]]; then
@@ -581,6 +624,148 @@ battery_phases() {
     stop "$host_pid"
 }
 
+# Drill 2's figures, from the register map (docs/register-map.md, "The
+# PLC's trip"): the heartbeat timeout, the scan, STOPPING's longest wait,
+# the low current in tenths of an amp, and how long a current stays fresh.
+plc_timeout_ms=1000
+plc_scan_ms=10
+plc_wait_ms=2000
+plc_low_tenths=5
+plc_fresh_ms=500
+plc_checks=
+plc_passed=true
+
+# One line to the stand-in's control port, and its answer, in $answer.
+plc_say() {
+    exec 3<>"/dev/tcp/127.0.0.1/$plc_control"
+    printf '%s\n' "$1" >&3
+    IFS= read -r -t 5 answer <&3 || answer=
+    exec 3<&-
+    [[ "$answer" == ok* ]] || fail "the PLC stand-in answered \"$1\" with \"$answer\""
+}
+
+# Drill 2 over the uplink set up now ($1 names it): see the header.
+plc_drill() {
+    local over=$1
+    local sub
+    sub="$dir/$(tr "A-Z " "a-z-" <<<"$over")"
+    local plc_log="$sub/plc.log" battery_log="$sub/battery.log" log="$sub/gateway.log"
+    local plc_host_log="$sub/host.log" m pm bm hm
+    mkdir -p "$sub"
+    : >"$plc_log"
+    : >"$battery_log"
+    : >"$log"
+    : >"$plc_host_log"
+    say "drill 2 over $over: the PLC stand-in, the battery linked to it, the host and the gateway"
+    start_host "$plc_host_log" "$sub/records.jsonl"
+    "$python" -I plc/standin.py --lib "$plc_lib" --tcp "127.0.0.1:$plc_port" \
+        --control "127.0.0.1:$plc_control" --status-ms 1000 >>"$plc_log" 2>&1 &
+    plc_pid=$!
+    await "$plc_log" "plc: control on " 15 0
+    "$python" -I sim/battery/battery_sim.py --profile profiles/sunspec.json \
+        --listen "127.0.0.1:$modbus_port" --status-ms 100 \
+        --heartbeat-timeout-ms "$battery_timeout_ms" --ramp-w-per-s "$battery_ramp_w_per_s" \
+        --plc "127.0.0.1:$plc_port" >>"$battery_log" 2>&1 &
+    battery_pid=$!
+    await "$battery_log" "listening on" 15 0
+    plc_gateway() {
+        "$bin/governor_gateway" "${gateway_uplink[@]}" --store "$sub/telemetry.db" \
+            --battery modbus --modbus "127.0.0.1:$modbus_port" --profile profiles/sunspec.json \
+            --plc "127.0.0.1:$plc_port" >>"$log" 2>&1 &
+        gateway_pid=$!
+    }
+    plc_gateway
+    await "$log" "the PLC's trip is TRIPPED" 15 0
+    # Leases come, but the PLC holds the enable off, so the battery stays
+    # at 0 W until the reset.
+    await "$log" "lease accepted" 20 0
+    await "$log" "output $setpoint_w W, .*the battery reads 0 W and 0 var, the PLC's trip is TRIPPED" 15 0
+    plc_say press
+    await "$plc_log" "^plc event .* state=RUNNING relay1=1 relay2=1 " 5 0
+    await "$log" "output $setpoint_w W, $setpoint_var var, .*the battery reads $setpoint_w W and $setpoint_var var, the PLC's trip is RUNNING" 30 0
+    await "$battery_log" "output_w=$setpoint_w output_var=$setpoint_var .*state=running .*plc_enable=1 contactor=closed" 5 0
+    await "$plc_host_log" "health=\".*the PLC's trip RUNNING\"" 25 0
+    pm=$(mark "$plc_log")
+    bm=$(mark "$battery_log")
+    kill -KILL "$gateway_pid"
+    wait "$gateway_pid" 2>/dev/null || true
+    gateway_pid=
+    say "  the PLC was RUNNING and the battery at $setpoint_w W; killed the gateway"
+    await "$plc_log" "^plc event .* state=TRIPPED " 10 "$pm"
+    await "$battery_log" "output_w=0 .*contactor=open" 10 "$bm"
+    sleep 1
+    tail -n "+$((pm + 1))" "$plc_log" >"$sub/plc-after-kill.txt"
+    tail -n "+$((bm + 1))" "$battery_log" >"$sub/battery-after-kill.txt"
+
+    # The latch: the gateway back, leases arriving, and still TRIPPED.
+    m=$(mark "$log")
+    pm=$(mark "$plc_log")
+    hm=$(mark "$plc_host_log")
+    plc_gateway
+    await "$log" "the PLC's trip is TRIPPED" 15 "$m"
+    await "$log" "lease accepted" 20 "$m"
+    sleep 3
+    plc_say status
+    local latched=$answer held_at
+    held_at=$(tail -n 1 "$battery_log")
+    local left=0
+    left=$(tail -n "+$((pm + 1))" "$plc_log" | grep -c "^plc event " || true)
+    await "$plc_host_log" "health=\".*the PLC's trip TRIPPED\"" 15 "$hm"
+    hm=$(mark "$plc_host_log")
+    plc_say press
+    await "$plc_log" "^plc event .* state=RUNNING relay1=1 relay2=1 " 5 "$pm"
+    await "$log" "output $setpoint_w W, $setpoint_var var, .*the battery reads $setpoint_w W and $setpoint_var var, the PLC's trip is RUNNING" 30 "$m"
+    await "$plc_host_log" "health=\".*the PLC's trip RUNNING\"" 25 "$hm"
+    stop "$gateway_pid"
+    gateway_pid=
+    stop "$battery_pid"
+    battery_pid=
+    stop "$plc_pid"
+    plc_pid=
+    stop "$host_pid"
+    host_pid=
+
+    local stop_age trip_after trip_by later wrong
+    read -r stop_age trip_after trip_by later wrong < <(check8_trip "$plc_timeout_ms" "$plc_scan_ms" "$plc_wait_ms" "$plc_low_tenths" "$plc_fresh_ms" <"$sub/plc-after-kill.txt")
+    [[ -n "${wrong:-}" ]] || fail "check 8 couldn't be worked out over $over"
+    local summary="STOPPING $stop_age ms after the last beat (bound $((plc_timeout_ms + 2 * plc_scan_ms)) ms), TRIPPED $trip_after ms later on the $trip_by"
+    if ((wrong == 0)); then
+        plc_checks+="check 8, over $over, the PLC trips on its own: $summary: PASS"$'\n'
+    else
+        plc_checks+="check 8, over $over, the PLC trips on its own: $summary, $wrong rules broken: FAIL"$'\n'
+        plc_passed=false
+    fi
+    local enable_age at_timeout zero_age open_age
+    read -r enable_age at_timeout zero_age open_age wrong < <(check9_battery "$setpoint_w" "$battery_timeout_ms" <"$sub/battery-after-kill.txt")
+    [[ -n "${wrong:-}" ]] || fail "check 9 couldn't be worked out over $over"
+    summary="the enable dropped $enable_age ms after the last beat, $at_timeout W at the battery's own $battery_timeout_ms ms, 0 W at $zero_age ms, the contactor open at $open_age ms"
+    if ((wrong == 0)); then
+        plc_checks+="check 9, over $over, the battery stops on the PLC's enable: $summary: PASS"$'\n'
+    else
+        plc_checks+="check 9, over $over, the battery stops on the PLC's enable: $summary, $wrong rules broken: FAIL"$'\n'
+        plc_passed=false
+    fi
+    if ((left == 0)) && [[ "$latched" == *" state=TRIPPED relay1=0 relay2=0 "* && "$held_at" == *" output_w=0 "*" plc_enable=0 contactor=open"* ]]; then
+        plc_checks+="latch, over $over: with the gateway back and leases arriving, the PLC stayed TRIPPED and the battery at 0 W until a press, and a press brought it back: PASS"$'\n'
+    else
+        plc_checks+="latch, over $over: $left PLC events before the press; the PLC said \"$latched\"; the battery said \"$held_at\": FAIL"$'\n'
+        plc_passed=false
+    fi
+}
+
+# Drill 2, over JSON lines and then over Sparkplug.
+plc_drills() {
+    [[ -x "$python" ]] || fail "drill 2 needs the venv $python with pymodbus: run scripts/ci.sh once, or python3 -m venv .venv && .venv/bin/pip install -r sim/battery/requirements.txt"
+    [[ -f "$plc_lib" ]] || fail "drill 2 needs the compiled trip program $plc_lib: run scripts/plc-check.sh compile"
+    plc_drill "JSON lines"
+    start_broker
+    plc_drill Sparkplug
+    stop "$watch_pid"
+    watch_pid=
+    stop "$broker_pid"
+    broker_pid=
+}
+
 # Check 2. The host's record file holds each record it kept, in the order it
 # kept them.
 check2() {
@@ -881,6 +1066,14 @@ case "${1:-}" in
         netem_run
         exit 0
         ;;
+    --plc)
+        prepare
+        plc_drills
+        printf '%s' "$plc_checks" | while IFS= read -r line; do say "$line"; done
+        [[ "$plc_passed" == true ]] || fail "drill 2 failed"
+        say "PASS, in $SECONDS s; the logs are in $dir"
+        exit 0
+        ;;
     --battery)
         # Phase 5 and check 3 alone.
         prepare
@@ -891,7 +1084,7 @@ case "${1:-}" in
         exit 0
         ;;
     *)
-        echo "usage: scripts/outage-drill.sh [--sparkplug | --slow-disk | --battery | --netem slow|lossy|flapping]" >&2
+        echo "usage: scripts/outage-drill.sh [--sparkplug | --slow-disk | --battery | --plc | --netem slow|lossy|flapping]" >&2
         exit 2
         ;;
 esac

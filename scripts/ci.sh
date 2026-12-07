@@ -65,7 +65,12 @@
 #      same two promises, and from the host's side, each birth heard before
 #      any data, a killed gateway's will, and history (replays and an
 #      outage's backlog) flagged is_historical with its original times; and
-#      the link's bandwidth measured over Sparkplug too;
+#      the link's bandwidth measured over Sparkplug too; then drill 2
+#      (scripts/outage-drill.sh --plc): the gateway killed while the PLC
+#      stand-in runs the compiled trip program and the battery simulator
+#      plays its part on the PLC's registers, the trip checked from the
+#      PLC's and the battery's own lines, and the latch held through the
+#      gateway's restart until a press, over JSON lines and over Sparkplug;
 #  12. the outage drill on a slow disk (scripts/outage-drill.sh
 #      --slow-disk): the gateway under strace with every fsync held up 2 s,
 #      its control loop still at 10 Hz and its output still at its
@@ -255,6 +260,9 @@ scripts/outage-drill.sh
 
 step "Outage drill over Sparkplug"
 scripts/outage-drill.sh --sparkplug
+
+step "Drill 2: the PLC trips on its own"
+scripts/outage-drill.sh --plc
 
 step "Outage drill on a slow disk"
 # strace needs ptrace, which a container gets with --cap-add=SYS_PTRACE, as
