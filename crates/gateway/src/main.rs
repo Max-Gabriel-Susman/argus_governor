@@ -1,16 +1,18 @@
 //! governor_gateway: the Linux service at the site. It keeps the link to the
-//! primary host and the site's telemetry, and until milestone 5 moves site
-//! control onto the node, it is the site controller too: it runs the core's
-//! controller against a simulated battery: by default one inside the gateway,
-//! or with `--battery modbus` the battery simulator in `sim/battery`, over
-//! Modbus TCP. It reaches the primary host over Sparkplug B through a broker
-//! unless `--uplink json` asks for the JSON-lines link.
+//! primary host, the host's session and the site's telemetry, and relays the
+//! host's leases to the node, the site controller, over the node's serial
+//! link, reading the node's telemetry back ([`node`]). The node drives the
+//! battery and writes the PLC's heartbeat. By default the node is one inside
+//! the gateway, with a simulated battery; `--node` reaches one over RTU on a
+//! TCP stream (QEMU's COM3) or a serial port. It reaches the primary host
+//! over Sparkplug B through a broker unless `--uplink json` asks for the
+//! JSON-lines link.
 //!
 //!     cargo run -p governor_gateway -- [--uplink sparkplug|json] [--upstream ADDRESS]
 //!         [--broker ADDRESS] [--certs DIR] [--group ID] [--primary-host ID]
 //!         [--site NAME] [--store PATH] [--capacity SAMPLES]
-//!         [--battery internal|modbus] [--modbus ADDRESS] [--profile PATH]
-//!         [--plc ADDRESS] [--plc-unit ID] [--health PATH]
+//!         [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
+//!         [--node-parity E|O|N] [--health PATH]
 //!     cargo run -p governor_gateway -- --store-layouts
 //!
 //! Under systemd (deploy/governor-gateway.service) it speaks the notify
@@ -19,10 +21,9 @@
 mod clock;
 mod health;
 mod link;
-mod modbus;
-mod plc;
+mod node;
+mod serial;
 mod service;
-mod site;
 mod sparkplug;
 mod store;
 mod telemetry;
@@ -33,25 +34,35 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use governor_core::lease::{BootNonce, LeaseStatus};
+use governor_core::lease::{BootNonce, Lease, LeaseStatus};
 use governor_core::outbox::Storage;
 use governor_core::time::Instant;
+use governor_modbus::rtu::line::{Format, Parity};
+use governor_node::link::master::Event;
+use governor_node::link::{self as node_link, Telemetry as NodeTelemetry};
 use governor_sparkplug::session::{Config as SessionConfig, Session};
 use governor_sparkplug::topic::Id;
-use governor_uplink::Sample;
+use governor_uplink::{PlcState, Sample};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::clock::Clock;
 use crate::health::{ControlHealth, Meter};
 use crate::link::{Link, Received};
-use crate::site::{Report, Site};
+use crate::node::Wire;
 use crate::store::Store;
 use crate::telemetry::{Backlog, Behind, CAPACITY, Telemetry};
 
-/// How often the control loop runs.
+/// How often the node inside the gateway steps.
 const PERIOD: Duration = governor_node::site::PERIOD;
+
+/// How old the node's telemetry may be and still count as where the site
+/// stands: five reads.
+const STALE: Duration = Duration::from_secs(1);
+
+/// How often the gateway says it's still waiting for the node's first
+/// telemetry.
+const WAITING: Duration = Duration::from_secs(5);
 
 /// How often the gateway records a telemetry sample, and logs where the site
 /// stands.
@@ -60,9 +71,9 @@ const REPORT: Duration = Duration::from_secs(1);
 const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstream ADDRESS]
                         [--broker ADDRESS] [--certs DIR] [--group ID]
                         [--primary-host ID] [--site NAME] [--store PATH]
-                        [--capacity SAMPLES] [--battery internal|modbus]
-                        [--modbus ADDRESS] [--profile PATH] [--plc ADDRESS]
-                        [--plc-unit ID] [--health PATH]
+                        [--capacity SAMPLES]
+                        [--node internal|tcp:ADDRESS|DEVICE] [--node-baud BAUD]
+                        [--node-parity E|O|N] [--health PATH]
        governor_gateway --store-layouts
   --uplink    sparkplug, Sparkplug B over MQTT and TLS through a broker
               (the default), or json, JSON lines over TCP to the host
@@ -79,17 +90,15 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json] [--upstre
               node ID (default bench-1)
   --store     the telemetry store, made if it isn't there (default telemetry.db)
   --capacity  the most samples the store keeps, at least 2 (default 604800, a week)
-  --battery   internal, a simulated battery inside the gateway (the default), or
-              modbus, a battery behind its own controller over Modbus TCP, such
-              as the battery simulator in sim/battery
-  --modbus    with --battery modbus, the battery's IP address and port
-              (default 127.0.0.1:1502)
-  --profile   with --battery modbus, its register map, a device profile
-              (default profiles/sunspec.json)
-  --plc       the PLC's IP address and port, for Modbus TCP: the gateway writes
-              the heartbeat the PLC's trip watches, every control step, and
-              reads where the trip stands (none by default)
-  --plc-unit  with --plc, the PLC's unit ID (default 1)
+  --node      where the node is, the site controller the gateway relays leases
+              to: internal, the node inside the gateway with a simulated
+              battery (the default); tcp:ADDRESS, Modbus RTU on a TCP stream,
+              such as QEMU's COM3 (an IP address and port); or a serial
+              device, such as /dev/ttyS2, the link itself
+  --node-baud with a serial device, the link's speed (default 19200)
+  --node-parity
+              with a serial device, the link's parity: E (the default) or O
+              with one stop bit, or N with two, as Modbus RTU has it
   --health    a file to rewrite every second with the gateway's health, for
               the updater: its process ID, the time, whether the link is
               streaming and when records were last acknowledged
@@ -104,10 +113,7 @@ struct Options {
     site: String,
     store: PathBuf,
     capacity: usize,
-    /// The battery over Modbus, or None for the one inside the gateway.
-    modbus: Option<ModbusOptions>,
-    /// The PLC over Modbus TCP, or None for no PLC.
-    plc: Option<PlcOptions>,
+    node: Wire,
     health: Option<PathBuf>,
 }
 
@@ -135,18 +141,6 @@ struct SparkplugOptions {
 enum Uplink {
     Json(Link),
     Sparkplug(sparkplug::Uplink),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ModbusOptions {
-    address: SocketAddr,
-    profile: PathBuf,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct PlcOptions {
-    address: SocketAddr,
-    unit: u8,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -232,36 +226,78 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut site = match options.modbus {
-        None => Site::new(boot_nonce, clock.now()),
-        Some(ModbusOptions { address, profile }) => {
-            let parsed = std::fs::read_to_string(&profile)
-                .map_err(|e| e.to_string())
-                .and_then(|text| {
-                    governor_node::profile::json::parse(&text).map_err(|e| e.to_string())
-                });
-            let map = match parsed {
-                Ok(map) => map,
-                Err(e) => {
-                    let path = profile.display();
-                    eprintln!("governor_gateway: can't use the device profile {path}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            info!(%address, profile = %map.name, unit = map.profile.unit_id, "driving the battery over Modbus TCP");
-            let (battery, ends) = modbus::Battery::new();
-            tokio::spawn(modbus::run(address, map, clock, PERIOD, ends));
-            Site::with_modbus(boot_nonce, clock.now(), battery)
+    let now = clock.now();
+    let internal = (options.node == Wire::Internal).then(|| node::internal(boot_nonce, now));
+    let port = match node::open(&options.node, internal.clone(), now) {
+        Ok(port) => port,
+        Err(e) => {
+            eprintln!("governor_gateway: --node {}: {e}", options.node);
+            return ExitCode::FAILURE;
         }
     };
-    let mut plc = options.plc.map(|PlcOptions { address, unit }| {
-        info!(%address, unit, "writing the PLC's heartbeat over Modbus TCP");
-        let (plc, ends) = plc::Plc::new();
-        tokio::spawn(plc::run(address, unit, clock, PERIOD, ends));
-        plc
-    });
+    if let Some(internal) = internal {
+        tokio::spawn(node::step(internal, clock, PERIOD));
+    }
+    info!(node = %options.node, "relaying leases to the node");
+    let (to_node, node_leases) = mpsc::channel(16);
+    let (node_tx, mut node_rx) = mpsc::channel(16);
+    tokio::spawn(node::run(
+        port,
+        node::config(&options.node),
+        clock,
+        node_leases,
+        node_tx,
+    ));
+
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    // systemd stops a unit with SIGTERM: the same stop as Ctrl-C.
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(e) => {
+                eprintln!("governor_gateway: can't take SIGTERM: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let notify = service::Notify::from_env();
+    if let Err(e) = notify.send("READY=1") {
+        warn!("can't tell systemd the gateway is ready: {e}");
+    }
+
+    // The host's leases must quote the node's nonce, so the uplink starts
+    // once the node has said what it is. The node inside the gateway was
+    // given this start's.
+    let mut waiting = tokio::time::interval(WAITING);
+    waiting.tick().await;
+    let first = loop {
+        tokio::select! {
+            event = node_rx.recv() => match event {
+                Some((Event::Telemetry(t), at)) => break (t, at),
+                Some((event, _)) => warn!(?event, "the node, before its first telemetry"),
+                None => {
+                    eprintln!("governor_gateway: the node's link stopped");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ = waiting.tick() => {
+                info!(node = %options.node, "waiting for the node's first telemetry");
+                let _ = notify.send("WATCHDOG=1");
+            }
+            stop = async {
+                tokio::select! {
+                    _ = &mut shutdown => "an interrupt",
+                    _ = terminate.recv() => "SIGTERM",
+                }
+            } => {
+                info!(by = stop, "stopping, before the node answered");
+                return ExitCode::SUCCESS;
+            }
+        }
+    };
+    let boot_nonce = first.0.boot_nonce;
     let (lease_tx, mut lease_rx) = mpsc::channel(16);
-    let (sequence_tx, sequence_rx) = watch::channel(None);
+    let (sequence_tx, sequence_rx) = watch::channel(first.0.last_sequence);
     // Where the lease stands, for the link's health reports.
     let (lease_health_tx, lease_health_rx) = watch::channel(ControlHealth::default());
     let health = Meter::new(lease_health_rx, clock);
@@ -340,8 +376,6 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut control = tokio::time::interval(PERIOD);
-    control.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut report = tokio::time::interval(REPORT);
     let mut reporter = Reporter {
         samples: sample_tx,
@@ -350,60 +384,93 @@ async fn main() -> ExitCode {
         lease_health: lease_health_tx,
         renewed: None,
         falling_behind: false,
-        last_step: None,
-        widest_gap: None,
+        silent: false,
+        node: Some(first),
     };
-    let shutdown = tokio::signal::ctrl_c();
-    tokio::pin!(shutdown);
-    // systemd stops a unit with SIGTERM: the same stop as Ctrl-C.
-    let mut terminate =
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(e) => {
-                eprintln!("governor_gateway: can't take SIGTERM: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-    let notify = service::Notify::from_env();
+    // The leases relayed and not yet settled, for the log and the health.
+    let mut relaying: Vec<Received> = Vec::new();
     info!(
         boot_nonce = boot_nonce.0,
         systemd = notify.enabled(),
-        "starting at 0 W, with no lease"
+        "the node answered: starting the uplink"
     );
-    if let Err(e) = notify.send("READY=1") {
-        warn!("can't tell systemd the gateway is ready: {e}");
-    }
 
     loop {
         tokio::select! {
-            _ = control.tick() => {
-                let now = clock.now();
-                reporter.stepped(now);
-                site.step(now);
-                if let Some(plc) = &mut plc {
-                    plc.beat();
+            Some(received) = lease_rx.recv() => {
+                relaying.retain(|r| r.lease.sequence != received.lease.sequence);
+                relaying.push(Received { lease: received.lease, at: received.at });
+                if relaying.len() > 16 {
+                    relaying.remove(0);
+                }
+                if to_node.try_send(received).is_err() {
+                    warn!("the node's link is behind: a lease was dropped");
                 }
             }
-            Some(Received { lease, at }) = lease_rx.recv() => {
-                // The lease counts from when the link received it.
-                match site.offer(&lease, at) {
-                    Ok(expires) => {
-                        info!(
-                            sequence = lease.sequence,
-                            setpoint_w = lease.setpoint.0,
-                            setpoint_var = lease.reactive.0,
-                            "lease accepted, for {:.1} s",
-                            expires.saturating_duration_since(clock.now()).as_secs_f32()
-                        );
-                        reporter.renewed = Some(at);
-                        reporter.lease_changed(&site, plc.as_ref(), clock.now());
+            Some((event, at)) = node_rx.recv() => {
+                let settled = |relaying: &mut Vec<Received>, sequence: u32| {
+                    relaying
+                        .iter()
+                        .position(|r| r.lease.sequence == sequence)
+                        .map(|i| relaying.remove(i))
+                };
+                match event {
+                    Event::Telemetry(t) => {
+                        sequence_tx.send_replace(t.last_sequence);
+                        reporter.node = Some((t, at));
+                        reporter.lease_changed(at);
                     }
-                    Err(why) => warn!(sequence = lease.sequence, ?why, "lease rejected"),
+                    Event::Accepted { sequence } => {
+                        let held = settled(&mut relaying, sequence);
+                        let left = held.and_then(|r| {
+                            r.lease.duration.checked_sub(at.saturating_duration_since(r.at))
+                        });
+                        let lease: Option<Lease> = held.map(|r| r.lease);
+                        info!(
+                            sequence,
+                            setpoint_w = lease.map(|l| l.setpoint.0),
+                            setpoint_var = lease.map(|l| l.reactive.0),
+                            "lease accepted, for {:.1} s",
+                            left.unwrap_or_default().as_secs_f32()
+                        );
+                        if let Some(r) = held {
+                            reporter.renewed = Some(r.at);
+                        }
+                        reporter.lease_changed(at);
+                    }
+                    Event::Refused { sequence, why } => {
+                        settled(&mut relaying, sequence);
+                        match why {
+                            Some(why) => warn!(sequence, ?why, "lease rejected"),
+                            None => warn!(sequence, "lease rejected: the node refused the write"),
+                        }
+                    }
+                    Event::Expired { sequence } => {
+                        settled(&mut relaying, sequence);
+                        warn!(sequence, "lease rejected: nothing of it was left to relay");
+                    }
+                    Event::Unconfirmed { sequence } => {
+                        settled(&mut relaying, sequence);
+                        warn!(sequence, "the node didn't answer the lease, and doesn't hold it");
+                    }
+                    Event::Restarted { was, now } => {
+                        // The host's session quotes the old nonce: a new
+                        // start of the gateway starts a new one.
+                        warn!(was = was.0, now = now.0, "the node started again: stopping, to start again with it");
+                        let _ = notify.send("STOPPING=1");
+                        stop_tx.send_replace(true);
+                        if waits_to_stop
+                            && tokio::time::timeout(sparkplug::STOP_TIMEOUT, done_rx).await.is_err()
+                        {
+                            warn!("the link didn't finish in time");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                    Event::Fault(fault) => warn!(?fault, "the node's reply"),
                 }
-                sequence_tx.send_replace(site.last_lease_sequence());
             }
             _ = report.tick() => {
-                reporter.report(&site, plc.as_ref(), clock.now());
+                reporter.report(clock.now());
                 // Both from the control loop, so a loop that has stopped
                 // stops them too.
                 let _ = notify.send("WATCHDOG=1");
@@ -441,61 +508,81 @@ async fn main() -> ExitCode {
 }
 
 /// The once-a-second report: a telemetry sample for the host, and a line on
-/// where the site stands.
+/// where the site stands, both from the node's telemetry.
 struct Reporter {
     samples: mpsc::Sender<Sample>,
     /// Where the control loop counts samples that didn't fit in the channel.
     behind: Behind,
     backlog: watch::Receiver<Backlog>,
     /// Where the lease stands, for the link's health reports, and when the
-    /// controller last accepted one.
+    /// node last accepted one.
     lease_health: watch::Sender<ControlHealth>,
     renewed: Option<Instant>,
     /// Whether the last sample didn't fit, so each streak is logged once.
     falling_behind: bool,
-    /// When the control loop last stepped, and the widest gap between two
-    /// steps since the last report: about 100 ms when all is well.
-    last_step: Option<Instant>,
-    widest_gap: Option<Duration>,
+    /// Whether the node's telemetry had gone stale at the last report, so
+    /// each silence is logged once.
+    silent: bool,
+    /// The node's latest telemetry, and when it was read.
+    node: Option<(NodeTelemetry, Instant)>,
+}
+
+/// The PLC's trip, from a fresh reading the node reports.
+fn plc_state(plc: &node_link::Plc) -> Option<PlcState> {
+    match plc {
+        node_link::Plc::Fresh(status) => PlcState::from_code(status.trip.code()),
+        node_link::Plc::Absent | node_link::Plc::Silent => None,
+    }
 }
 
 impl Reporter {
-    /// The control loop stepped at `now`.
-    fn stepped(&mut self, now: Instant) {
-        if let Some(last) = self.last_step {
-            let gap = now.saturating_duration_since(last);
-            self.widest_gap = Some(self.widest_gap.map_or(gap, |widest| widest.max(gap)));
-        }
-        self.last_step = Some(now);
+    /// The node's telemetry, if it's fresh at `now`.
+    fn fresh(&self, now: Instant) -> Option<&NodeTelemetry> {
+        self.node
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) <= STALE)
+            .map(|(t, _)| t)
     }
 
-    /// Tells the link where the lease and the PLC stand now.
-    fn lease_changed(&self, site: &Site, plc: Option<&plc::Plc>, now: Instant) {
+    /// Tells the link where the lease and the PLC stand now. With no fresh
+    /// telemetry the lease's state is the last the node reported, and the
+    /// PLC's is unknown.
+    fn lease_changed(&self, now: Instant) {
+        let state = self
+            .node
+            .as_ref()
+            .map_or(LeaseStatus::NeverHeld, |(t, _)| t.lease);
         self.lease_health.send_replace(ControlHealth {
-            state: ControlHealth::state_of(&site.lease_status(now)),
+            state: ControlHealth::state_of(&state),
             renewed: self.renewed,
-            plc: plc
-                .and_then(|plc| plc.status(now))
-                .map(|status| status.state),
+            plc: self.fresh(now).and_then(|t| plc_state(&t.plc)),
         });
     }
 
-    fn report(&mut self, site: &Site, plc: Option<&plc::Plc>, now: Instant) {
-        self.lease_changed(site, plc, now);
-        let status = site.lease_status(now);
+    fn report(&mut self, now: Instant) {
+        self.lease_changed(now);
+        let Some(t) = self.fresh(now).copied() else {
+            if !std::mem::replace(&mut self.silent, true) {
+                warn!("the node isn't answering: no samples until it does");
+            }
+            return;
+        };
+        if std::mem::take(&mut self.silent) {
+            info!("the node is answering again");
+        }
         let sample = Sample {
             time_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as u64),
-            output_w: (site.output_milliwatts() as f64 / 1000.0).round() as i32,
-            output_var: (site.output_millivars() as f64 / 1000.0).round() as i32,
-            // 0 only for a battery over Modbus that hasn't been read yet.
-            soc_permille: site.soc().map_or(0, |soc| soc.permille()),
-            lease_w: match status {
+            output_w: t.output_w,
+            output_var: t.output_var,
+            // 0 only for a battery on the field bus not read yet.
+            soc_permille: t.soc.map_or(0, |soc| soc.permille()),
+            lease_w: match t.lease {
                 LeaseStatus::Valid { setpoint, .. } => Some(setpoint.0),
                 _ => None,
             },
-            lease_var: match status {
+            lease_var: match t.lease {
                 LeaseStatus::Valid { reactive, .. } => Some(reactive.0),
                 _ => None,
             },
@@ -510,7 +597,7 @@ impl Reporter {
                 warn!("the link has fallen behind: samples are lost, and counted");
             }
         }
-        let lease = match status {
+        let lease = match t.lease {
             LeaseStatus::NeverHeld => "no lease yet".to_string(),
             LeaseStatus::Valid {
                 setpoint,
@@ -527,32 +614,29 @@ impl Reporter {
             }
         };
         let Backlog { waiting, lost } = *self.backlog.borrow();
-        let soc = match site.soc() {
+        let soc = match t.soc {
             Some(soc) => format!("soc {:.1} %", f64::from(soc.permille()) / 10.0),
             None => "soc unknown".to_string(),
         };
-        let battery = match site.report(now) {
-            Report::Internal => String::new(),
-            Report::Fresh(m) => format!(
-                ", the battery reads {} W and {} var",
-                (m.output_mw as f64 / 1000.0).round() as i64,
-                (m.output_mvar as f64 / 1000.0).round() as i64
-            ),
-            Report::Silent => ", the battery isn't answering".to_string(),
+        let battery = match t.battery {
+            node_link::Battery::Simulated => String::new(),
+            node_link::Battery::Fresh {
+                output_w,
+                output_var,
+            } => format!(", the battery reads {output_w} W and {output_var} var"),
+            node_link::Battery::Silent => ", the battery isn't answering".to_string(),
         };
-        let plc = match plc.map(|plc| plc.status(now)) {
-            None => String::new(),
-            Some(Some(status)) => format!(", the PLC's trip is {}", status.state),
-            Some(None) => ", the PLC isn't answering".to_string(),
-        };
-        // Nothing to say about the steps until two have been taken.
-        let steps = match self.widest_gap.take() {
-            Some(gap) => format!(", steps at most {} ms apart", gap.as_millis()),
-            None => String::new(),
+        let plc = match t.plc {
+            node_link::Plc::Absent => String::new(),
+            node_link::Plc::Fresh(status) => match PlcState::from_code(status.trip.code()) {
+                Some(state) => format!(", the PLC's trip is {state}"),
+                None => String::new(),
+            },
+            node_link::Plc::Silent => ", the PLC isn't answering".to_string(),
         };
         info!(
-            "output {} W, {} var, {soc}{battery}{plc}, {lease}, {waiting} unacknowledged, {lost} lost{steps}",
-            sample.output_w, sample.output_var
+            "output {} W, {} var, {soc}{battery}{plc}, {lease}, {waiting} unacknowledged, {lost} lost, steps at most {} ms apart",
+            sample.output_w, sample.output_var, t.widest_step_ms
         );
     }
 }
@@ -568,6 +652,32 @@ fn draw() -> Result<(BootNonce, u64), getrandom::Error> {
     Ok((BootNonce::from_random(getrandom::u64()?), getrandom::u64()?))
 }
 
+/// The speeds the link takes over a serial port.
+const BAUDS: [u32; 8] = [1200, 2400, 4800, 9600, 19_200, 38_400, 57_600, 115_200];
+
+/// Where `--node` says the node is. A serial device's format is set once
+/// every option is read.
+fn parse_node(text: &str) -> Result<Wire, String> {
+    if text == "internal" {
+        return Ok(Wire::Internal);
+    }
+    if let Some(address) = text.strip_prefix("tcp:") {
+        return address
+            .parse::<SocketAddr>()
+            .map(Wire::Tcp)
+            .map_err(|e| format!("--node: {address}: {e} (tcp: and an IP address and port)"));
+    }
+    if text.starts_with('/') {
+        return Ok(Wire::Serial {
+            path: PathBuf::from(text),
+            format: Format::rtu(19_200),
+        });
+    }
+    Err(format!(
+        "--node: internal, tcp:ADDRESS or a serial device's path, not {text}"
+    ))
+}
+
 /// The options, or `None` for --help.
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut options = Options {
@@ -577,15 +687,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         site: String::from("bench-1"),
         store: PathBuf::from("telemetry.db"),
         capacity: CAPACITY,
-        modbus: None,
-        plc: None,
+        node: Wire::Internal,
         health: None,
     };
-    let mut modbus = false;
-    let mut address = None;
-    let mut profile = None;
-    let mut plc = None;
-    let mut plc_unit = None;
+    let mut node_baud = None;
+    let mut node_parity = None;
     // Sparkplug unless `--uplink json` says otherwise. `--upstream` alone
     // doesn't choose JSON lines: it's refused, so a command line written
     // before Sparkplug was the default fails at once, saying what to add.
@@ -626,36 +732,30 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--capacity" => {
                 options.capacity = value()?.parse().map_err(|e| format!("--capacity: {e}"))?
             }
-            "--battery" => {
-                modbus = match value()?.as_str() {
-                    "internal" => false,
-                    "modbus" => true,
-                    other => return Err(format!("--battery: internal or modbus, not {other}")),
-                }
-            }
-            "--modbus" => {
+            "--node" => options.node = parse_node(&value()?)?,
+            "--node-baud" => {
                 let text = value()?;
-                address = Some(
-                    text.parse::<SocketAddr>()
-                        .map_err(|e| format!("--modbus: {text}: {e} (an IP address and port)"))?,
-                )
-            }
-            "--profile" => profile = Some(PathBuf::from(value()?)),
-            "--plc" => {
-                let text = value()?;
-                plc = Some(
-                    text.parse::<SocketAddr>()
-                        .map_err(|e| format!("--plc: {text}: {e} (an IP address and port)"))?,
-                )
-            }
-            "--plc-unit" => {
-                let text = value()?;
-                plc_unit = Some(
-                    text.parse::<u8>()
+                node_baud = Some(
+                    text.parse::<u32>()
                         .ok()
-                        .filter(|unit| (1..=247).contains(unit))
-                        .ok_or(format!("--plc-unit: {text}: a unit ID from 1 to 247"))?,
+                        .filter(|baud| BAUDS.contains(baud))
+                        .ok_or(format!("--node-baud: {text}: one of {BAUDS:?}"))?,
                 )
+            }
+            "--node-parity" => {
+                node_parity = Some(match value()?.as_str() {
+                    "E" => Parity::Even,
+                    "O" => Parity::Odd,
+                    "N" => Parity::None,
+                    other => return Err(format!("--node-parity: E, O or N, not {other}")),
+                })
+            }
+            // The gateway drove the battery and the PLC itself until the
+            // node took them over: say so to a command line from before.
+            "--battery" | "--modbus" | "--profile" | "--plc" | "--plc-unit" => {
+                return Err(format!(
+                    "{flag} is gone: the node drives the battery and writes the PLC's heartbeat now (see --node)"
+                ));
             }
             "--health" => options.health = Some(PathBuf::from(value()?)),
             "--store-layouts" => {
@@ -677,23 +777,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
     if options.capacity < 2 {
         return Err("--capacity: at least 2 samples".into());
     }
-    if modbus {
-        options.modbus = Some(ModbusOptions {
-            address: address.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 1502))),
-            profile: profile.unwrap_or_else(|| PathBuf::from("profiles/sunspec.json")),
-        });
-    } else if address.is_some() || profile.is_some() {
-        return Err("--modbus and --profile go with --battery modbus".into());
-    }
-    match (plc, plc_unit) {
-        (Some(address), unit) => {
-            options.plc = Some(PlcOptions {
-                address,
-                unit: unit.unwrap_or(1),
-            })
+    match &mut options.node {
+        Wire::Serial { format, .. } => {
+            let parity = node_parity.unwrap_or(Parity::Even);
+            *format = Format {
+                baud: node_baud.unwrap_or(19_200),
+                parity,
+                // RTU's character is 11 bits: with no parity, two stop bits.
+                stop_bits: if parity == Parity::None { 2 } else { 1 },
+            };
         }
-        (None, Some(_)) => return Err("--plc-unit goes with --plc".into()),
-        (None, None) => {}
+        Wire::Internal | Wire::Tcp(_) if node_baud.is_some() || node_parity.is_some() => {
+            return Err("--node-baud and --node-parity go with a serial device for --node".into());
+        }
+        Wire::Internal | Wire::Tcp(_) => {}
     }
     if sparkplug {
         if upstream.is_some() {
@@ -730,6 +827,72 @@ mod tests {
         parse(args.iter().map(|a| a.to_string()))
     }
 
+    fn reporter(
+        node: NodeTelemetry,
+        at: Instant,
+    ) -> (
+        Reporter,
+        mpsc::Receiver<Sample>,
+        watch::Receiver<ControlHealth>,
+    ) {
+        let (samples, sample_rx) = mpsc::channel(4);
+        let (_, backlog) = watch::channel(Backlog::default());
+        let (lease_health, health_rx) = watch::channel(ControlHealth::default());
+        let reporter = Reporter {
+            samples,
+            behind: Behind::default(),
+            backlog,
+            lease_health,
+            renewed: None,
+            falling_behind: false,
+            silent: false,
+            node: Some((node, at)),
+        };
+        (reporter, sample_rx, health_rx)
+    }
+
+    #[test]
+    fn the_node_s_telemetry_counts_only_while_it_is_fresh() {
+        let start = Instant::from_millis(1_000);
+        let node = NodeTelemetry {
+            boot_nonce: BootNonce(7),
+            lease: LeaseStatus::Lapsed {
+                since: Duration::from_secs(2),
+            },
+            last_sequence: Some(3),
+            last_offer: Some(Ok(())),
+            output_w: 1500,
+            output_var: 0,
+            soc: None,
+            battery: node_link::Battery::Simulated,
+            plc: node_link::Plc::Fresh(governor_node::plc::Status {
+                trip: governor_node::plc::Trip::Running,
+                contactor: true,
+                enable: true,
+                feedback: true,
+            }),
+            widest_step_ms: 100,
+            cycle_ms: 40,
+            field_timeouts: 0,
+            link_dropped: 0,
+            field_dropped: 0,
+        };
+        let (mut reporter, mut samples, health) = reporter(node, start);
+        // Fresh: a sample, and the PLC's trip as the node read it.
+        reporter.report(start.saturating_add(STALE));
+        let sample = samples.try_recv().expect("a sample from fresh telemetry");
+        assert_eq!(sample.output_w, 1500);
+        assert_eq!(health.borrow().plc, Some(PlcState::Running));
+        assert_eq!(health.borrow().state, ControlHealth::state_of(&node.lease));
+        // Stale: no sample, and the PLC's trip unknown; the lease's state
+        // stays the last the node reported.
+        reporter.report(start.saturating_add(STALE + Duration::from_millis(1)));
+        assert!(samples.try_recv().is_err(), "a sample from stale telemetry");
+        assert_eq!(health.borrow().plc, None);
+        assert_eq!(health.borrow().state, ControlHealth::state_of(&node.lease));
+        assert!(reporter.silent);
+    }
+
     #[test]
     fn every_boot_nonce_drawn_fits_a_signed_64_bit_integer_and_a_double() {
         // From a full u64, each draw would be at or above 2^53 with odds of
@@ -743,40 +906,57 @@ mod tests {
     }
 
     #[test]
-    fn the_battery_is_the_one_inside_the_gateway_unless_asked_for() {
+    fn the_node_is_the_one_inside_the_gateway_unless_asked_for() {
         let o = options(&["--certs", "c"]).unwrap().unwrap();
-        assert_eq!(o.modbus, None);
-        let o = options(&["--uplink", "json", "--battery", "internal"]);
-        assert_eq!(o.unwrap().unwrap().modbus, None);
-        let o = options(&["--uplink", "json", "--battery", "modbus"])
-            .unwrap()
-            .unwrap();
+        assert_eq!(o.node, Wire::Internal);
+        let o = options(&["--uplink", "json", "--node", "internal"]);
+        assert_eq!(o.unwrap().unwrap().node, Wire::Internal);
+        let o = options(&["--uplink", "json", "--node", "tcp:127.0.0.1:5502"]);
         assert_eq!(
-            o.modbus,
-            Some(ModbusOptions {
-                address: "127.0.0.1:1502".parse().unwrap(),
-                profile: "profiles/sunspec.json".into(),
-            })
+            o.unwrap().unwrap().node,
+            Wire::Tcp("127.0.0.1:5502".parse().unwrap())
+        );
+        let o = options(&["--uplink", "json", "--node", "/dev/ttyS2"]);
+        assert_eq!(
+            o.unwrap().unwrap().node,
+            Wire::Serial {
+                path: "/dev/ttyS2".into(),
+                format: Format::rtu(19_200),
+            }
         );
         let o = options(&[
-            "--profile",
-            "profiles/vendor-awkward.json",
-            "--certs",
-            "c",
-            "--battery",
-            "modbus",
-            "--modbus",
-            "127.0.0.1:1600",
-        ])
-        .unwrap()
-        .unwrap();
+            "--node-parity",
+            "N",
+            "--uplink",
+            "json",
+            "--node",
+            "/dev/ttyUSB0",
+            "--node-baud",
+            "9600",
+        ]);
         assert_eq!(
-            o.modbus,
-            Some(ModbusOptions {
-                address: "127.0.0.1:1600".parse().unwrap(),
-                profile: "profiles/vendor-awkward.json".into(),
-            })
+            o.unwrap().unwrap().node,
+            Wire::Serial {
+                path: "/dev/ttyUSB0".into(),
+                format: Format {
+                    baud: 9600,
+                    parity: Parity::None,
+                    stop_bits: 2,
+                },
+            }
         );
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--node",
+            "/dev/ttyS2",
+            "--node-parity",
+            "O",
+        ]);
+        let Wire::Serial { format, .. } = o.unwrap().unwrap().node else {
+            panic!("a serial node");
+        };
+        assert_eq!((format.parity, format.stop_bits), (Parity::Odd, 1));
     }
 
     #[test]
@@ -919,64 +1099,43 @@ mod tests {
     }
 
     #[test]
-    fn modbus_options_that_dont_make_sense_are_refused() {
-        assert!(options(&["--battery", "tesla"]).is_err());
-        assert!(options(&["--battery"]).is_err());
-        assert!(options(&["--battery", "modbus", "--modbus", "localhost:1502"]).is_err());
-        assert!(options(&["--battery", "modbus", "--modbus", "127.0.0.1"]).is_err());
-        let e = options(&["--modbus", "127.0.0.1:1502"]).err().unwrap();
-        assert!(e.contains("with --battery modbus"), "{e}");
-        assert!(options(&["--profile", "p.json"]).is_err());
-    }
-
-    #[test]
-    fn the_plc_is_left_alone_unless_asked_for() {
-        let o = options(&["--uplink", "json"]).unwrap().unwrap();
-        assert_eq!(o.plc, None);
-        let o = options(&["--uplink", "json", "--plc", "10.0.0.20:502"]);
-        assert_eq!(
-            o.unwrap().unwrap().plc,
-            Some(PlcOptions {
-                address: "10.0.0.20:502".parse().unwrap(),
-                unit: 1,
-            })
-        );
-        let o = options(&[
-            "--uplink",
-            "json",
-            "--plc-unit",
-            "7",
-            "--plc",
-            "127.0.0.1:1503",
-        ]);
-        assert_eq!(o.unwrap().unwrap().plc.map(|p| p.unit), Some(7));
-        // It goes with either battery.
-        let o = options(&[
-            "--uplink",
-            "json",
-            "--battery",
-            "modbus",
-            "--plc",
-            "127.0.0.1:1503",
-        ]);
-        let o = o.unwrap().unwrap();
-        assert!(o.modbus.is_some() && o.plc.is_some());
-    }
-
-    #[test]
-    fn plc_options_that_dont_make_sense_are_refused() {
+    fn node_options_that_dont_make_sense_are_refused() {
         let refused = |args: &[&str], why: &str| {
             let mut all = vec!["--uplink", "json"];
             all.extend_from_slice(args);
             let e = options(&all).err().unwrap();
             assert!(e.contains(why), "{args:?}: {e}");
         };
-        refused(&["--plc"], "needs a value");
-        refused(&["--plc", "localhost:502"], "an IP address and port");
-        refused(&["--plc", "10.0.0.20"], "an IP address and port");
-        refused(&["--plc-unit", "1"], "--plc-unit goes with --plc");
-        for bad in ["0", "248", "256", "-1", "one"] {
-            refused(&["--plc", "10.0.0.20:502", "--plc-unit", bad], "1 to 247");
+        refused(&["--node"], "needs a value");
+        refused(&["--node", "ttyS2"], "a serial device's path");
+        refused(&["--node", "tcp:localhost:5502"], "an IP address and port");
+        refused(&["--node", "tcp:127.0.0.1"], "an IP address and port");
+        refused(&["--node-baud", "9600"], "go with a serial device");
+        refused(
+            &["--node", "tcp:127.0.0.1:5502", "--node-parity", "N"],
+            "go with a serial device",
+        );
+        refused(
+            &["--node", "/dev/ttyS2", "--node-baud", "19201"],
+            "--node-baud",
+        );
+        refused(
+            &["--node", "/dev/ttyS2", "--node-parity", "even"],
+            "E, O or N",
+        );
+    }
+
+    #[test]
+    fn the_gateways_old_battery_and_plc_options_are_refused_saying_why() {
+        for (flag, value) in [
+            ("--battery", "modbus"),
+            ("--modbus", "127.0.0.1:1502"),
+            ("--profile", "profiles/sunspec.json"),
+            ("--plc", "127.0.0.1:1504"),
+            ("--plc-unit", "1"),
+        ] {
+            let e = options(&["--uplink", "json", flag, value]).err().unwrap();
+            assert!(e.contains("is gone") && e.contains("--node"), "{flag}: {e}");
         }
     }
 }

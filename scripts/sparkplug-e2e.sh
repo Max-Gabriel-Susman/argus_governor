@@ -142,7 +142,7 @@ await "$host_log" "connected to the broker, online" 10
 gateway_pid=$!
 
 # 1. Born, with the gateway's own boot nonce.
-await "$gateway_log" "starting at 0 W, with no lease" 20
+await "$gateway_log" "the node answered: starting the uplink" 20
 nonce=$(sed -nE 's/.* boot_nonce=([0-9]+).*/\1/p' <<<"$found")
 await "$host_log" "INFO birth site=\"bench-1\" " 20
 born_nonce=$(sed -nE 's/.* boot_nonce=([0-9]+).*/\1/p' <<<"$found")

@@ -99,10 +99,10 @@ fn clock_gettime(clock: libc::clockid_t) -> io::Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::site::Site;
+    use governor_core::controller::Controller;
     use governor_core::lease::{BootNonce, Lease, LeaseStatus};
     use governor_core::units::{Vars, Watts};
-    use governor_node::site::HOST;
+    use governor_node::site::{HOST, LEASES, LIMITS, START};
     use std::cell::Cell;
 
     /// A stand-in for the kernel's two clocks, as clock_gettime(2) describes
@@ -175,7 +175,8 @@ mod tests {
     fn a_lease_received_before_a_suspend_has_run_out_after_it() {
         kernel::boot(secs(100));
         let clock = Clock::on(kernel::read).unwrap();
-        let mut site = Site::new(NONCE, clock.now());
+        // The controller the node inside the gateway runs, on this clock.
+        let mut site = Controller::new(LEASES, LIMITS, NONCE, clock.now());
         let lease = Lease {
             issuer: HOST,
             boot_nonce: NONCE,
@@ -188,7 +189,7 @@ mod tests {
         // The control loop runs every 100 ms for 3 s, up to the full setpoints.
         for _ in 0..30 {
             kernel::run(Duration::from_millis(100));
-            site.step(clock.now());
+            site.step(clock.now(), Some(START));
         }
         assert_eq!(site.output_milliwatts(), 3_000_000);
         assert_eq!(site.output_millivars(), 1_500_000);
@@ -213,7 +214,7 @@ mod tests {
                 since: Duration::from_millis(57_100)
             }
         );
-        site.step(clock.now());
+        site.step(clock.now(), Some(START));
         assert_eq!(site.output_milliwatts(), 0);
         assert_eq!(site.output_millivars(), 0);
     }
