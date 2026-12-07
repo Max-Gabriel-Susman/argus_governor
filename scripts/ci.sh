@@ -54,7 +54,8 @@
 #      against the Goldmont model: the QEMU image must report success, with
 #      its Embassy task's 100 ms timer run out on the HPET clock and woken by
 #      the APIC timer, once more on the TSC clock, and refuse an unknown time
-#      option; the hardware image must reach its Embassy task and halt; the QEMU
+#      option, and find COM3 and COM4 where QEMU's DSDT puts them; the
+#      hardware image must reach its Embassy task and halt; the QEMU
 #      image's fault drills (#UD, #GP, #BP, a page fault at page 0 and a
 #      double fault off the end of the loader's stack), each ending in its
 #      line from our own IDT; and the QEMU image booted once more with two PCIe root
@@ -314,6 +315,29 @@ if [[ "$status" -ne 1 ]] || ! grep -q "^opt/governor/time has an unknown word: o
     exit 1
 fi
 echo "ci: an unknown time option ends the run, as it should"
+
+step "COM ports from ACPI, under TCG"
+# Two more UARTs as QEMU describes them in its DSDT, both on IRQ 7 as COM3
+# and COM4 are on the box, and COM3 away from its legacy address, so only
+# the namespace can say where it is. Without them, COM1 alone.
+log="$target/com-boot.log"
+if ! scripts/qemu-run.sh --tcg "$target/boot/qemu/debug/esp" \
+    -chardev null,id=com3 -device isa-serial,index=2,iobase=0x2f0,irq=7,chardev=com3 \
+    -chardev null,id=com4 -device isa-serial,index=3,iobase=0x2e8,irq=7,chardev=com4 >"$log" 2>&1; then
+    cat "$log"
+    echo "ci: the QEMU image with COM3 and COM4 didn't report success" >&2
+    exit 1
+fi
+for expect in \
+    "$target/qemu-boot.log|COM ports: COM1 at 0x3f8 on IRQ 4 (ACPI's COM1), COM2 none, COM3 none, COM4 none" \
+    "$log|COM ports: COM1 at 0x3f8 on IRQ 4 (ACPI's COM1), COM2 none, COM3 at 0x2f0 on IRQ 7 (ACPI's COM3), COM4 at 0x2e8 on IRQ 7 (ACPI's COM4)"; do
+    if ! tr -d '\r' <"${expect%%|*}" | grep -Fqx "${expect#*|}"; then
+        cat "${expect%%|*}"
+        echo "ci: no line: ${expect#*|}" >&2
+        exit 1
+    fi
+done
+tr -d '\r' <"$log" | grep "^COM ports: "
 
 step "Fault drills under TCG"
 # The QEMU image raises a fault on purpose when fw_cfg's opt/governor/fault

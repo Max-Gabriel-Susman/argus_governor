@@ -22,10 +22,6 @@ pub const PIC_BASE: u8 = 0xE0;
 /// The local APIC timer's vector, for the time driver's wake-ups.
 pub const TIMER_VECTOR: u8 = 0x40;
 
-/// The COM ports' ISA IRQs: COM1's, COM2's, and the one COM3 and COM4 share
-/// on the box.
-pub const COM_IRQS: [u8; 3] = [4, 3, 7];
-
 /// How the local APIC is reached, once [`init`] has run: 0 before, 1 for
 /// x2APIC, otherwise the xAPIC page's address.
 static ACCESS: AtomicU64 = AtomicU64::new(0);
@@ -35,8 +31,9 @@ pub struct Setup {
     pub x2apic: bool,
     pub apic_id: u32,
     pub apic_version: u8,
-    /// Each COM IRQ's GSI, or None where no I/O APIC routes it.
-    pub routes: [Option<u32>; COM_IRQS.len()],
+    /// The COM ports' IRQs, each once, COM1's first, with the GSI it
+    /// arrives at, or None where no I/O APIC routes it.
+    pub routes: [Option<(u8, Option<u32>)>; 4],
 }
 
 /// Why the interrupts couldn't be set up.
@@ -73,7 +70,9 @@ pub fn end_of_interrupt() {
 
 /// Sets the controllers up, with interrupts masked in the CPU. `x2apic`
 /// says whether to switch the APIC to x2APIC mode, which the CPU must have.
-pub fn init(devices: &Devices, x2apic: bool) -> Result<Setup, Problem> {
+/// `com_irqs` are COM1's to COM4's ISA IRQs; COM1's is unmasked, and the
+/// others wait, masked, for their drivers.
+pub fn init(devices: &Devices, x2apic: bool, com_irqs: [u8; 4]) -> Result<Setup, Problem> {
     // SAFETY: a PC has the 8259s, and interrupts are masked.
     pic::remap_and_mask(&mut unsafe { pic::PortIo::new() }, PIC_BASE);
     for vector in pic::spurious_vectors(PIC_BASE) {
@@ -101,24 +100,29 @@ pub fn init(devices: &Devices, x2apic: bool) -> Result<Setup, Problem> {
     let destination = u8::try_from(apic_id).map_err(|_| Problem::WideApicId(apic_id))?;
 
     // Every input of every I/O APIC masked, then the COM IRQs routed to the
-    // boot CPU. Only COM1's is unmasked: the others wait for their drivers.
+    // boot CPU, each once (COM3 and COM4 share one on the box).
     for io in devices.ioapics.iter().flatten() {
         // SAFETY: the MADT's address for this I/O APIC, mapped uncached by
         // the loader's tables, and only this code uses it.
         IoApic::new(unsafe { Mmio::new(io.address) }, io.gsi_base).mask_all();
     }
-    let mut routes = [None; COM_IRQS.len()];
-    for (route, irq) in routes.iter_mut().zip(COM_IRQS) {
+    let mut routes = [None; 4];
+    for (n, irq) in com_irqs.into_iter().enumerate() {
+        if com_irqs[..n].contains(&irq) {
+            continue;
+        }
         let (gsi, flags) = devices.isa_irq(irq);
-        let entry = ioapic::redirection(ISA_BASE + irq, flags, destination, irq != 4);
+        let entry = ioapic::redirection(ISA_BASE + irq, flags, destination, n != 0);
+        let mut routed = None;
         for io in devices.ioapics.iter().flatten() {
             // SAFETY: as above.
             let mut ioapic = IoApic::new(unsafe { Mmio::new(io.address) }, io.gsi_base);
             if ioapic.routes(gsi) {
                 ioapic.set(gsi, entry);
-                *route = Some(gsi);
+                routed = Some(gsi);
             }
         }
+        routes[n] = Some((irq, routed));
     }
     Ok(Setup {
         x2apic,

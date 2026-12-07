@@ -28,6 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_time::{Instant, Timer};
 use governor_platform::clock;
+use governor_platform::comports;
 use governor_platform::cpuid::{self, CpuInfo, ThisCpu};
 use governor_platform::devices::Devices;
 use governor_platform::frames::Kept;
@@ -106,7 +107,30 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
     #[cfg(not(feature = "qemu"))]
     let limits = governor_platform::clock::Limits::default();
     let x2apic = cpu.has(&cpuid::X2APIC) && !limits.xapic;
-    let setup = match interrupts::init(&devices, x2apic) {
+
+    // The COM ports, from the ACPI namespace or the legacy addresses.
+    let com_ports = comports::assign(&devices.uarts, |base| {
+        // SAFETY: on a PC, a legacy COM address belongs to a 16550 or to
+        // nothing, as does an address ACPI gives a PNP0501 device; only the
+        // scratch register is touched, so COM1 carries on undisturbed.
+        unsafe { uart16550::responds(base) }
+    });
+    let _ = writeln!(
+        SerialWriter(&mut com1),
+        "{}",
+        comports::Report {
+            ports: &com_ports,
+            found: &devices.uarts,
+        }
+    );
+    let mut com_irqs = comports::DEFAULT_IRQS;
+    for (irq, port) in com_irqs.iter_mut().zip(&com_ports) {
+        if let Some(port) = port {
+            *irq = port.irq;
+        }
+    }
+
+    let setup = match interrupts::init(&devices, x2apic, com_irqs) {
         Ok(setup) => setup,
         Err(problem) => panic!("no interrupts: {problem}"),
     };
@@ -117,13 +141,13 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         setup.apic_version,
         if setup.x2apic { "x2APIC" } else { "xAPIC" },
     );
-    for (irq, route) in interrupts::COM_IRQS.iter().zip(setup.routes) {
+    for (n, (irq, route)) in setup.routes.into_iter().flatten().enumerate() {
         let _ = match route {
             Some(gsi) => write!(
                 SerialWriter(&mut com1),
                 " IRQ {irq} (GSI {gsi}) to {:#x}{},",
                 interrupts::ISA_BASE + irq,
-                if *irq == 4 { "" } else { " masked" },
+                if n == 0 { "" } else { " masked" },
             ),
             None => write!(SerialWriter(&mut com1), " IRQ {irq} nowhere,"),
         };
@@ -152,7 +176,8 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
             plan: &time.plan,
         }
     );
-    governor_platform::idt::set_handler(interrupts::ISA_BASE + 4, com1_interrupt);
+    let com1_vector = interrupts::ISA_BASE + com_irqs[0];
+    governor_platform::idt::set_handler(com1_vector, com1_interrupt);
     com1.request_interrupt();
     // SAFETY: every vector that can arrive now has a handler or reaches the
     // IDT's default, which reports it.
@@ -162,12 +187,12 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
         COM1_INTERRUPTS.load(Ordering::Acquire) > 0
     });
     if !arrived {
-        panic!("COM1's IRQ 4 never arrived");
+        panic!("COM1's IRQ {} never arrived", com_irqs[0]);
     }
     let _ = writeln!(
         SerialWriter(&mut com1),
-        "COM1's IRQ 4 arrived through the I/O APIC at vector {:#x}",
-        interrupts::ISA_BASE + 4
+        "COM1's IRQ {} arrived through the I/O APIC at vector {com1_vector:#x}",
+        com_irqs[0]
     );
 
     // An Embassy task. COM1 moves into it, and the executor runs until the
@@ -184,7 +209,7 @@ extern "sysv64" fn _start(handoff: *const Handoff) -> ! {
 /// COM1's interrupts so far.
 static COM1_INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 
-/// COM1's IRQ 4: quiets the UART again, counts, and ends the interrupt.
+/// COM1's IRQ: quiets the UART again, counts, and ends the interrupt.
 fn com1_interrupt(_frame: &Frame) {
     // SAFETY: COM1 is a 16550; its interrupt registers are only touched by
     // request_interrupt, before this, and here.

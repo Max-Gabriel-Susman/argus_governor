@@ -7,9 +7,11 @@
 //! from the TCG PC Client Platform TPM Profile specification, which fixes
 //! them at 0xFED40000, five 4 KiB localities, for both the FIFO and the CRB
 //! interface; they're mapped only when there's a TPM2 table. Memory BARs
-//! come from the PCI scan.
+//! come from the PCI scan. The COM ports the namespace describes come from
+//! the DSDT and the SSDTs (see the comports module).
 
 use crate::acpi::{self, Ecam, MadtEntry, RootTables, Tables};
+use crate::comports::{self, Found};
 use crate::pci::{self, Config, Kind};
 use crate::phys::Physical;
 
@@ -53,6 +55,8 @@ pub struct Devices {
     pub hpet: Option<u64>,
     pub ecam: Option<Ecam>,
     pub tpm: bool,
+    /// The PNP0501 devices in the DSDT and the SSDTs.
+    pub uarts: Found,
 }
 
 impl Devices {
@@ -86,6 +90,14 @@ impl Devices {
         devices.hpet = acpi::find(tables, b"HPET", |hpet| acpi::hpet_base(hpet)).flatten();
         devices.ecam = acpi::ecam(tables);
         devices.tpm = acpi::find(tables, b"TPM2", |_| ()).is_some();
+        tables.dsdt(&mut |dsdt| comports::scan(dsdt, &mut devices.uarts));
+        for i in 0..tables.count() {
+            tables.with(i, &mut |table| {
+                if acpi::signature(table) == Some(*b"SSDT") {
+                    comports::scan(table, &mut devices.uarts);
+                }
+            });
+        }
         devices
     }
 
@@ -170,6 +182,18 @@ mod tests {
             f(&self.0[i]);
             true
         }
+
+        /// The DSDT is in the list too, here, though a real root table
+        /// never lists it.
+        fn dsdt(&self, f: &mut dyn FnMut(&dyn acpi::Bytes)) -> bool {
+            match self.0.iter().find(|t| t.starts_with(b"DSDT")) {
+                Some(dsdt) => {
+                    f(dsdt);
+                    true
+                }
+                None => false,
+            }
+        }
     }
 
     #[test]
@@ -237,5 +261,56 @@ mod tests {
         body.extend(0x1_0000_0000u64.to_le_bytes());
         let tables = List(vec![table(b"APIC", 4, &body)]);
         assert_eq!(Devices::from_tables(&tables).local_apic(), 0x1_0000_0000);
+    }
+
+    /// Device (NAME) { Name (_HID, EisaId ("PNP0501")) Name (_CRS, { IO
+    /// (base) IRQNoFlags (irq) }) }, with lengths under 64 bytes.
+    fn uart_device(name: &[u8; 4], base: u16, irq: u8) -> Vec<u8> {
+        let mut template = vec![0x47, 0x01];
+        template.extend(base.to_le_bytes());
+        template.extend(base.to_le_bytes());
+        template.extend([0x01, 0x08, 0x22]);
+        template.extend((1u16 << irq).to_le_bytes());
+        template.extend([0x79, 0x00]);
+        let mut body = name.to_vec();
+        body.extend([0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x05, 0x01]);
+        body.extend([0x08, b'_', b'C', b'R', b'S', 0x11, template.len() as u8 + 3]);
+        body.extend([0x0A, template.len() as u8]);
+        body.extend(template);
+        let mut device = vec![0x5B, 0x82, body.len() as u8 + 1];
+        device.extend(body);
+        device
+    }
+
+    #[test]
+    fn com_ports_come_from_the_dsdt_and_the_ssdts() {
+        let tables = List(vec![
+            table(b"DSDT", 2, &uart_device(b"COM1", 0x3F8, 4)),
+            table(b"SSDT", 2, &uart_device(b"UAR3", 0x3E8, 7)),
+        ]);
+        let uarts = Devices::from_tables(&tables).uarts.uarts;
+        let found: Vec<_> = uarts
+            .iter()
+            .flatten()
+            .map(|u| (u.name, u.base, u.irq))
+            .collect();
+        assert_eq!(
+            found,
+            [(*b"COM1", 0x3F8, Some(4)), (*b"UAR3", 0x3E8, Some(7))]
+        );
+    }
+
+    #[test]
+    fn the_fadt_points_to_the_dsdt() {
+        let mut fadt = crate::acpi::build::fadt(0x608);
+        fadt[40..44].copy_from_slice(&0x7FB0_0000u32.to_le_bytes());
+        assert_eq!(acpi::fadt_dsdt(&fadt[..]), Some(0x7FB0_0000));
+        fadt[140..148].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            acpi::fadt_dsdt(&fadt[..]),
+            Some(0x1_0000_0000),
+            "X_DSDT wins"
+        );
+        assert_eq!(acpi::fadt_dsdt(&crate::acpi::build::fadt(0x608)[..]), None);
     }
 }

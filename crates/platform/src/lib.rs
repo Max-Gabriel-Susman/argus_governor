@@ -11,6 +11,7 @@
 pub mod acpi;
 pub mod apic;
 pub mod clock;
+pub mod comports;
 pub mod cpuid;
 pub mod devices;
 pub mod drill;

@@ -258,6 +258,24 @@ pub trait Tables {
     /// Calls `f` with table `i`'s bytes, as long as its header says. False,
     /// without calling `f`, if the table can't be read.
     fn with(&self, i: usize, f: &mut dyn FnMut(&dyn Bytes)) -> bool;
+
+    /// Calls `f` with the DSDT, which the FADT points to rather than the
+    /// root table. False, without calling `f`, if there's none to read.
+    fn dsdt(&self, f: &mut dyn FnMut(&dyn Bytes)) -> bool {
+        let _ = f;
+        false
+    }
+}
+
+/// The DSDT's address from the FADT: X_DSDT (offset 140) where it's filled
+/// in, otherwise the 32-bit DSDT field (offset 40).
+pub fn fadt_dsdt(fadt: &(impl Bytes + ?Sized)) -> Option<u64> {
+    if fadt.len() >= 148
+        && let Some(address) = u64_at(fadt, 140).filter(|&a| a != 0)
+    {
+        return Some(address);
+    }
+    u32_at(fadt, 40).filter(|&a| a != 0).map(u64::from)
 }
 
 /// The tables a root table lists, in physical memory.
@@ -291,9 +309,23 @@ impl<P: Physical> Tables for RootTables<'_, P> {
     }
 
     fn with(&self, i: usize, f: &mut dyn FnMut(&dyn Bytes)) -> bool {
-        let Some(address) = self.entry(i).filter(|&a| a != 0) else {
-            return false;
-        };
+        match self.entry(i).filter(|&a| a != 0) {
+            Some(address) => self.at(address, f),
+            None => false,
+        }
+    }
+
+    fn dsdt(&self, f: &mut dyn FnMut(&dyn Bytes)) -> bool {
+        match find(self, b"FACP", |fadt| fadt_dsdt(fadt)).flatten() {
+            Some(address) => self.at(address, f),
+            None => false,
+        }
+    }
+}
+
+impl<P: Physical> RootTables<'_, P> {
+    /// Calls `f` with the table at `address`, as long as its header says.
+    fn at(&self, address: u64, f: &mut dyn FnMut(&dyn Bytes)) -> bool {
         let mut header = [0; HEADER_LEN];
         if !self.memory.read(address, &mut header) {
             return false;
