@@ -127,7 +127,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         field,
         battery,
     };
-    check(&config)?;
+    let budget = check(&config)?;
     let mut bytes = [0; MAX_ENCODED];
     let n = config
         .encode(&mut bytes)
@@ -140,23 +140,34 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     std::fs::write(&out, &bytes[..n]).map_err(|e| format!("{out}: {e}"))?;
     println!("{}", Described(&config));
+    if let Some(budget) = budget {
+        // The shortest lease the worst cycle fits, by Budget::fits_lease.
+        println!(
+            "the field bus's worst cycle: {} ms ({} ms on the wire, {} ms more if every slave stops answering), which fits leases of {} ms or longer",
+            budget.worst().as_millis(),
+            budget.wire.as_millis(),
+            budget.lost.as_millis(),
+            budget.worst().saturating_mul(4).as_millis(),
+        );
+    }
     Ok(())
 }
 
-/// Refuses what the node would refuse at its start.
-fn check(config: &Config) -> Result<(), String> {
+/// Refuses what the node would refuse at its start, and gives the field
+/// bus's budget when there is one.
+fn check(config: &Config) -> Result<Option<field::Budget>, String> {
     match (&config.field, &config.battery) {
         (None, Battery::Field { .. }) => {
             Err("a battery on the field bus needs --field".to_string())
         }
-        (None, Battery::Simulated) => Ok(()),
+        (None, Battery::Simulated) => Ok(None),
         (Some(field), battery) => {
             let battery = match battery {
                 Battery::Simulated => None,
                 Battery::Field { unit, profile } => Some((*unit, *profile)),
             };
             Master::new(field.bus, field.plc, battery, Instant::ZERO)
-                .map(|_| ())
+                .map(|master| Some(master.budget()))
                 .map_err(|refused| refused.to_string())
         }
     }
