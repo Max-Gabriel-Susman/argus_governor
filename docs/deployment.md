@@ -22,8 +22,8 @@
 | `deploy/governor-tunnel.service.d/relay.conf.example` | A drop-in naming the relay's address, the one place the tunnel may reach |
 | `deploy/governor-reaper.service` | The reaper, bound to the gateway's sshd: it ends sessions past their grant or revoked, with only the capabilities to see and end sshd's processes |
 | `deploy/tpm-site-key.sh` | The site's TLS key in the TPM: makes it, prints its public half, signs with it |
-| `deploy/governor-node.service` | The KVM option ([the README](../README.md#the-kvm-option)): the node as a KVM guest, QEMU as `governor-node` with only `/dev/kvm` and the serial ports and loopback only, settings in `/etc/governor/node.env`. Not used in the main configuration, where the node runs on the bare metal |
-| `deploy/node-kvm.sh` | What that unit runs: `prepare` as root, which sets the passed-through ports' receive FIFOs to interrupt at every byte, then `run`, the guest; `print` shows its QEMU command line |
+| `deploy/governor-node.service` | The KVM option ([the README](../README.md#the-kvm-option)): the node as a KVM guest, QEMU as `governor-node` with only `/dev/kvm`, the serial ports and VFIO's devices, and loopback only, settings in `/etc/governor/node.env`. Not used in the main configuration, where the node runs on the bare metal |
+| `deploy/node-kvm.sh` | What that unit runs: `prepare` as root, which sets the passed-through ports' receive FIFOs to interrupt at every byte and, with `NODE_NIC`, checks the second I210's IOMMU group and hands it to vfio-pci ([docs/nic.md](nic.md#the-kvm-option)), then `run`, the guest; `print` shows its QEMU command line |
 
 ## Installing (not run yet)
 

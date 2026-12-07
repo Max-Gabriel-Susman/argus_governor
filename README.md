@@ -50,7 +50,7 @@ This is a learning and portfolio project. The lease timeout and the local limits
 | Netboot | The image over PXE from the workstation: `cargo xtask netboot`, dnsmasq on a dedicated adapter, and a unit bound to it | Built, checked in QEMU and in CI's container, not run on the workstation or the box: [docs/netboot.md](docs/netboot.md), a PXE boot from QEMU's own TFTP server in `scripts/ci.sh`, and dnsmasq run with the bench's config on a veth pair, its DHCP offers and TFTP checked |
 | 5 Control on the node | The core on bare-metal Embassy, with Modbus RTU to the gateway on COM3 and to the field on COM2, the 16550 with parity and RTU's timing, the control step in the timer's interrupt, and a watchdog as the backstop | Built, checked in QEMU under TCG, not run on the box: the node as Embassy tasks in the kernel, the gateway's [link to it](#the-nodes-link) and the node's field bus, each with its rules apart from its I/O and unit and property tests; the node in QEMU under the [outage drill](#the-outage-drill), driving the battery simulator over RTU on a simulated field bus with each profile; the [KVM option](#the-kvm-option); and the [watchdog](#the-watchdog), the firmware's reset of a hung node checked against QEMU's TCO by `scripts/watchdog-check.sh`. RS-485 on COM2, the line's timing on real wires, the Super I/O's watchdog and JWD1 wait for the box |
 | 6 The node's updates | The kernel signed and checked by the loader, two slots with a fallback, the security floor, netboot from the Level 3 host with both slots there, and the updater taking the node's kernel through a trial | Built, checked in QEMU under TCG, not run on the box: [docs/signed-boot.md](docs/signed-boot.md) (the kernel signed with Ed25519 at build time, the loader's choice between the slots and its built-in kernel, the floor in a UEFI variable, and the watchdog armed for a kernel on trial), the node's [boot block and restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node), the updater's [node trial](docs/ota.md#the-nodes-kernel), and three checks in `scripts/ci.sh`: `signed-boot-check.sh`, `node-restart-check.sh` and the [node update drill](docs/ota.md#the-node-update-drill), where a good kernel is confirmed, a forged one and one below the floor are refused, and a kernel that never starts its node and one that hangs are rolled back, the node reset by QEMU's TCO each time. The box's PXE boot, its flash keeping the floor and its Super I/O's watchdog are on the checkoff list |
-| 7 The node's network | An I210 driver with Modbus TCP and no OS | Planned: described in [docs/roadmap.md](docs/roadmap.md) |
+| 7 The node's network | An I210 driver with Modbus TCP and no OS | The driver is built, checked in QEMU under TCG, not run on the box; Modbus TCP over it is not built: [docs/nic.md](docs/nic.md), `governor_nic` for QEMU's `igb` (an 82576) and the I210 behind one trait, `no_std`, with the embassy-net-driver interface, MSI, IEEE 1588 timestamps both ways and the I210's LaunchTime, tested against a simulated device; the kernel's port check, which `scripts/nic-check.sh` runs on two `igb` ports in CI's `ubuntu:24.04` job (frames echoed, PTP Syncs answered with both timestamps); and the KVM option's passthrough of the second I210 with VFIO, its IOMMU group checked first. The I210's own bring-up, LaunchTime on the wire and VFIO on the box are on the checkoff list. embassy-net and Modbus TCP wait on a licensing choice (smoltcp is 0BSD) |
 | DNP3 | The site as a DNP3 outstation, its store-and-forward mapped onto event classes, unsolicited responses, confirmations and integrity polls | Planned: described in [docs/dnp3.md](docs/dnp3.md), from public descriptions of IEEE 1815. No code, and the dependency policy bans the `dnp3` crate |
 
 Next: the node on the box: COM2's RS-485 check, RTU's timing on the real lines and the watchdog's reset through JWD1. Then milestone 6, the node's updates.
@@ -90,7 +90,7 @@ So the console is on the connector labeled COM4, and COM2's RS-485 should be on 
 ```text
 argus_governor/
 ├── .cargo/config.toml          the `cargo xtask` alias
-├── .github/workflows/ci.yml    CI: runs scripts/ci.sh on every push, and weekly
+├── .github/workflows/ci.yml    CI: runs scripts/ci.sh on every push, and weekly, and the network driver's check in Ubuntu 24.04
 ├── .github/workflows/fuzz.yml  the fuzz targets, weekly and by hand, on a pinned nightly
 ├── Cargo.toml                  workspace and pinned dependency versions
 ├── Cargo.lock
@@ -162,6 +162,7 @@ argus_governor/
 │   ├── kernel/                 governor_kernel (x86_64-unknown-none), carried inside the loader
 │   │   └── src/
 │   │       ├── main.rs             the entry point: the Handoff, the interrupt controllers, the time base, the task
+│   │       ├── nic.rs              the port check: the igb-family ports found, brought up with MSI, and their tasks
 │   │       ├── executor.rs         raw Embassy executor: the __pender, and the loop that polls or halts
 │   │       ├── interrupts.rs       both 8259s masked, the local APIC, and the I/O APIC routing the COM ports
 │   │       ├── node.rs             the node's tasks and its serial lines, the control step's caller, and its status line
@@ -207,6 +208,20 @@ argus_governor/
 │   │       ├── mosquitto.conf      that mosquitto's config, with the port filled in by the test
 │   │       ├── properties.rs       property tests for the codec and the session
 │   │       └── tls.rs              the TLS client against a server in the test, certificates from openssl
+│   ├── nic/                    governor_nic: the igb-family network driver, QEMU's 82576 and the I210 (docs/nic.md)
+│   │   └── src/
+│   │       ├── device.rs           the port: bring-up, the rings, timestamps, LaunchTime and embassy-net-driver
+│   │       ├── variant.rs          what differs between the 82576 and the I210: IDs, NVM, PHY, queues, the time
+│   │       ├── steps.rs            register steps (write, set, clear, poll, pause), run against any registers
+│   │       ├── regs.rs             the registers and bits the driver uses
+│   │       ├── desc.rs             advanced descriptors, built and read
+│   │       ├── ring.rs             the rings' indices, without I/O
+│   │       ├── nvm.rs              the NVM through EERD, with the I210's semaphore, and its checksum
+│   │       ├── mdio.rs             the PHY's registers through MDIC
+│   │       ├── ptp.rs              PTP messages, the timestamp registers' steps, and LaunchTime's field and steps
+│   │       ├── reflector.rs        the port check's protocol: echoes, Sync reports, Syncs and Follow_Ups
+│   │       ├── waker.rs            the waker a task and the port's interrupt share
+│   │       └── fake.rs             a simulated device, for the tests
 │   ├── node/                   governor_node: the node's rules for its serial links, without I/O
 │   │   └── src/
 │   │       ├── lib.rs
@@ -244,7 +259,7 @@ argus_governor/
 │   │       ├── ioapic.rs           the I/O APIC's redirection table
 │   │       ├── msr.rs              model-specific registers and the TSC
 │   │       ├── paging.rs           our own page tables: RAM and the devices, devices uncached, only code executable
-│   │       ├── pci.rs              the PCI scan through ECAM: IDs, classes and BAR sizes
+│   │       ├── pci.rs              the PCI scan through ECAM: IDs, classes and BAR sizes; capabilities and MSI
 │   │       ├── phys.rs             physical memory access, refused past what the CPU addresses
 │   │       ├── pic.rs              the two 8259s, remapped and masked
 │   │       ├── port.rs             x86 I/O port access
@@ -409,7 +424,9 @@ argus_governor/
 │   ├── attest-check.sh         the node's attestation in QEMU with swtpm: the quote verified, refused and the lease withheld
 │   ├── linux-report.sh         what Linux sees on the box, in the inventory's format
 │   ├── mutants.sh              mutation testing of the library crates with cargo-mutants, by hand, not in CI
-│   ├── node-kvm-check.sh       the KVM option's launch script without KVM: its refusals, its command line, and a boot under TCG
+│   ├── nic-check.sh            the network driver on two of QEMU's igb ports: echoes and PTP timestamps (QEMU 8.0 or later)
+│   ├── nic-check.py            its wire side, and with --interface the same check on the box's port over a cable
+│   ├── node-kvm-check.sh       the KVM option's launch script without KVM: its refusals, its command line, VFIO's checks, and a boot under TCG
 │   ├── node-restart-check.sh   the gateway's restart request in QEMU: a stale one dropped, the node's own taken and the node booted again
 │   ├── node-update-drill.sh    the updater taking the node's kernel through five cases, with the node netbooted in QEMU
 │   ├── plc-check.sh            compiles the PLC's trip with STruC++ as the editor does and checks it; with bench, the Opta over Modbus
@@ -578,8 +595,8 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 6. both images, debug and release;
 7. a scan of those builds for instructions the box lacks: AVX and everything after it, BMI1, BMI2 and LZCNT;
 8. both images booted under TCG: the QEMU image must report success, with its Embassy task's four 25 ms timers run out on the HPET clock and each woken by the APIC timer (the CPU halted at least four times, so every interrupt was ended), once more on the TSC clock through a test option, and must refuse an unknown test option; must find COM3 and COM4 where QEMU's DSDT puts them; must boot over PXE from QEMU's TFTP server, staged by `cargo xtask netboot`; must end each fault drill, in the loader and in the kernel (#UD, #GP, #BP, a page fault at page 0, a double fault off the end of the stack), with its line from our own IDT; and must boot again with a PCIe root port holding a virtio device and another holding an e1000e, where the inventory must show the ACPI tables' checksums good and both devices with their BARs and sizes. The hardware image must reach its Embassy task and halt;
-9. the [KVM option](#the-kvm-option)'s launch script (`scripts/node-kvm-check.sh`): its refusals, the command line it prints, its `prepare` against a stand-in for sysfs, and the hardware image with a node configuration booted through it under TCG, with a gateway hearing the node on COM3;
-10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL; then the loader's [choice of signed kernel](docs/signed-boot.md) (`scripts/signed-boot-check.sh`): the slots, the fallbacks, the security floor kept across boots, and the slots over TFTP; the gateway's [restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node) (`scripts/node-restart-check.sh`): a stale one dropped, and the node's own taken, the node reset and booted again; [Secure Boot](docs/secure-boot.md) with test keys enrolled into OVMF's Secure Boot build (`scripts/secure-boot-check.sh`): the enrollment app's refusals, a signed loader booting and unsigned, altered and other-key loaders refused; and the node's [attestation](docs/attestation.md) with swtpm (`scripts/attest-check.sh`): the measurement, an unpinned quote, a wrong PCR 7, a verified start before and after a restart, a nonce replaced after the loader read it, the key's name against tpm2-tools', and a node with no TPM, with the leases withheld where they must be;
+9. the [KVM option](#the-kvm-option)'s launch script (`scripts/node-kvm-check.sh`): its refusals, the command line it prints, its `prepare` against a stand-in for sysfs (the serial ports' receive triggers, and the NIC's checks and hand-over to vfio-pci), and the hardware image with a node configuration booted through it under TCG, with a gateway hearing the node on COM3;
+10. the node's [watchdog](#the-watchdog) in QEMU under TCG (`scripts/watchdog-check.sh`): a WDAT for q35's TCO handed to the firmware, the node fed while healthy, and reset by the TCO when a task never yields, when interrupts are masked, and in the hardware image built with GOVERNOR_STALL; then the loader's [choice of signed kernel](docs/signed-boot.md) (`scripts/signed-boot-check.sh`): the slots, the fallbacks, the security floor kept across boots, and the slots over TFTP; the gateway's [restart request](docs/register-map.md#the-link-between-the-gateway-and-the-node) (`scripts/node-restart-check.sh`): a stale one dropped, and the node's own taken, the node reset and booted again; [Secure Boot](docs/secure-boot.md) with test keys enrolled into OVMF's Secure Boot build (`scripts/secure-boot-check.sh`): the enrollment app's refusals, a signed loader booting and unsigned, altered and other-key loaders refused; and the node's [attestation](docs/attestation.md) with swtpm (`scripts/attest-check.sh`): the measurement, an unpinned quote, a wrong PCR 7, a verified start before and after a restart, a nonce replaced after the loader read it, the key's name against tpm2-tools', and a node with no TPM, with the leases withheld where they must be; and the [network driver](docs/nic.md) on two of QEMU's `igb` ports (`scripts/nic-check.sh`), which needs QEMU 8.0 or later and so says SKIP in Ubuntu 22.04 and runs in CI's `ubuntu:24.04` job;
 11. the dependency policy in `deny.toml` (`cargo deny`);
 12. the [outage drill](#the-outage-drill) (`scripts/outage-drill.sh`);
 13. the outage drill [over Sparkplug](#over-sparkplug) (`scripts/outage-drill.sh --sparkplug`);
@@ -611,6 +628,7 @@ Each is written out as a table: the built ones beside the code they describe, an
 - [The reaper's sessions](docs/remote-access.md#the-reaper): watched from the accepted line until the grant's end or its revocation, each ended once, in `crates/access/src/reaper.rs`, with no I/O; `governor_reaper` follows sshd's log and ends the processes.
 - [The watchdog's feeding](#the-watchdog): feeding, waiting and starving, in `governor_node::watchdog`, with no I/O; the node's control step acts on it.
 - [The PLC's trip](docs/register-map.md#its-states): tripped, starting, running and stopping, a CASE over an explicit state in `plc/governor_plc/pous/programs/trip.st`, checked row by row by `plc/check_trip.py`.
+- [A port's waker](docs/nic.md#interrupts): waiting, registering and waking, in `crates/nic/src/waker.rs`, so a task and the port's interrupt can share it without a lock; its tests take each interleaving of a registration and a wake.
 
 ## Leases and limits
 
@@ -1287,12 +1305,13 @@ With the board's own watchdog off in setup (step 2 above) and JWD1 on its reset 
 
 **Built, checked in QEMU under TCG, not run on the box or under KVM.** The box can also run the node as a KVM guest on its own Ubuntu, on the M.2 SSD, beside the gateway. The bare metal stays the main configuration; the guest is a fallback if the node misbehaves there, and a way to run the node's image on the box with Linux's tools around it. It costs what the main configuration avoids: Ubuntu under the node, and RTU's timing at one remove (below).
 
-`deploy/node-kvm.sh` starts the guest and `deploy/governor-node.service` runs it under systemd as the user `governor-node`, with nothing but `/dev/kvm` and the serial ports, and loopback only. The guest is the hardware image built as [above](#the-nodes-image), its ESP read-only behind a throwaway overlay, and it gets:
+`deploy/node-kvm.sh` starts the guest and `deploy/governor-node.service` runs it under systemd as the user `governor-node`, with nothing but `/dev/kvm`, the serial ports and VFIO's devices, and loopback only. The guest is the hardware image built as [above](#the-nodes-image), its ESP read-only behind a throwaway overlay, and it gets:
 
 - the CPU model `Denverton-v2` with the invariant TSC added (`NODE_CPU_FLAGS`, `+feature` or `-feature` words only), never `host` or `max`;
 - one vCPU and 1 GiB: the node runs on the boot CPU alone;
 - COM1 on the script's output, so the node's status line goes to the journal;
-- COM2, the field bus, and COM3, the gateway's link, at the box's own addresses and IRQs (0x2F8 on IRQ 3, 0x3E8 on IRQ 7), each passed through from one of the host's serial ports (`NODE_COM2`, `/dev/ttyS1` by default, and `NODE_COM3`, `/dev/ttyS2`), so the guest's line settings (19200 8E1) reach the real UART. With the gateway on the same box, COM3 can be a loopback socket instead (`NODE_COM3=listen:127.0.0.1:1511`, and the gateway's `--node tcp:127.0.0.1:1511`), with no cable.
+- COM2, the field bus, and COM3, the gateway's link, at the box's own addresses and IRQs (0x2F8 on IRQ 3, 0x3E8 on IRQ 7), each passed through from one of the host's serial ports (`NODE_COM2`, `/dev/ttyS1` by default, and `NODE_COM3`, `/dev/ttyS2`), so the guest's line settings (19200 8E1) reach the real UART. With the gateway on the same box, COM3 can be a loopback socket instead (`NODE_COM3=listen:127.0.0.1:1511`, and the gateway's `--node tcp:127.0.0.1:1511`), with no cable;
+- with `NODE_NIC` set to its PCI address, the box's second I210, the field network, passed through with VFIO once `prepare` has checked its IOMMU group ([docs/nic.md](docs/nic.md#the-kvm-option)). Nothing in the node uses it until Modbus TCP is built.
 
 ```bash
 sudo install -d /opt/governor/node /opt/governor/deploy /etc/governor
@@ -1312,7 +1331,7 @@ What passthrough does to RTU's timing, worked out from how QEMU and Linux's seri
 - **Receiving.** The node times RTU's silences from when bytes reach the guest, which is when the host's UART interrupts and QEMU passes them on. A 16550 interrupts at 8 or 14 bytes by default, so a long frame would arrive in pieces with false silences between them, and a silence over 1.5 characters inside a frame drops it. `node-kvm.sh prepare`, which the unit runs as root first, sets each passed-through port's receive FIFO to interrupt at every byte (`/sys/class/tty/ttySN/rx_trig_bytes`). What's left is the host's interrupt and scheduling latency, which has to stay under 1.5 characters (860 us at 19200 baud). A dropped frame costs a retry on the field bus, or a relayed lease the gateway settles from the telemetry; the CRC still guards every frame, so it never costs a wrong value.
 - **The control step.** It runs from the guest's local APIC timer, which KVM emulates; a host that deschedules the vCPU delays it. A drop-in can pin the guest to a core with `CPUAffinity=`.
 
-So the box's first run under KVM is a measurement: an hour at the field bus's settings, comparing the status line's `link_dropped`, `field_dropped` and `widest_step_ms` with the bare-metal node's. `scripts/node-kvm-check.sh`, which `scripts/ci.sh` runs, checks the script without KVM: what it refuses, the command line it prints, `prepare` against a stand-in for sysfs, and a boot under TCG of the hardware image with a node configuration, through `node-kvm.sh run --tcg`, with a gateway hearing the node on COM3.
+So the box's first run under KVM is a measurement: an hour at the field bus's settings, comparing the status line's `link_dropped`, `field_dropped` and `widest_step_ms` with the bare-metal node's. `scripts/node-kvm-check.sh`, which `scripts/ci.sh` runs, checks the script without KVM: what it refuses, the command line it prints, `prepare` against a stand-in for sysfs, the NIC's checks and its hand-over to vfio-pci there, and a boot under TCG of the hardware image with a node configuration, through `node-kvm.sh run --tcg`, with a gateway hearing the node on COM3.
 
 ## How it boots
 
@@ -1472,7 +1491,7 @@ The firmware started its built-in UEFI shell instead of the stick. Type `map -r`
 
 - Milestone 5, built and checked in QEMU: its runs on the box (RS-485 on COM2, RTU's timing on real wires, and the Super I/O's watchdog through JWD1).
 - Milestone 6: a signature on the kernel with A/B fallback, the node's updates over netboot, Secure Boot with keys of our own, and the TPM's measurements.
-- Milestone 7: an I210 driver, developed against QEMU's `igb` device (QEMU 8.0 and later), with embassy-net and Modbus TCP from the node.
+- Milestone 7: the I210 driver is built and checked against QEMU's `igb` device ([docs/nic.md](docs/nic.md)); its runs on the box, and embassy-net and Modbus TCP from the node over it, are left.
 - The TPM, an SLB9665 TPM 2.0, only with ECC keys: its firmware has the ROCA flaw in RSA key generation.
 
 ## Provenance
