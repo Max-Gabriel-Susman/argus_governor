@@ -402,6 +402,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "governor_enroll"
+version = "0.1.0"
+dependencies = [
+ "governor_boot",
+ "governor_platform",
+ "uefi",
+]
+
+[[package]]
 name = "governor_fleet"
 version = "0.1.0"
 dependencies = [

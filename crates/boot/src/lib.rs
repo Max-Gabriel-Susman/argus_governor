@@ -7,6 +7,9 @@
 //! - [`choice`]: which kernel boots: the slot to try, the other slot, then
 //!   the kernel built into the loader, the first signed and at or above the
 //!   security floor; and when the floor rises.
+//! - [`secure_boot`]: Secure Boot with the project's own keys: the state
+//!   the firmware reports, and the checks made before PK, KEK and db are
+//!   enrolled.
 //!
 //! It's `no_std` with no allocator, so the loader uses it before
 //! ExitBootServices, and the build machine's signing command and the
@@ -20,4 +23,5 @@
 extern crate std;
 
 pub mod choice;
+pub mod secure_boot;
 pub mod signature;

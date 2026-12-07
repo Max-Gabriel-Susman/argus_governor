@@ -12,13 +12,17 @@
 //! target/boot/<image>/<profile>/esp/EFI/BOOT/BOOTX64.EFI   the loader, with the kernel
 //! target/boot/<image>/<profile>/kernel.elf                 the kernel it embeds
 //! target/boot/<image>/<profile>/kernel.sig                 its signature, embedded too
+//! target/boot/<image>/<profile>/enroll/EFI/BOOT/BOOTX64.EFI
+//!                                                          the Secure Boot key enrollment app
 //! ```
 //!
 //! The kernel is signed with the node release key before the loader is
 //! built around it (docs/signed-boot.md): GOVERNOR_NODE_KEY's, or a
 //! development key of this checkout's own under the target directory.
 //! `node-key` makes a release key, and `sign-kernel` signs a kernel into a
-//! slot directory for the updates' image path.
+//! slot directory for the updates' image path. `sign-loader` signs a loader
+//! for UEFI Secure Boot with the project's db key (docs/secure-boot.md),
+//! through sbsign.
 //!
 //! There are two images. `qemu` turns on the loader's and the kernel's `qemu`
 //! features, so a run ends through QEMU's isa-debug-exit device. `hardware`
@@ -88,6 +92,12 @@ commands:
   sign-kernel --kernel ELF --version V --security-version N --slot DIR
           copy a kernel into the slot directory DIR as kernel.elf and sign
           it there as kernel.sig (docs/signed-boot.md)
+  sign-loader --key FILE --cert FILE --in EFI --out EFI
+          sign a loader for Secure Boot with the db key and its certificate
+          (scripts/secure-boot-keys.sh made them), through sbsign, and
+          check it with sbverify; OUT is written under a temporary name and
+          renamed into place, so it can be the TFTP root's loader
+          (docs/secure-boot.md)
   release --repo DIR --keys DIR BUNDLE...
           copy the bundles into the update repository and sign a new targets
           list with them, with the targets key in DIR (governor_fleet release)
@@ -180,9 +190,20 @@ const LOADER: Artifact = Artifact {
     has_qemu_feature: true,
 };
 
+const ENROLL: Artifact = Artifact {
+    package: "governor_enroll",
+    target: "x86_64-unknown-uefi",
+    file: "governor_enroll.efi",
+    has_qemu_feature: true,
+};
+
 /// Where the loader goes on the ESP: the fallback path firmware boots from a
 /// disk with no boot entry of its own.
 const LOADER_ESP_PATH: &str = "EFI/BOOT/BOOTX64.EFI";
+
+/// The enrollment app's own ESP, next to the image's: the same fallback
+/// path, for a stick of its own.
+const ENROLL_DIR: &str = "enroll";
 
 /// The kernel the loader embeds, next to the image's ESP. It stays there
 /// for the instruction scan and for reading with objdump.
@@ -222,6 +243,9 @@ fn main() -> ExitCode {
         }
         Some("sign-kernel") => {
             return sign_kernel_command(env::args().skip(2).collect()).unwrap_or_else(|code| code);
+        }
+        Some("sign-loader") => {
+            return sign_loader_command(env::args().skip(2).collect()).unwrap_or_else(|code| code);
         }
         _ => {}
     }
@@ -319,6 +343,11 @@ fn build(image: Image, release: bool) -> Result<PathBuf, ExitCode> {
     };
     cargo_build(&root, &LOADER, image, release, Some(&embedded))?;
     copy(&built(&LOADER), &esp.join(LOADER_ESP_PATH))?;
+    cargo_build(&root, &ENROLL, image, release, None)?;
+    copy(
+        &built(&ENROLL),
+        &boot.join(ENROLL_DIR).join(LOADER_ESP_PATH),
+    )?;
 
     println!(
         "xtask: {} ESP ready at {}",
@@ -753,6 +782,55 @@ fn sign_kernel_command(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
     if key.development {
         println!("xtask: signed with this checkout's development key (not for a site)");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Signs a loader for Secure Boot: sbsign with the db key, written to a
+/// temporary name next to OUT, checked with sbverify against the
+/// certificate, then renamed into place.
+fn sign_loader_command(mut args: Vec<String>) -> Result<ExitCode, ExitCode> {
+    let (Some(key), Some(cert), Some(input), Some(out)) = (
+        take(&mut args, "--key"),
+        take(&mut args, "--cert"),
+        take(&mut args, "--in"),
+        take(&mut args, "--out"),
+    ) else {
+        return Err(usage_error(
+            "sign-loader needs --key, --cert, --in and --out",
+        ));
+    };
+    if let Some(extra) = args.first() {
+        return Err(usage_error(&format!("unexpected argument {extra}")));
+    }
+    for tool in ["sbsign", "sbverify"] {
+        if !on_path(tool) {
+            eprintln!("xtask: {tool} isn't installed (Ubuntu's sbsigntool package)");
+            return Err(ExitCode::FAILURE);
+        }
+    }
+    let out = PathBuf::from(out);
+    let tmp = out.with_extension("efi.tmp");
+    run_tool(
+        Path::new("sbsign"),
+        &[
+            "--key".into(),
+            key,
+            "--cert".into(),
+            cert.clone(),
+            "--output".into(),
+            tmp.display().to_string(),
+            input,
+        ],
+    )?;
+    run_tool(
+        Path::new("sbverify"),
+        &["--cert".into(), cert, tmp.display().to_string()],
+    )?;
+    fs::rename(&tmp, &out).map_err(|err| {
+        eprintln!("xtask: can't rename {} into place: {err}", tmp.display());
+        ExitCode::FAILURE
+    })?;
+    println!("xtask: signed loader at {}", out.display());
     Ok(ExitCode::SUCCESS)
 }
 

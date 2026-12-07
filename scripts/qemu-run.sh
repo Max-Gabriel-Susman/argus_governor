@@ -11,9 +11,10 @@
 # DHCP and TFTP server hand OVMF's PXE client EFI/BOOT/BOOTX64.EFI, as the
 # bench's dnsmasq does for the box (deploy/netboot/). The rest is the same:
 #   1. makes a fresh, writable copy of the OVMF variable store next to it;
-#   2. starts QEMU on q35 with OVMF (no Secure Boot), a Goldmont CPU model like
-#      the target's Atom x5-E3940, 8 GiB of RAM, the directory as a FAT drive
-#      and serial on this terminal. It uses KVM when /dev/kvm is usable and
+#   2. starts QEMU on q35 with OVMF (without Secure Boot, unless
+#      QEMU_SECURE_BOOT=1), a Goldmont CPU model like the target's Atom
+#      x5-E3940, 8 GiB of RAM, the directory as a FAT drive and serial on
+#      this terminal. It uses KVM when /dev/kvm is usable and
 #      TCG otherwise, or TCG regardless with --tcg;
 #   3. turns the loader's isa-debug-exit code into this script's exit status:
 #      0 for success, non-zero for anything else (table at the end).
@@ -29,6 +30,11 @@
 # QEMU_REBOOT=1 lets a reset reboot the guest, as the box does, instead of
 # ending the run; scripts/node-restart-check.sh uses it to see the node
 # start again when the gateway asks.
+# QEMU_SECURE_BOOT=1 boots OVMF's Secure Boot build instead, with SMM on and
+# the variable store writable only from SMM, as Secure Boot needs; its empty
+# store starts in setup mode, with no keys. scripts/secure-boot-check.sh
+# enrolls the project's keys in a store kept with QEMU_VARS, then boots
+# signed and unsigned loaders against it (docs/secure-boot.md).
 # A run still going after QEMU_TIMEOUT seconds (default 60) is stopped.
 # QEMU_TIMEOUT=0 waits forever, for poking around the firmware by hand.
 
@@ -65,7 +71,28 @@ fi
 # ---- Firmware ---------------------------------------------------------------
 # Ubuntu's ovmf package: OVMF_CODE_4M.fd is the build without Secure Boot and
 # OVMF_VARS_4M.fd is its empty variable store. 22.04 also ships 2 MB versions
-# without the _4M suffix. Code and vars must come from the same pair.
+# without the _4M suffix. Code and vars must come from the same pair. The
+# Secure Boot build, OVMF_CODE_4M.secboot.fd, pairs with the same empty
+# store (OVMF_VARS_4M.ms.fd is the one with Microsoft's keys, never used
+# here); it comes only in the 4 MB size.
+secure_boot=false
+case "${QEMU_SECURE_BOOT:-}" in
+    "") ;;
+    1) secure_boot=true ;;
+    *)
+        echo "qemu-run: QEMU_SECURE_BOOT is 1 or unset, not ${QEMU_SECURE_BOOT}." >&2
+        exit 2
+        ;;
+esac
+if [[ "$secure_boot" == true && ( -z "${OVMF_CODE:-}" || -z "${OVMF_VARS:-}" ) ]]; then
+    if [[ -f /usr/share/OVMF/OVMF_CODE_4M.secboot.fd && -f /usr/share/OVMF/OVMF_VARS_4M.fd ]]; then
+        OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+        OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+    else
+        echo "qemu-run: OVMF's Secure Boot build (OVMF_CODE_4M.secboot.fd) isn't installed." >&2
+        exit 2
+    fi
+fi
 if [[ -z "${OVMF_CODE:-}" || -z "${OVMF_VARS:-}" ]]; then
     for suffix in _4M ""; do
         if [[ -f "/usr/share/OVMF/OVMF_CODE$suffix.fd" && -f "/usr/share/OVMF/OVMF_VARS$suffix.fd" ]]; then
@@ -142,9 +169,16 @@ fi
 # 4 GiB, as the real box does. reserve=off maps the guest's RAM without
 # reserving it up front, so QEMU starts on hosts with less free memory than
 # that; the guest only ever touches what it uses.
+machine="q35,memory-backend=ram"
+if [[ "$secure_boot" == true ]]; then
+    # The Secure Boot build keeps its variables behind SMM, so nothing
+    # outside the firmware's SMM handler can write them: SMM on, and the
+    # flash marked secure.
+    machine+=",smm=on"
+fi
 qemu_args=(
     -nodefaults
-    -machine "q35,memory-backend=ram"
+    -machine "$machine"
     -accel "$accel"
     -cpu "$cpu"
     -smp 4
@@ -156,6 +190,9 @@ qemu_args=(
     -serial stdio
     -device "isa-debug-exit,iobase=0xf4,iosize=0x04"
 )
+if [[ "$secure_boot" == true ]]; then
+    qemu_args+=(-global "driver=cfi.pflash01,property=secure,value=on")
+fi
 case "${QEMU_REBOOT:-}" in
     "") qemu_args+=(-no-reboot) ;;
     1) ;;

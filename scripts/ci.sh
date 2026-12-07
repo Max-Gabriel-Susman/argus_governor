@@ -79,7 +79,14 @@
 #      the gateway's restart request (scripts/node-restart-check.sh): the
 #      node's boot record in the gateway's health file, a request for
 #      another start dropped as stale, and one for the node's own start
-#      taken, the node reset and booted again;
+#      taken, the node reset and booted again; and Secure Boot with the
+#      project's own keys (scripts/secure-boot-check.sh), against OVMF's
+#      Secure Boot build: test keys enrolled from setup mode by the
+#      enrollment app, the loader signed with the db key booting, unsigned,
+#      altered and other-key loaders refused, and a second enrollment
+#      refused once setup mode is over. Without that build, sbsigntool or
+#      efitools it says SKIP and passes, unless SECURE_BOOT_CHECK_STRICT is
+#      1, as in CI;
 #  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
 #      advisories and sources (cargo deny);
 #  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
@@ -165,8 +172,8 @@
 # Needs the pinned toolchain (rustup installs it), qemu-system-x86 and ovmf,
 # objdump (binutils), cargo-deny, sqlite3, nftables and iproute2, strace,
 # systemd (for systemd-analyze, which runs without systemd running),
-# swtpm, swtpm-tools and tpm2-tools, openssh-client, openssh-server and
-# autossh, mosquitto
+# swtpm, swtpm-tools and tpm2-tools, sbsigntool and efitools,
+# openssh-client, openssh-server and autossh, mosquitto
 # (with its system service disabled: the test runs its own), openssl,
 # python3 with its venv module (python3-venv), git, and curl, xz and g++
 # for the PLC's check; pip fetches pymodbus, and the PLC's check fetches
@@ -210,10 +217,12 @@ cargo fmt --all --check
 step "Lints"
 # Every feature of the host crates (governor_mqtt's tokio and tls), and
 # governor_mqtt without them too, the way its no-I/O users build it.
-cargo clippy --workspace --exclude governor_loader --exclude governor_kernel --all-targets --all-features -- -D warnings
+cargo clippy --workspace --exclude governor_loader --exclude governor_kernel --exclude governor_enroll --all-targets --all-features -- -D warnings
 cargo clippy --package governor_mqtt --all-targets -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --package governor_loader --target x86_64-unknown-uefi --features qemu -- -D warnings
+cargo clippy --package governor_enroll --target x86_64-unknown-uefi -- -D warnings
+cargo clippy --package governor_enroll --target x86_64-unknown-uefi --features qemu -- -D warnings
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_platform --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
@@ -223,7 +232,7 @@ cargo clippy --package governor_node --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_boot --target x86_64-unknown-none -- -D warnings
 
 step "Tests"
-cargo test --workspace --exclude governor_loader --exclude governor_kernel --all-features
+cargo test --workspace --exclude governor_loader --exclude governor_kernel --exclude governor_enroll --all-features
 
 step "Battery simulator"
 # -I keeps PYTHONPATH (a sourced ROS setup, say) out of the venv's Python.
@@ -268,8 +277,9 @@ step "Instructions the box lacks"
 stray=false
 for image in qemu hardware; do
     for profile in debug release; do
-        # The loader on the ESP, and the kernel it carries inside.
-        for file in esp/EFI/BOOT/BOOTX64.EFI kernel.elf; do
+        # The loader on the ESP, the kernel it carries inside, and the
+        # Secure Boot enrollment app.
+        for file in esp/EFI/BOOT/BOOTX64.EFI kernel.elf enroll/EFI/BOOT/BOOTX64.EFI; do
             path="$target/boot/$image/$profile/$file"
             found="$(lacking "$path")"
             if [[ -n "$found" ]]; then
@@ -496,6 +506,9 @@ scripts/signed-boot-check.sh
 
 step "The gateway's restart request, under TCG"
 scripts/node-restart-check.sh
+
+step "Secure Boot with our own keys, under TCG"
+scripts/secure-boot-check.sh
 
 step "Dependency policy"
 cargo deny check

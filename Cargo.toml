@@ -8,7 +8,10 @@
 #   crates/platform   hardware access, a library both of them use
 #   crates/proto      what the loader hands on: plain data the host side can use too
 #   crates/boot       the loader's rules before it jumps, with no I/O: the kernel's
-#                     signature, the A/B choice and the security floor
+#                     signature, the A/B choice and the security floor, and the
+#                     checks before Secure Boot keys are enrolled
+#   crates/enroll     the UEFI application that enrolls the project's own Secure
+#                     Boot keys (x86_64-unknown-uefi), booted once from a stick
 #   xtask             the build tool, for the machine you build on
 #
 # The rest build for the machine you build on, and the core for bare metal too:
@@ -45,6 +48,7 @@ members = [
     "crates/access",
     "crates/boot",
     "crates/core",
+    "crates/enroll",
     "crates/gateway",
     "crates/input",
     "crates/intent",

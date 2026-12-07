@@ -1,0 +1,25 @@
+[package]
+name = "governor_enroll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "governor_enroll"
+path = "src/main.rs"
+# No std, so no test harness: the rules it follows are governor_boot's
+# secure_boot module, tested there.
+test = false
+bench = false
+
+[features]
+# For QEMU builds: end the run through QEMU's isa-debug-exit device, so the
+# check script gets an exit status. `cargo xtask` turns it on only for QEMU.
+qemu = []
+
+[dependencies]
+# No uefi features, as in the loader: src/main.rs has its own panic handler.
+uefi = { workspace = true }
+governor_boot = { workspace = true }
+governor_platform = { workspace = true }

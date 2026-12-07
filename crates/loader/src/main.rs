@@ -16,6 +16,8 @@
 //! the one built into the loader, signed by the node release key and at or
 //! above the security floor (docs/signed-boot.md). A slot the updater
 //! hasn't confirmed boots on trial, with the watchdog armed for it.
+//! Secure Boot: the loader prints whether the firmware checked its own
+//! signature (docs/secure-boot.md).
 //! Then hand over to the kernel, which runs the Embassy executor (milestone
 //! 3's task moved there) and ends the run.
 //!
@@ -36,6 +38,7 @@ mod memory;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
+mod secure_boot;
 mod watchdog;
 
 use core::arch::asm;
@@ -84,6 +87,8 @@ fn main() -> Status {
         Ok(reserved) => reserved,
         Err(err) => panic!("couldn't allocate the loader's pages: {err}"),
     };
+    // Whether the firmware checked this image, for the boot chain's lines.
+    let secure_boot = secure_boot::read();
     // The kernel: the first of the medium's slots, then the one built into
     // the loader, that the node release key signed and that is at or above
     // the security floor (docs/signed-boot.md). Copied into loader code and
@@ -215,6 +220,7 @@ fn main() -> Status {
         },
     );
 
+    let _ = writeln!(SerialWriter(&mut com1), "Secure Boot is {secure_boot}");
     let _ = write!(
         SerialWriter(&mut com1),
         "{}",
