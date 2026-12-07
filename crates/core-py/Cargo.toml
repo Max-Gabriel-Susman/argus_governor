@@ -1,0 +1,21 @@
+[package]
+name = "governor_core_py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A Python extension module, so the battery simulator runs the core's own
+# lease and clamp rules instead of a copy. scripts/core-py.sh builds it and
+# puts it where Python can import it as `governor_core`. It holds no rules
+# of its own, and Python has to load it, so it has no Rust tests: the
+# simulator's tests (sim/battery/test_site.py) exercise it.
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+governor_core = { workspace = true }
+governor_node = { workspace = true }
+pyo3 = { workspace = true }

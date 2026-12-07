@@ -24,7 +24,15 @@ confidence-threshold = 0.93
 # rustls depends on subtle, for constant-time comparisons, whatever its
 # crypto provider. BSD-3-Clause is allowed for that crate alone, so nothing
 # else under it gets in unnoticed.
-exceptions = [{ allow = ["BSD-3-Clause"], crate = "subtle" }]
+# PyO3's build script, for the battery simulator's bindings to the core,
+# uses target-lexicon, under Apache-2.0 with the LLVM exception: Apache-2.0
+# with one more permission, about code compiled into binaries. It runs only
+# while building and isn't in the extension. That license is allowed for
+# that crate alone, the same way.
+exceptions = [
+    { allow = ["BSD-3-Clause"], crate = "subtle" },
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+]
 
 [bans]
 # Two versions of one crate is a warning. syn 2 is expected: darling, under

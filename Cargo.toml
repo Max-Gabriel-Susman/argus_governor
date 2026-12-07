@@ -51,6 +51,7 @@ members = [
     "crates/access",
     "crates/boot",
     "crates/core",
+    "crates/core-py",
     "crates/dnp3",
     "crates/enroll",
     "crates/gateway",
@@ -149,6 +150,12 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 # PEM files, read with the parser rustls's own types carry, rather than
 # rustls-pemfile, which RustSec lists as unmaintained (RUSTSEC-2025-0134).
 rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+# The battery simulator's bindings to the core (crates/core-py), for
+# CPython 3.10 and later through the stable ABI, so one build serves Ubuntu
+# 22.04's Python and newer ones. Its build script brings target-lexicon,
+# under Apache-2.0 with the LLVM exception, which deny.toml allows for that
+# crate alone.
+pyo3 = { version = "=0.30.1", default-features = false, features = ["macros", "abi3-py310", "extension-module"] }
 # Ed25519 and SHA-256 for the updater's metadata, from the ring rustls uses.
 ring = "=0.17.14"
 # The updater's bundles: gzip-compressed tar archives. Without tar's default
