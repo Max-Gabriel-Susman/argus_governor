@@ -14,7 +14,8 @@
 //! QEMU with the box.
 //! Milestone 6: the kernel is the first of the boot medium's two slots, then
 //! the one built into the loader, signed by the node release key and at or
-//! above the security floor (docs/signed-boot.md).
+//! above the security floor (docs/signed-boot.md). A slot the updater
+//! hasn't confirmed boots on trial, with the watchdog armed for it.
 //! Then hand over to the kernel, which runs the Embassy executor (milestone
 //! 3's task moved there) and ends the run.
 //!
@@ -35,6 +36,7 @@ mod memory;
 mod panic;
 #[cfg(feature = "qemu")]
 mod qemu;
+mod watchdog;
 
 use core::arch::asm;
 use core::fmt::Write;
@@ -233,6 +235,12 @@ fn main() -> Status {
         kernel.loaded.relocations,
         kernel.loaded.entry,
     );
+    // A kernel on trial gets the watchdog armed for it, through our own
+    // tables, which map the WDAT's memory registers (Devices::ranges).
+    if chosen.on_trial() {
+        let trial = watchdog::arm(&devices);
+        let _ = writeln!(SerialWriter(&mut com1), "{trial}");
+    }
 
     let state = State {
         com1,

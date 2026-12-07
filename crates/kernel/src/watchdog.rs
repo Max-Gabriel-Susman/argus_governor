@@ -21,9 +21,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use governor_node::watchdog::Rules;
 use governor_platform::devices::Devices;
 use governor_platform::idt::{self, Frame};
-use governor_platform::port;
 use governor_platform::superio::{self, Nct6106d};
-use governor_platform::wdat::{self, Register, Space, Wdat, Width};
+use governor_platform::wdat::{self, Wdat};
 
 /// The armed watchdog.
 ///
@@ -127,13 +126,13 @@ pub fn arm(devices: &Devices, rules: &Rules) -> Result<(Watchdog, Armed), Unwatc
             fired_before: Some(chip.arm(&mut superio::PortIo, *seconds).fired_before),
         },
         Watchdog::Firmware { table, counts } => {
-            let fired_before = match table.fired(&mut Registers) {
+            let fired_before = match table.fired(&mut registers()) {
                 Some(Ok(fired)) => Some(fired),
                 Some(Err(fault)) => return Err(Unwatched::Fault(fault)),
                 None => None,
             };
             table
-                .arm(*counts, &mut Registers)
+                .arm(*counts, &mut registers())
                 .map_err(Unwatched::Fault)?;
             Armed { fired_before }
         }
@@ -149,7 +148,7 @@ impl Watchdog {
                 chip.feed(&mut superio::PortIo, *seconds);
                 Ok(())
             }
-            Self::Firmware { table, counts } => table.feed(*counts, &mut Registers),
+            Self::Firmware { table, counts } => table.feed(*counts, &mut registers()),
         }
     }
 }
@@ -189,58 +188,9 @@ impl fmt::Display for Report<'_> {
 
 /// The WDAT's registers: I/O ports, or memory the loader's tables map
 /// uncached (governor_platform::devices::Devices::ranges).
-struct Registers;
-
-impl wdat::Registers for Registers {
-    fn read(&mut self, register: &Register) -> Option<u32> {
-        // SAFETY: the registers are the firmware's watchdog's, as its WDAT
-        // gives them, which nothing else on the node touches.
-        unsafe {
-            match register.space {
-                Space::Io => {
-                    let at = u16::try_from(register.address).ok()?;
-                    Some(match register.width {
-                        Width::Byte => u32::from(port::inb(at)),
-                        Width::Word => u32::from(port::inw(at)),
-                        Width::Dword => port::inl(at),
-                    })
-                }
-                Space::Memory => {
-                    let at = register.address as usize;
-                    Some(match register.width {
-                        Width::Byte => u32::from(core::ptr::read_volatile(at as *const u8)),
-                        Width::Word => u32::from(core::ptr::read_volatile(at as *const u16)),
-                        Width::Dword => core::ptr::read_volatile(at as *const u32),
-                    })
-                }
-            }
-        }
-    }
-
-    fn write(&mut self, register: &Register, value: u32) -> bool {
-        // SAFETY: as for read.
-        unsafe {
-            match register.space {
-                Space::Io => {
-                    let Ok(at) = u16::try_from(register.address) else {
-                        return false;
-                    };
-                    match register.width {
-                        Width::Byte => port::outb(at, value as u8),
-                        Width::Word => port::outw(at, value as u16),
-                        Width::Dword => port::outl(at, value),
-                    }
-                }
-                Space::Memory => {
-                    let at = register.address as usize;
-                    match register.width {
-                        Width::Byte => core::ptr::write_volatile(at as *mut u8, value as u8),
-                        Width::Word => core::ptr::write_volatile(at as *mut u16, value as u16),
-                        Width::Dword => core::ptr::write_volatile(at as *mut u32, value),
-                    }
-                }
-            }
-        }
-        true
-    }
+fn registers() -> wdat::Direct {
+    // SAFETY: the registers are the firmware's watchdog's, as its WDAT gives
+    // them, which nothing else on the node touches, and the loader's tables
+    // map its memory registers one to one.
+    unsafe { wdat::Direct::new() }
 }

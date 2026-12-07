@@ -454,6 +454,76 @@ pub trait Registers {
     fn write(&mut self, register: &Register, value: u32) -> bool;
 }
 
+/// The registers themselves: I/O ports, and memory read and written where
+/// the address points, which the page tables must map one to one and
+/// uncached ([`crate::devices::Devices::ranges`] lists them).
+pub struct Direct(());
+
+impl Direct {
+    /// # Safety
+    ///
+    /// The registers are the firmware's watchdog's, as its WDAT gives them:
+    /// nothing else may drive them, and its memory registers must be mapped
+    /// one to one.
+    pub const unsafe fn new() -> Self {
+        Self(())
+    }
+}
+
+impl Registers for Direct {
+    fn read(&mut self, register: &Register) -> Option<u32> {
+        // SAFETY: the registers are the watchdog's, which `new`'s caller
+        // gave us to drive, mapped as it promised.
+        unsafe {
+            match register.space {
+                Space::Io => {
+                    let at = u16::try_from(register.address).ok()?;
+                    Some(match register.width {
+                        Width::Byte => u32::from(crate::port::inb(at)),
+                        Width::Word => u32::from(crate::port::inw(at)),
+                        Width::Dword => crate::port::inl(at),
+                    })
+                }
+                Space::Memory => {
+                    let at = register.address as usize;
+                    Some(match register.width {
+                        Width::Byte => u32::from(core::ptr::read_volatile(at as *const u8)),
+                        Width::Word => u32::from(core::ptr::read_volatile(at as *const u16)),
+                        Width::Dword => core::ptr::read_volatile(at as *const u32),
+                    })
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, register: &Register, value: u32) -> bool {
+        // SAFETY: as for read.
+        unsafe {
+            match register.space {
+                Space::Io => {
+                    let Ok(at) = u16::try_from(register.address) else {
+                        return false;
+                    };
+                    match register.width {
+                        Width::Byte => crate::port::outb(at, value as u8),
+                        Width::Word => crate::port::outw(at, value as u16),
+                        Width::Dword => crate::port::outl(at, value),
+                    }
+                }
+                Space::Memory => {
+                    let at = register.address as usize;
+                    match register.width {
+                        Width::Byte => core::ptr::write_volatile(at as *mut u8, value as u8),
+                        Width::Word => core::ptr::write_volatile(at as *mut u16, value as u16),
+                        Width::Dword => core::ptr::write_volatile(at as *mut u32, value),
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Why an action couldn't run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {

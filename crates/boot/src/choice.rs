@@ -182,6 +182,20 @@ pub fn floor_after(floor: u32, chosen: &Checked) -> u32 {
     }
 }
 
+/// Whether `chosen` boots on trial: a slot the updater hasn't confirmed.
+/// The loader arms the node's watchdog before it jumps to such a kernel, for
+/// [`TRIAL_WATCHDOG_S`] seconds, so one that never takes the watchdog over (a kernel
+/// that hangs before its node starts, or never starts it) is reset, and the
+/// updater's rollback can take effect. A confirmed slot or the built-in
+/// kernel boots without it, as a bench build that only boots and halts must.
+pub fn on_trial(chosen: &Checked) -> bool {
+    matches!(chosen.source, Source::Slot(_)) && !chosen.confirmed
+}
+
+/// The watchdog's timeout for a kernel on trial: far longer than a kernel
+/// takes to arm the watchdog itself, which sets its own.
+pub const TRIAL_WATCHDOG_S: u8 = 60;
+
 /// The whole choice, for candidates already checked in [`order`]: which one
 /// boots, if any, and the floor afterwards. The loader stops checking at the
 /// first that boots, so it needn't fetch the rest.
@@ -319,6 +333,14 @@ mod tests {
         let mut b = builtin(verified(9));
         b.confirmed = true;
         assert_eq!(decide(1, &[b]), (Some(0), 1));
+    }
+
+    #[test]
+    fn only_an_unconfirmed_slot_boots_on_trial() {
+        assert!(on_trial(&slot(Slot::A, verified(2), false)));
+        assert!(on_trial(&slot(Slot::B, verified(2), false)));
+        assert!(!on_trial(&slot(Slot::A, verified(2), true)));
+        assert!(!on_trial(&builtin(verified(1))));
     }
 
     #[test]

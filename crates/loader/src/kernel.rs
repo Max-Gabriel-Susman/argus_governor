@@ -226,6 +226,15 @@ pub fn choose(medium: &mut Medium, floor: u32) -> (Option<Chosen>, Report) {
 }
 
 impl Chosen {
+    /// Whether it boots on trial (governor_boot::choice::on_trial).
+    pub fn on_trial(&self) -> bool {
+        choice::on_trial(&Checked {
+            source: self.source,
+            outcome: Outcome::Verified(self.manifest),
+            confirmed: self.confirmed,
+        })
+    }
+
     /// The floor once this kernel boots.
     pub fn floor_after(&self, floor: u32) -> u32 {
         choice::floor_after(
