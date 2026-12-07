@@ -39,18 +39,40 @@
 #      missing; with what still waits in the gateway's store, it covers every
 #      number the gateway gave out; and the stream has lost nothing.
 #
-# Then a fifth phase, with the battery as a process of its own: the battery
-# simulator (sim/battery, simulated) and a gateway driving it over Modbus TCP
-# with --battery modbus, once for each device profile in profiles/. With the
-# gateway at full output, it gets kill -9, and nothing is left to write the
-# battery's heartbeat. Check 3 reads the simulator's own status lines, ten a
+# Then a fifth phase, with the node as it runs on the box and the battery as
+# a process of its own, once for each device profile in profiles/: the node
+# in QEMU (the QEMU image from cargo xtask build, under TCG, configured
+# through fw_cfg by node-config), as the master of a field bus that is
+# simulated (sim/bus/rtu_bus.py joins its COM2 to each slave's Modbus RTU
+# over TCP); the battery simulator (sim/battery, simulated) on that bus at
+# unit 2; the PLC configured at unit 1 and not there, so that slave times out
+# every cycle; and a gateway driving the node over its COM3 (--node tcp:).
+# With the battery at full output, three checks on the node:
+#  10. The field bus's timing fits the lease: the worst cycle node-config
+#      works out (the timeout times the tries times the slaves, on top of a
+#      cycle with every slave answering) is a quarter of the lease or less,
+#      and no cycle the node reports, with the PLC timing out in each, is
+#      longer than that worst.
+#  11. Polling never delays the control step: over 5 s with the PLC timing
+#      out every cycle, no two control steps are more than 150 ms apart, by
+#      the node's own count.
+#  12. A lapsed lease ramps the battery to 0 W through the node: with the
+#      host frozen and the node still beating the battery's heartbeat, from
+#      the battery's own lines neither output's magnitude ever rises once
+#      the lease has lapsed (a duration after the host's last lease, by its
+#      log), and each reaches 0 within check 1's bound of the freeze.
+# Then the node gets kill -9, and nothing is left to write the battery's
+# heartbeat. Check 3 reads the simulator's own status lines, ten a
 # second, each with the time since the heartbeat last changed and, once it's
 # lost, the time after the last beat at which each output reached 0, which
 # the simulator works out from its ramp: from the kill on neither output's
 # magnitude ever rises, and each reached 0 within the battery's heartbeat
 # timeout plus the output over the battery's ramp rate (3.5 s for the watts
 # and 2.75 s for the vars on the bench), with every line agreeing. It needs
-# the venv .venv/ with pymodbus, which scripts/ci.sh makes.
+# the venv .venv/ with pymodbus, which scripts/ci.sh makes, and the QEMU
+# image. DRILL_NODE_PORT is the node's COM3 (default 1511), DRILL_BUS_PORT
+# the field bus's (default 1510) and DRILL_PLC_RTU_PORT the PLC stand-in's
+# Modbus RTU port on it (default 1505).
 #
 # And a check on the site's health reports, which the gateway sends as each
 # connection opens and every 10 s after, and the host notes in each summary
@@ -154,15 +176,16 @@
 #
 # runs drill 2: site control dies and the PLC trips on its own. It runs the
 # PLC stand-in (plc/standin.py, simulated: the trip program compiled from
-# plc/ by scripts/plc-check.sh, behind a Modbus TCP server), the battery
-# simulator linked to it (--plc, simulated: relay 2 is the battery's
+# plc/ by scripts/plc-check.sh, on the node's field bus at unit 1 over
+# Modbus RTU), the battery simulator on the same bus at unit 2 and linked to
+# the PLC (--plc, simulated, over Modbus TCP: relay 2 is the battery's
 # enable, the feedback its contactor, and it writes the DC current into
-# the PLC's registers), the stand-in host, and a gateway driving the battery
-# with --battery modbus and writing the PLC's heartbeat with --plc. A press
+# the PLC's registers), the node in QEMU as the bus's master, writing both
+# heartbeats, the stand-in host, and a gateway driving the node. A press
 # of the PLC's reset, through the stand-in's control port, takes it to
-# RUNNING, and the gateway to full output. Then the gateway gets kill -9,
-# and nothing writes either heartbeat. Two checks, from the PLC's and the
-# battery's own lines, so the gateway doesn't grade itself:
+# RUNNING, and the site to full output. Then the node gets kill -9, and
+# nothing writes either heartbeat. Two checks, from the PLC's and the
+# battery's own lines, so neither the node nor the gateway grades itself:
 #   8. The PLC trips on its own, by the register map's rules: STOPPING,
 #      with the enable (relay 2) open and the contactor (relay 1) still
 #      closed, within 1 s plus two scans of the last beat; then TRIPPED,
@@ -173,7 +196,9 @@
 #      drops before the battery's own heartbeat timeout, the output is
 #      already below full by that timeout, it never rises and reaches 0, and
 #      the contactor opens only after the enable has dropped.
-# Then the latch: the gateway starts again, and for 3 s the PLC stays
+# Then the latch: the node and the gateway start again (a node that
+# restarts has a new boot nonce, which ends the gateway that knew the old
+# one), and for 3 s the PLC stays
 # TRIPPED and the battery at 0 W, though leases arrive; only a press brings
 # it back to RUNNING and the gateway back to full output. The whole drill
 # runs once over JSON lines and then again over Sparkplug, through the
@@ -239,6 +264,15 @@ plc_port="${DRILL_PLC_PORT:-1504}"
 plc_control="${DRILL_PLC_CONTROL:-1604}"
 plc_lib="$target/plc/build/libtrip.so"
 python=.venv/bin/python
+# The node in QEMU, for phase 5 and drill 2: the port its COM3 listens on for
+# the gateway, the simulated field bus's port for its COM2, the PLC
+# stand-in's Modbus RTU port on that bus, and its ESP and configuration tool.
+node_port="${DRILL_NODE_PORT:-1511}"
+bus_port="${DRILL_BUS_PORT:-1510}"
+plc_rtu_port="${DRILL_PLC_RTU_PORT:-1505}"
+node_esp="$target/boot/qemu/debug/esp"
+node_pid=
+bus_pid=
 host_pid=
 gateway_pid=
 strace_pid=
@@ -319,9 +353,13 @@ fail() {
 
 # However the drill ends, Ctrl-C included, nothing it started keeps running.
 cleanup() {
-    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $watch_pid $broker_pid $plc_pid; do
+    for pid in $host_pid $gateway_pid $strace_pid $battery_pid $watch_pid $broker_pid $plc_pid $bus_pid; do
         kill -KILL "$pid" 2>/dev/null || true
     done
+    # QEMU and the timeout around it, as one process group.
+    if [[ -n "$node_pid" ]]; then
+        kill -KILL -- "-$node_pid" 2>/dev/null || true
+    fi
     if [[ -n "$certs" ]]; then
         rm -rf "$certs"
     fi
@@ -464,6 +502,11 @@ stop() {
 prepare() {
     say "building"
     cargo build --quiet -p governor_upstream -p governor_gateway
+    cargo build --quiet -p governor_node --features json --bin node-config
+    # The node's QEMU image, so a drill run by itself never boots a node
+    # older than the tree. After ci.sh's own build this is a no-op.
+    cargo xtask build >"$target/drill-xtask-build.log" 2>&1 ||
+        { cat "$target/drill-xtask-build.log" >&2; fail "cargo xtask build failed"; }
     rm -rf "$dir"
     mkdir -p "$dir"
     : >"$host_log"
@@ -545,40 +588,208 @@ centiseconds() {
     printf '%d.%02d' $(($1 / 1000)) $(($1 % 1000 / 10))
 }
 
+# The node in QEMU (TCG, as every QEMU run in CI), on a field bus of its own.
+# Its COM3 listens on $node_port for the gateway (--node tcp:...); its COM2
+# dials the simulated field bus (sim/bus/rtu_bus.py, simulated), which joins
+# it to each slave's Modbus RTU over TCP. Its configuration comes through
+# fw_cfg, from node-config, as the box's comes built into its image.
+
+# A configuration file $1 from node-config's arguments $3..., its
+# description saved in $2.
+node_config() {
+    local out=$1 described=$2
+    shift 2
+    "$bin/node-config" --out "$out" "$@" >"$described" || fail "node-config refused: $*"
+}
+
+# The simulated field bus, logging to $1, joining the slaves at the ports
+# $2...
+start_bus() {
+    local log=$1 slaves=() port
+    shift
+    for port in "$@"; do
+        slaves+=(--slave "127.0.0.1:$port")
+    done
+    "$python" -I sim/bus/rtu_bus.py --listen "127.0.0.1:$bus_port" "${slaves[@]}" >>"$log" 2>&1 &
+    bus_pid=$!
+    await "$log" "bus: listening on " 15 0
+}
+
+# The node, booting the QEMU image with configuration $2, its console
+# appended to $1, waiting until it runs. setsid makes it a process group of
+# its own, so kill_node takes QEMU with the script and timeout around it.
+start_node() {
+    local log=$1 config=$2 m
+    [[ -f "$node_esp/EFI/BOOT/BOOTX64.EFI" ]] || fail "the node needs the QEMU image: cargo xtask build"
+    touch "$log"
+    m=$(mark "$log")
+    QEMU_TIMEOUT=0 setsid scripts/qemu-run.sh --tcg "$node_esp" \
+        -fw_cfg "name=opt/governor/node,file=$config" \
+        -chardev "socket,id=com2,host=127.0.0.1,port=$bus_port,reconnect=1" \
+        -device "isa-serial,index=1,iobase=0x2f8,irq=3,chardev=com2" \
+        -chardev "socket,id=com3,host=127.0.0.1,port=$node_port,server=on,wait=off" \
+        -device "isa-serial,index=2,iobase=0x3e8,irq=7,chardev=com3" >>"$log" 2>&1 &
+    node_pid=$!
+    await "$log" "The node runs: boot nonce " 120 "$m"
+}
+
+# The node gone at once, as a power cut or a crash leaves it.
+kill_node() {
+    kill -KILL -- "-$node_pid" 2>/dev/null || true
+    wait "$node_pid" 2>/dev/null || true
+    node_pid=
+}
+
+# The node's status lines in log $1 past line $2, as "widest step, cycle,
+# PLC", one per line.
+node_lines() {
+    tail -n "+$(($2 + 1))" "$1" | tr -d '\r' |
+        sed -nE 's/^node status .* plc=([a-z]+) .* widest_step_ms=([0-9]+) cycle_ms=([0-9]+) .*/\2 \3 \1/p'
+}
+
+# The widest a control step may be from the last, by the node's own count,
+# with the field bus at its worst: the step is 100 ms, and under TCG a step
+# may be late by a tick or two of the emulated timer.
+widest_step_ms=150
+
+# Checks 10, 11 and 12, one line per profile, and whether each passed.
+node_checks=
+node_passed=true
+
 # Check 3's results, one line per profile, and whether each passed.
 check3=
 check3_passed=true
 
 # Phase 5 for the device profile profiles/$1.json, with a host already
-# running: the battery simulator, a gateway driving it over Modbus TCP until
-# the battery reads full output, then kill -9 for the gateway. Check 3 is
-# judged on the simulator's status lines from just before the kill, by the
-# time since the heartbeat last changed and the zero ages, which they carry
-# (check3_judge below).
+# running: the battery simulator on the field bus at unit 2, serving Modbus
+# RTU; the node in QEMU as the field bus's master, with the PLC configured at
+# unit 1 and not there, so that slave times out every cycle; and the gateway
+# driving the node over its link. With the battery at full output:
+#   check 10, the timing budget: node-config's worst cycle fits a quarter
+#     of the lease (field::Budget::fits_lease), and no cycle the node
+#     reports, the PLC timing out in each, is longer than that worst;
+#   check 11, polling never delays the lease check: over 5 s with the PLC
+#     timing out every cycle, no two control steps are more than
+#     $widest_step_ms ms apart, by the node's own count;
+#   check 12, a lapsed lease ramps the battery to 0 W: the host is frozen,
+#     and from the battery's own lines, with the node still beating its
+#     heartbeat, neither output's magnitude ever rises after the lapse and
+#     each reaches 0 within check 1's bound. Then the host resumes, back to
+#     full output.
+# Then the node is killed, and nothing is left to write the battery's
+# heartbeat: check 3 is judged on the simulator's status lines from just
+# before the kill, by the time since the heartbeat last changed and the zero
+# ages, which they carry (check3_judge below).
 battery_phase() {
     local name=$1
-    local battery_log="$dir/battery-$name.log" log="$dir/gateway-modbus-$name.log" m
+    local battery_log="$dir/battery-$name.log" log="$dir/gateway-node-$name.log"
+    local node_log="$dir/node-$name.log" bus_log="$dir/bus-$name.log" m nm
     : >"$battery_log"
     : >"$log"
+    : >"$node_log"
+    : >"$bus_log"
+    node_config "$dir/node-$name.bin" "$dir/node-$name.txt" \
+        --field 19200,8E1 --plc 1 --battery "2:profiles/$name.json"
     "$python" -I sim/battery/battery_sim.py --profile "profiles/$name.json" \
-        --listen "127.0.0.1:$modbus_port" --status-ms 100 \
+        --rtu-tcp "127.0.0.1:$modbus_port" --unit 2 --status-ms 100 \
         --heartbeat-timeout-ms "$battery_timeout_ms" --ramp-w-per-s "$battery_ramp_w_per_s" \
         >>"$battery_log" 2>&1 &
     battery_pid=$!
-    await "$battery_log" "listening on" 15 0
-    "$bin/governor_gateway" --uplink json --upstream "127.0.0.1:$port" --store "$dir/modbus-$name.db" \
-        --battery modbus --modbus "127.0.0.1:$modbus_port" --profile "profiles/$name.json" \
-        >>"$log" 2>&1 &
+    await "$battery_log" "serving Modbus RTU" 15 0
+    start_bus "$bus_log" "$modbus_port" "$plc_rtu_port"
+    start_node "$node_log" "$dir/node-$name.bin"
+    "$bin/governor_gateway" --uplink json --upstream "127.0.0.1:$port" --store "$dir/node-$name.db" \
+        --node "tcp:127.0.0.1:$node_port" >>"$log" 2>&1 &
     gateway_pid=$!
-    await "$log" "output $setpoint_w W, $setpoint_var var, .*the battery reads $setpoint_w W and $setpoint_var var, " 30 0
+    await "$log" "output $setpoint_w W, $setpoint_var var, .*the battery reads $setpoint_w W and $setpoint_var var, the PLC isn't answering, " 60 0
     await "$battery_log" "output_w=$setpoint_w output_var=$setpoint_var .*state=running" 5 0
+
+    # Checks 10 and 11, over 5 s at full output.
+    nm=$(mark "$node_log")
+    sleep 5
+    node_lines "$node_log" "$nm" >"$dir/node-$name-steps.txt"
+    local worst widest cycle lines silent
+    worst=$(sed -nE "s/^the field bus's worst cycle: ([0-9]+) ms .*/\1/p" "$dir/node-$name.txt")
+    [[ -n "$worst" ]] || fail "node-config gave no worst cycle for $name"
+    read -r lines widest cycle silent < <(awk '
+        { n++; if ($1 > w) w = $1; if ($2 > c) c = $2; if ($3 == "silent") s++ }
+        END { print n + 0, w + 0, c + 0, s + 0 }' "$dir/node-$name-steps.txt")
+    local summary="node-config's worst cycle is $worst ms, against a quarter of the $duration_ms ms lease, $((duration_ms / 4)) ms; over $lines status lines with the PLC silent in $silent, the longest cycle was $cycle ms"
+    if ((lines >= 3 && silent == lines && worst * 4 <= duration_ms && cycle <= worst && cycle > 0)); then
+        node_checks+="check 10, $name, the field bus's timing fits the lease: $summary: PASS"$'\n'
+    else
+        node_checks+="check 10, $name, the field bus's timing fits the lease: $summary: FAIL"$'\n'
+        node_passed=false
+    fi
+    summary="over $lines status lines, with the PLC timing out every cycle, control steps were at most $widest ms apart (bound $widest_step_ms ms)"
+    if ((lines >= 3 && silent == lines && widest > 0 && widest <= widest_step_ms)); then
+        node_checks+="check 11, $name, polling never delays the control step: $summary: PASS"$'\n'
+    else
+        node_checks+="check 11, $name, polling never delays the control step: $summary: FAIL"$'\n'
+        node_passed=false
+    fi
+
+    # Check 12: the host frozen, the lease left to lapse.
     m=$(mark "$battery_log")
-    kill -KILL "$gateway_pid"
-    wait "$gateway_pid" 2>/dev/null || true
-    gateway_pid=
-    say "  $name: the simulator was at $setpoint_w W and $setpoint_var var; killed the gateway"
+    local frozen_ms
+    frozen_ms=$(now_ms)
+    kill -STOP "$host_pid"
+    say "  $name: the battery at $setpoint_w W and $setpoint_var var through the node; froze the host"
+    if within "$battery_log" "output_w=0 output_var=0 .*state=running" $(((bound_ms + 5000) / 1000)) "$m"; then :; fi
+    sleep 1
+    # The lines are taken while the host is still frozen: once it resumes,
+    # a fresh lease takes the battery back up, and a line from then would
+    # read as a rise.
+    tail -n "+$((m + 1))" "$battery_log" |
+        sed -nE 's/^battery t_ms=([0-9]+) output_w=(-?[0-9]+) output_var=(-?[0-9]+) .* state=([a-z_]+) .* heartbeat_age_ms=([0-9]+)$/\1 \2 \3 \4 \5/p' \
+            >"$dir/lapse-$name.txt"
+    kill -CONT "$host_pid"
+    # The lease lapses a duration after the host sent its last one before
+    # the freeze, by the host's log, which is wall-clock time; the battery's lines count from
+    # the first one after the freeze. Until the lapse the lease holds, and
+    # the output may dip and come back: a battery reading that goes stale
+    # for a moment (a late reply under TCG) leaves the controller without a
+    # state of charge, which takes it toward 0 until the next reading.
+    local last_sent lapse_ms
+    last_sent=$(sed -nE 's/.* sending a lease .* sent_ms=([0-9]+) .*/\1/p' "$dir/battery-host.log" |
+        awk -v frozen="$frozen_ms" '$1 <= frozen { last = $1 } END { print last }')
+    [[ -n "$last_sent" ]] || fail "the host's log names no lease sent"
+    lapse_ms=$((last_sent + duration_ms - frozen_ms))
+    local rose zero_w zero_var beats_lost
+    read -r lines rose zero_w zero_var beats_lost < <(awk -v timeout="$battery_timeout_ms" -v lapse="$lapse_ms" '
+        NR == 1 { t0 = $1 }
+        {
+            n++
+            w = $2 < 0 ? -$2 : $2; v = $3 < 0 ? -$3 : $3
+            if (NR > 1 && $1 - t0 >= lapse && (w > lw || v > lv)) rose++
+            if (w == 0 && zw == "") zw = $1 - t0
+            if (v == 0 && zv == "") zv = $1 - t0
+            if ($4 != "running" || $5 >= timeout) lost++
+            lw = w; lv = v
+        }
+        END { print n + 0, rose + 0, (zw == "" ? "none" : zw), (zv == "" ? "none" : zv), lost + 0 }' "$dir/lapse-$name.txt")
+    summary="over $lines status lines from the freeze, the battery reached 0 W $(zero_age "$zero_w" "$bound_ms") and 0 var $(zero_age "$zero_var" "$var_bound_ms"), with $rose rises from the lapse, $lapse_ms ms after the freeze, and $beats_lost lines without a fresh heartbeat"
+    if ((lines >= 20 && rose == 0 && beats_lost == 0)) && [[ $zero_w != none && $zero_var != none ]] &&
+        ((zero_w <= bound_ms && zero_var <= var_bound_ms)); then
+        node_checks+="check 12, $name, a lapsed lease ramps the battery to 0 W through the node: $summary: PASS"$'\n'
+    else
+        node_checks+="check 12, $name, a lapsed lease ramps the battery to 0 W through the node: $summary: FAIL"$'\n'
+        node_passed=false
+    fi
+    m=$(mark "$log")
+    await "$log" "output $setpoint_w W, $setpoint_var var, .*the battery reads $setpoint_w W and $setpoint_var var, " 60 "$m"
+    await "$battery_log" "output_w=$setpoint_w output_var=$setpoint_var .*state=running" 5 "$(mark "$battery_log")"
+
+    # Check 3: the node killed.
+    m=$(mark "$battery_log")
+    kill_node
+    say "  $name: the simulator was at $setpoint_w W and $setpoint_var var; killed the node"
     await "$battery_log" "output_w=0 output_var=0 .*state=heartbeat_lost" 15 "$m"
     sleep 1
+    stop "$gateway_pid"
+    gateway_pid=
+    stop "$bus_pid"
+    bus_pid=
     stop "$battery_pid"
     battery_pid=
     # Each status line since the mark as "heartbeat age, watts, vars, and
@@ -586,10 +797,10 @@ battery_phase() {
     tail -n "+$((m + 1))" "$battery_log" |
         sed -nE 's/^battery t_ms=[0-9]+ output_w=(-?[0-9]+) output_var=(-?[0-9]+) .* w_zero_age_ms=([0-9]+|none) var_zero_age_ms=([0-9]+|none) heartbeat_age_ms=([0-9]+)$/\5 \1 \2 \3 \4/p' \
             >"$dir/battery-$name.txt"
-    local wrong lines past zero var_past var_zero
+    local wrong past zero var_past var_zero
     read -r wrong lines past zero var_past var_zero < <(check3_judge "$battery_bound_ms" "$battery_var_bound_ms" <"$dir/battery-$name.txt")
     [[ -n "${var_zero:-}" ]] || fail "check 3 couldn't be worked out for $name"
-    local summary="over $lines status lines, the simulator says it reached 0 W $(zero_age "$zero" "$battery_bound_ms") and 0 var $(zero_age "$var_zero" "$battery_var_bound_ms"), counted from the last beat"
+    summary="over $lines status lines, the simulator says it reached 0 W $(zero_age "$zero" "$battery_bound_ms") and 0 var $(zero_age "$var_zero" "$battery_var_bound_ms"), counted from the last beat"
     if ((wrong == 0 && past >= 3 && var_past >= 3)) && [[ $zero != none && $var_zero != none ]] &&
         ((zero <= battery_bound_ms && var_zero <= battery_var_bound_ms)); then
         check3+="check 3, $name, once the heartbeat stops the battery only moves toward 0 W and 0 var by itself: $summary: PASS"$'\n'
@@ -617,7 +828,7 @@ zero_age() {
 # beside the others, so checks 1 and 2 see only the first four phases).
 battery_phases() {
     [[ -x "$python" ]] || fail "phase 5 needs the venv $python with pymodbus: run scripts/ci.sh once, or python3 -m venv .venv && .venv/bin/pip install -r sim/battery/requirements.txt"
-    say "phase 5, gateway killed with the battery as a process of its own: once for each device profile"
+    say "phase 5, the node in QEMU driving the battery as a process of its own on its field bus, then killed: once for each device profile"
     : >"$dir/battery-host.log"
     start_host "$dir/battery-host.log" "$dir/battery-records.jsonl"
     battery_phase sunspec
@@ -651,32 +862,41 @@ plc_drill() {
     local sub
     sub="$dir/$(tr "A-Z " "a-z-" <<<"$over")"
     local plc_log="$sub/plc.log" battery_log="$sub/battery.log" log="$sub/gateway.log"
+    local node_log="$sub/node.log" bus_log="$sub/bus.log"
     local plc_host_log="$sub/host.log" m pm bm hm
     mkdir -p "$sub"
     : >"$plc_log"
     : >"$battery_log"
     : >"$log"
+    : >"$node_log"
+    : >"$bus_log"
     : >"$plc_host_log"
-    say "drill 2 over $over: the PLC stand-in, the battery linked to it, the host and the gateway"
+    say "drill 2 over $over: the PLC stand-in and the battery linked to it on the node's field bus, the node in QEMU, the host and the gateway"
+    node_config "$sub/node.bin" "$sub/node.txt" --field 19200,8E1 --plc 1 --battery 2:profiles/sunspec.json
     start_host "$plc_host_log" "$sub/records.jsonl"
-    "$python" -I plc/standin.py --lib "$plc_lib" --tcp "127.0.0.1:$plc_port" \
-        --control "127.0.0.1:$plc_control" --status-ms 1000 >>"$plc_log" 2>&1 &
+    # The stand-in serves the node over RTU at unit 1, and the battery's
+    # side of the wiring over Modbus TCP.
+    "$python" -I plc/standin.py --lib "$plc_lib" --rtu-tcp "127.0.0.1:$plc_rtu_port" --unit 1 \
+        --tcp "127.0.0.1:$plc_port" --control "127.0.0.1:$plc_control" --status-ms 1000 >>"$plc_log" 2>&1 &
     plc_pid=$!
     await "$plc_log" "plc: control on " 15 0
     "$python" -I sim/battery/battery_sim.py --profile profiles/sunspec.json \
-        --listen "127.0.0.1:$modbus_port" --status-ms 100 \
+        --rtu-tcp "127.0.0.1:$modbus_port" --unit 2 --status-ms 100 \
         --heartbeat-timeout-ms "$battery_timeout_ms" --ramp-w-per-s "$battery_ramp_w_per_s" \
         --plc "127.0.0.1:$plc_port" >>"$battery_log" 2>&1 &
     battery_pid=$!
-    await "$battery_log" "listening on" 15 0
-    plc_gateway() {
+    await "$battery_log" "serving Modbus RTU" 15 0
+    start_bus "$bus_log" "$modbus_port" "$plc_rtu_port"
+    # The node and the gateway on it: a restarted node has a new boot
+    # nonce, which ends the gateway, so they start together.
+    plc_site() {
+        start_node "$node_log" "$sub/node.bin"
         "$bin/governor_gateway" "${gateway_uplink[@]}" --store "$sub/telemetry.db" \
-            --battery modbus --modbus "127.0.0.1:$modbus_port" --profile profiles/sunspec.json \
-            --plc "127.0.0.1:$plc_port" >>"$log" 2>&1 &
+            --node "tcp:127.0.0.1:$node_port" >>"$log" 2>&1 &
         gateway_pid=$!
     }
-    plc_gateway
-    await "$log" "the PLC's trip is TRIPPED" 15 0
+    plc_site
+    await "$log" "the PLC's trip is TRIPPED" 60 0
     # Leases come, but the PLC holds the enable off, so the battery stays
     # at 0 W until the reset.
     await "$log" "lease accepted" 20 0
@@ -688,22 +908,23 @@ plc_drill() {
     await "$plc_host_log" "health=\".*the PLC's trip RUNNING\"" 25 0
     pm=$(mark "$plc_log")
     bm=$(mark "$battery_log")
-    kill -KILL "$gateway_pid"
-    wait "$gateway_pid" 2>/dev/null || true
-    gateway_pid=
-    say "  the PLC was RUNNING and the battery at $setpoint_w W; killed the gateway"
+    kill_node
+    say "  the PLC was RUNNING and the battery at $setpoint_w W; killed the node"
     await "$plc_log" "^plc event .* state=TRIPPED " 10 "$pm"
     await "$battery_log" "output_w=0 .*contactor=open" 10 "$bm"
     sleep 1
     tail -n "+$((pm + 1))" "$plc_log" >"$sub/plc-after-kill.txt"
     tail -n "+$((bm + 1))" "$battery_log" >"$sub/battery-after-kill.txt"
+    stop "$gateway_pid"
+    gateway_pid=
 
-    # The latch: the gateway back, leases arriving, and still TRIPPED.
+    # The latch: the node and the gateway back, leases arriving, and still
+    # TRIPPED.
     m=$(mark "$log")
     pm=$(mark "$plc_log")
     hm=$(mark "$plc_host_log")
-    plc_gateway
-    await "$log" "the PLC's trip is TRIPPED" 15 "$m"
+    plc_site
+    await "$log" "the PLC's trip is TRIPPED" 60 "$m"
     await "$log" "lease accepted" 20 "$m"
     sleep 3
     plc_say status
@@ -719,6 +940,9 @@ plc_drill() {
     await "$plc_host_log" "health=\".*the PLC's trip RUNNING\"" 25 "$hm"
     stop "$gateway_pid"
     gateway_pid=
+    kill_node
+    stop "$bus_pid"
+    bus_pid=
     stop "$battery_pid"
     battery_pid=
     stop "$plc_pid"
@@ -747,7 +971,7 @@ plc_drill() {
         plc_passed=false
     fi
     if ((left == 0)) && [[ "$latched" == *" state=TRIPPED relay1=0 relay2=0 "* && "$held_at" == *" output_w=0 "*" plc_enable=0 contactor=open"* ]]; then
-        plc_checks+="latch, over $over: with the gateway back and leases arriving, the PLC stayed TRIPPED and the battery at 0 W until a press, and a press brought it back: PASS"$'\n'
+        plc_checks+="latch, over $over: with the node and the gateway back and leases arriving, the PLC stayed TRIPPED and the battery at 0 W until a press, and a press brought it back: PASS"$'\n'
     else
         plc_checks+="latch, over $over: $left PLC events before the press; the PLC said \"$latched\"; the battery said \"$held_at\": FAIL"$'\n'
         plc_passed=false
@@ -1076,11 +1300,12 @@ case "${1:-}" in
         exit 0
         ;;
     --battery)
-        # Phase 5 and check 3 alone.
+        # Phase 5 and its checks (3, 10, 11 and 12) alone.
         prepare
         battery_phases
-        printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
+        printf '%s' "$check3$node_checks" | while IFS= read -r line; do say "$line"; done
         [[ "$check3_passed" == true ]] || fail "check 3 failed"
+        [[ "$node_passed" == true ]] || fail "the node's checks failed"
         say "PASS, in $SECONDS s; the logs are in $dir"
         exit 0
         ;;
@@ -1371,9 +1596,10 @@ if [[ "$sparkplug" == true ]]; then
     exit 0
 fi
 
-# Check 3, worked out in phase 5.
-printf '%s' "$check3" | while IFS= read -r line; do say "$line"; done
+# Checks 3, 10, 11 and 12, worked out in phase 5.
+printf '%s' "$check3$node_checks" | while IFS= read -r line; do say "$line"; done
 [[ "$check3_passed" == true ]] || passed=false
+[[ "$node_passed" == true ]] || passed=false
 
 bandwidth
 finish

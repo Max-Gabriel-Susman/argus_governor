@@ -24,10 +24,10 @@
 #      the primary host, and the stand-in host's Sparkplug mode, with the
 #      test as a site;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
-#      made here if it isn't there and given the pinned pymodbus, the Modbus
-#      codec (governor_modbus) against that simulator and pymodbus's
-#      framers, and the
-#      tests of the SunSpec profile's check (profiles/check_sunspec.py) on
+#      made here if it isn't there and given the pinned pymodbus, those of
+#      the simulated field bus (sim/bus), the Modbus codec (governor_modbus)
+#      against that simulator and pymodbus's framers, and the tests of the
+#      SunSpec profile's check (profiles/check_sunspec.py) on
 #      made-up definitions, since SunSpec's own aren't in the repository,
 #      and the tests of Ignition's scripts (scada/scripts), the stepping
 #      rules against step-cases.txt among them, and of the project export
@@ -69,20 +69,24 @@
 #      while the host is down and a gateway killed, then the site's two
 #      promises checked from the host's side, for real and reactive power,
 #      and the link's bandwidth measured, steady and in a replay; then the
-#      gateway killed while it drives the battery simulator over Modbus,
-#      with each device profile, and the battery's own heartbeat timeout
-#      checked from the simulator's side;
+#      node in QEMU, under TCG, driving the battery simulator over Modbus
+#      RTU on a simulated field bus with a PLC that doesn't answer, with
+#      each device profile: its field bus's timing checked against the
+#      lease, its control steps undelayed by the slave that times out, a
+#      lapsed lease ramped to 0 W, and then the node killed and the
+#      battery's own heartbeat timeout checked from the simulator's side;
 #  11. the outage drill over Sparkplug (scripts/outage-drill.sh
 #      --sparkplug): the same four outages through the bench's broker, the
 #      same two promises, and from the host's side, each birth heard before
 #      any data, a killed gateway's will, and history (replays and an
 #      outage's backlog) flagged is_historical with its original times; and
 #      the link's bandwidth measured over Sparkplug too; then drill 2
-#      (scripts/outage-drill.sh --plc): the gateway killed while the PLC
-#      stand-in runs the compiled trip program and the battery simulator
-#      plays its part on the PLC's registers, the trip checked from the
-#      PLC's and the battery's own lines, and the latch held through the
-#      gateway's restart until a press, over JSON lines and over Sparkplug;
+#      (scripts/outage-drill.sh --plc): the node in QEMU killed while the
+#      PLC stand-in runs the compiled trip program on its field bus and the
+#      battery simulator plays its part on the PLC's registers, the trip
+#      checked from the PLC's and the battery's own lines, and the latch
+#      held through the node's and the gateway's restart until a press,
+#      over JSON lines and over Sparkplug;
 #  12. the outage drill on a slow disk (scripts/outage-drill.sh
 #      --slow-disk): the gateway under strace with every fsync held up 2 s,
 #      its control loop still at 10 Hz and its output still at its
@@ -202,6 +206,8 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -I -m pip install --quiet --disable-pip-version-check -r sim/battery/requirements.txt
 .venv/bin/python -I -m unittest discover -s sim/battery
+# The simulated field bus the outage drill puts the node in QEMU on.
+.venv/bin/python -I -m unittest discover -s sim/bus
 # The codec's tests that need pymodbus. They're marked ignored, so the
 # Tests step, which runs before there's a venv, leaves them out.
 cargo test --package governor_modbus --test pymodbus -- --ignored
