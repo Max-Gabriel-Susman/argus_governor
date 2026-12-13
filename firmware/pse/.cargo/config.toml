@@ -1,0 +1,13 @@
+[build]
+target = "thumbv7em-none-eabihf"
+
+# cortex-m-rt's link.x, which includes memory.x, for both float ABIs: the
+# PSE's FPU is selected in Intel's Zephyr board files, but which one it is
+# waits on MVFR0 and MVFR1, so the soft-float build is kept too. Once they're
+# read, add "-C", "target-cpu=cortex-m7" here. Never put a target-cpu in
+# RUSTFLAGS: the root's xtask refuses it.
+[target.thumbv7em-none-eabihf]
+rustflags = ["-C", "link-arg=-Tlink.x"]
+
+[target.thumbv7em-none-eabi]
+rustflags = ["-C", "link-arg=-Tlink.x"]
