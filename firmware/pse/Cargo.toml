@@ -1,0 +1,35 @@
+# The PSE firmware: governor_node's runtime on the Elkhart Lake PSE's
+# Cortex-M7, under Embassy. Until the PSE's own drivers are written, its I/O
+# is fake (src/fake.rs): the gateway's side of the link and a PLC, in memory.
+# Its own workspace, like fuzz/, so the root build, its Cargo.lock and CI
+# never see it until it's ready.
+[package]
+name = "governor_pse"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# The library is the part with no hardware in it: the clock's arithmetic
+# and the fake I/O. It builds and tests on the build machine too.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+governor_core = { path = "../../crates/core" }
+governor_modbus = { path = "../../crates/modbus" }
+governor_node = { path = "../../crates/node" }
+
+[profile.dev]
+panic = "abort"
+opt-level = "s"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
+
+[workspace]
+members = ["."]
