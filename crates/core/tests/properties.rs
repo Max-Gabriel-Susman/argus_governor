@@ -522,7 +522,8 @@ proptest! {
         fifths in 0usize..=5,
         stored in fill_level(),
     ) {
-        let high_water = capacity * fifths / 5;
+        // In u64 so a 32-bit usize (the PSE, i686) can't overflow.
+        let high_water = (capacity as u64 * fifths as u64 / 5) as usize;
         let thinning = Thinning::new(capacity, high_water);
         let h = (capacity - high_water).max(1);
         // The edges are where an off-by-one hides: the high-water mark, the
@@ -530,7 +531,7 @@ proptest! {
         let stored = match stored {
             Level::Fraction(f) => ((capacity as f64) * f) as usize,
             Level::HighWater(d) => high_water.saturating_add_signed(d),
-            Level::Halving(k, d) => (capacity - (h >> k.min(63))).saturating_add_signed(d),
+            Level::Halving(k, d) => (capacity - (h >> k.min(usize::BITS - 1))).saturating_add_signed(d),
         }
         .min(capacity);
         let n = thinning.interval(stored);
