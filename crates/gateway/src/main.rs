@@ -120,8 +120,10 @@ const USAGE: &str = "usage: governor_gateway [--uplink sparkplug|json|dnp3] [--u
   --node      where the node is, the site controller the gateway relays leases
               to: internal, the node inside the gateway with a simulated
               battery (the default); tcp:ADDRESS, Modbus RTU on a TCP stream,
-              such as QEMU's COM3 (an IP address and port); or a serial
-              device, such as /dev/ttyS2, the link itself
+              such as QEMU's COM3 (an IP address and port); a serial
+              device, such as /dev/ttyS2, the link itself; or
+              vfio:DDDD:BB:DD.F, the PSE's IPC mailbox, a PCI function bound
+              to vfio-pci, such as vfio:0000:00:1d.0 (not with --attest)
   --node-baud with a serial device, the link's speed (default 19200)
   --node-parity
               with a serial device, the link's parity: E (the default) or O
@@ -947,6 +949,15 @@ fn parse_node(text: &str) -> Result<Wire, String> {
             .map(Wire::Tcp)
             .map_err(|e| format!("--node: {address}: {e} (tcp: and an IP address and port)"));
     }
+    if let Some(device) = text.strip_prefix("vfio:") {
+        return pci_function(device)
+            .map(|device| Wire::Mailbox { device })
+            .ok_or_else(|| {
+                format!(
+                    "--node: vfio:{device}: a PCI function is DDDD:BB:DD.F, such as 0000:00:1d.0"
+                )
+            });
+    }
     if text.starts_with('/') {
         return Ok(Wire::Serial {
             path: PathBuf::from(text),
@@ -954,8 +965,28 @@ fn parse_node(text: &str) -> Result<Wire, String> {
         });
     }
     Err(format!(
-        "--node: internal, tcp:ADDRESS or a serial device's path, not {text}"
+        "--node: internal, tcp:ADDRESS, a serial device's path or vfio:DDDD:BB:DD.F, not {text}"
     ))
+}
+
+/// A PCI function's name as sysfs has it, `DDDD:BB:DD.F` in lowercase
+/// hexadecimal: domain, bus, device (at most 1f) and function (at most 7).
+/// Anything else is refused, so the name can't reach another path.
+fn pci_function(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let shape = bytes.len() == 12
+        && bytes[4] == b':'
+        && bytes[7] == b':'
+        && bytes[10] == b'.'
+        && text
+            .char_indices()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_hexdigit());
+    if !shape {
+        return None;
+    }
+    let device = u8::from_str_radix(&text[8..10], 16).ok()?;
+    let function = u8::from_str_radix(&text[11..12], 16).ok()?;
+    (device <= 0x1F && function <= 7).then(|| text.to_ascii_lowercase())
 }
 
 /// The options, or `None` for --help.
@@ -1114,10 +1145,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
                 stop_bits: if parity == Parity::None { 2 } else { 1 },
             };
         }
-        Wire::Internal | Wire::Tcp(_) if node_baud.is_some() || node_parity.is_some() => {
+        Wire::Internal | Wire::Tcp(_) | Wire::Mailbox { .. }
+            if node_baud.is_some() || node_parity.is_some() =>
+        {
             return Err("--node-baud and --node-parity go with a serial device for --node".into());
         }
-        Wire::Internal | Wire::Tcp(_) => {}
+        Wire::Internal | Wire::Tcp(_) | Wire::Mailbox { .. } => {}
     }
     match attest_root {
         Some(root) => {
@@ -1143,6 +1176,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             );
         }
         None => {}
+    }
+    // The attestation's parts are longer than a mailbox message.
+    if options.attest.is_some() && matches!(options.node, Wire::Mailbox { .. }) {
+        return Err("--attest doesn't go with --node vfio: the attestation doesn't fit the mailbox's messages".into());
     }
     let dnp3_given = dnp3_endpoint.is_some()
         || dnp3_address.is_some()
@@ -1355,6 +1392,61 @@ mod tests {
             panic!("a serial node");
         };
         assert_eq!((format.parity, format.stop_bits), (Parity::Odd, 1));
+    }
+
+    #[test]
+    fn the_pse_s_mailbox_is_a_pci_function_by_its_sysfs_name() {
+        let o = options(&["--uplink", "json", "--node", "vfio:0000:00:1d.0"]);
+        assert_eq!(
+            o.unwrap().unwrap().node,
+            Wire::Mailbox {
+                device: "0000:00:1d.0".into()
+            }
+        );
+        // Upper case is read as sysfs writes it, in lower case.
+        let o = options(&["--uplink", "json", "--node", "vfio:0000:00:1D.0"]);
+        assert_eq!(
+            o.unwrap().unwrap().node,
+            Wire::Mailbox {
+                device: "0000:00:1d.0".into()
+            }
+        );
+        for bad in [
+            "vfio:00:1d.0",
+            "vfio:0000:00:1d",
+            "vfio:0000:00:20.0",
+            "vfio:0000:00:1d.8",
+            "vfio:0000:00:1g.0",
+            "vfio:../../../x.0",
+            "vfio:0000:00:1d.0/",
+        ] {
+            assert!(
+                options(&["--uplink", "json", "--node", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        // No line settings, and no attestation, over the mailbox.
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--node",
+            "vfio:0000:00:1d.0",
+            "--node-baud",
+            "9600",
+        ]);
+        assert!(o.is_err());
+        let o = options(&[
+            "--uplink",
+            "json",
+            "--node",
+            "vfio:0000:00:1d.0",
+            "--attest",
+            "/srv/netboot",
+        ]);
+        let Err(why) = o else {
+            panic!("--attest over the mailbox");
+        };
+        assert!(why.contains("--attest"), "{why}");
     }
 
     #[test]

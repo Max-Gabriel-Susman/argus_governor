@@ -14,6 +14,9 @@
 //!   node's COM3 to a socket.
 //! - **a serial device**: the link itself, RS-485 or RS-232, at the node's
 //!   line settings.
+//! - **vfio:DDDD:BB:DD.F**: the PSE's IPC mailbox, the PCI function the
+//!   prepare step has bound to `vfio-pci`, one RTU frame a message
+//!   ([`mailbox`]).
 //!
 //! One task runs the master: it sends what `poll` asks, reads each reply
 //! frame by the length its first bytes give, and hands each event to the
@@ -43,6 +46,11 @@ use crate::clock::Clock;
 use crate::link::Received;
 use crate::serial::Serial;
 
+mod mailbox;
+pub mod vfio;
+
+use mailbox::{Mailbox, Poll};
+
 /// How long a connection to a node over TCP may take, and how long after a
 /// failed one the next is tried.
 const CONNECT: Duration = Duration::from_secs(1);
@@ -52,7 +60,14 @@ const CONNECT: Duration = Duration::from_secs(1);
 pub enum Wire {
     Internal,
     Tcp(SocketAddr),
-    Serial { path: PathBuf, format: Format },
+    Serial {
+        path: PathBuf,
+        format: Format,
+    },
+    /// The PSE's IPC mailbox, by its PCI function's name, `DDDD:BB:DD.F`.
+    Mailbox {
+        device: String,
+    },
 }
 
 impl std::fmt::Display for Wire {
@@ -74,6 +89,7 @@ impl std::fmt::Display for Wire {
                     format.stop_bits
                 )
             }
+            Self::Mailbox { device } => write!(f, "RTU on the PSE's mailbox at {device}"),
         }
     }
 }
@@ -130,6 +146,8 @@ enum Port {
         retry: Instant,
         down: bool,
     },
+    /// Opened once, at the start, and never again: opening it resets it.
+    Mailbox(Mailbox),
 }
 
 /// The port, and the bytes read from it that don't yet make a frame.
@@ -238,6 +256,7 @@ impl Line {
                     frame.len() as u64 * self.timing.char_ns,
                 ));
             }
+            Port::Mailbox(mailbox) => mailbox.send(frame),
         }
     }
 
@@ -290,6 +309,17 @@ impl Line {
                         }
                     }
                 }
+                Port::Mailbox(mailbox) => match mailbox.receive(&mut chunk) {
+                    Poll::Frame(n) => n,
+                    Poll::Foreign => {
+                        self.dropped = self.dropped.wrapping_add(1);
+                        continue;
+                    }
+                    Poll::Nothing => {
+                        tokio::time::sleep(mailbox::POLL).await;
+                        continue;
+                    }
+                },
             };
             self.buf.extend_from_slice(&chunk[..n]);
             self.busy = clock.now();
@@ -321,8 +351,9 @@ impl Line {
     }
 }
 
-/// Opens the link's end: a serial port at once, so a wrong path stops the
-/// gateway at the start; a TCP stream at the first request.
+/// Opens the link's end: a serial port or the mailbox at once, so a wrong
+/// path or device stops the gateway at the start; a TCP stream at the first
+/// request.
 pub fn open(wire: &Wire, internal: Option<Internal>, now: Instant) -> io::Result<LinkPort> {
     let (port, format) = match wire {
         Wire::Internal => (
@@ -351,6 +382,16 @@ pub fn open(wire: &Wire, internal: Option<Internal>, now: Instant) -> io::Result
             },
             *format,
         ),
+        Wire::Mailbox { device } => (
+            Port::Mailbox(Mailbox::new(
+                Box::new(vfio::Device::open(
+                    device,
+                    governor_node::link::mailbox::offset::END,
+                )?),
+                device.clone(),
+            )),
+            Format::rtu(19_200),
+        ),
     };
     Ok(LinkPort(Line {
         port,
@@ -366,11 +407,12 @@ pub struct LinkPort(Line);
 
 /// The master's settings for `wire`. The timeout counts the request's own
 /// time on the line, which a stream or the node inside the gateway doesn't
-/// take; the line's format sets it for a serial port.
+/// take, and neither does the mailbox; the line's format sets it for a
+/// serial port.
 pub fn config(wire: &Wire) -> Config {
     match wire {
         Wire::Serial { format, .. } => Config::new(*format),
-        Wire::Internal | Wire::Tcp(_) => Config::new(Format::rtu(19_200)),
+        Wire::Internal | Wire::Tcp(_) | Wire::Mailbox { .. } => Config::new(Format::rtu(19_200)),
     }
 }
 

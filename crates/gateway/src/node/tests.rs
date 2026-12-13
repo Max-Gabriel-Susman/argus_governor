@@ -1,6 +1,7 @@
 use governor_core::lease::{LeaseStatus, Rejected};
 use governor_core::units::{Vars, Watts};
 use governor_modbus::rtu::request_length;
+use governor_node::link::mailbox::Doorbell;
 use governor_node::site;
 use tokio::net::TcpListener;
 
@@ -516,4 +517,223 @@ async fn a_request_throws_away_what_was_left_of_an_earlier_reply() {
         .expect("the reply to this request");
     assert_eq!(frame, (1, reply[1..len - 2].to_vec()));
     assert_eq!(line.dropped, 0);
+}
+
+/// The PSE's side of the mailbox, played by a runtime of the node's own:
+/// a register block that answers each request as the doorbell rings for
+/// it, with knobs for the troubles the gateway has to ride out.
+#[derive(Default)]
+struct Block {
+    registers: std::collections::HashMap<u64, u32>,
+    /// The PSE stops reading requests.
+    stuck: bool,
+    /// The next reply goes out as another protocol's message.
+    foreign: bool,
+    /// The next reply's last byte is changed after the PSE wrote it.
+    tear: bool,
+    /// Every register reads as all ones.
+    gone: bool,
+    /// Writes the gateway made to the PSE-to-host doorbell.
+    cleared: u32,
+}
+
+#[derive(Clone)]
+struct FakeMailbox {
+    block: Arc<Mutex<Block>>,
+    node: Internal,
+    clock: Clock,
+}
+
+impl vfio::Registers for FakeMailbox {
+    fn read(&mut self, offset: u64) -> io::Result<u32> {
+        let block = self.block.lock().unwrap();
+        if block.gone {
+            return Ok(u32::MAX);
+        }
+        Ok(block.registers.get(&offset).copied().unwrap_or(0))
+    }
+
+    fn write(&mut self, offset: u64, value: u32) -> io::Result<()> {
+        use governor_node::link::mailbox::{self as wire, Doorbell, Message, offset as at};
+        let mut block = self.block.lock().unwrap();
+        block.registers.insert(offset, value);
+        if offset == at::TO_HOST_DOORBELL {
+            block.cleared += 1;
+        }
+        if offset != at::TO_PSE_DOORBELL || block.stuck {
+            return Ok(());
+        }
+        let Some(Message::Frame(len)) = Doorbell(value).message() else {
+            return Ok(());
+        };
+        // The PSE reads the request and clears its doorbell.
+        let words: Vec<u32> = (0..wire::words_for(len) as u64)
+            .map(|i| block.registers[&(at::TO_PSE_MESSAGE + 4 * i)])
+            .collect();
+        let mut request = [0; wire::MAX_LEN];
+        wire::bytes(&words, &mut request[..len]);
+        block.registers.insert(at::TO_PSE_DOORBELL, 0);
+        let Ok((address, pdu)) = rtu::split(&request[..len]) else {
+            return Ok(());
+        };
+        let mut reply = [0; MAX_ADU];
+        let Some(n) =
+            self.node
+                .lock()
+                .unwrap()
+                .link_frame(address, pdu, self.clock.now(), &mut reply)
+        else {
+            return Ok(());
+        };
+        if std::mem::take(&mut block.tear) {
+            reply[n - 1] ^= 0xFF;
+        }
+        let (words, count) = wire::words(&reply[..n]).expect("every reply fits");
+        for (i, word) in words[..count].iter().enumerate() {
+            block
+                .registers
+                .insert(at::TO_HOST_MESSAGE + 4 * i as u64, *word);
+        }
+        let mut bell = Doorbell::ring(n).0;
+        if std::mem::take(&mut block.foreign) {
+            // Protocol 3, as Linux's ISH driver numbers its management
+            // messages.
+            bell = (bell & !(0xF << 10)) | (3 << 10);
+        }
+        block.registers.insert(at::TO_HOST_DOORBELL, bell);
+        Ok(())
+    }
+}
+
+/// What a test holds of the link over a fake mailbox: the block, the lease
+/// sender and the events.
+type MailboxLink = (
+    Arc<Mutex<Block>>,
+    mpsc::Sender<Received>,
+    mpsc::Receiver<(Event, Instant)>,
+);
+
+/// The link over a fake mailbox, with a node behind it.
+fn mailbox_link(clock: Clock) -> MailboxLink {
+    let node = internal(NONCE, clock.now());
+    tokio::spawn(step(node.clone(), clock, site::PERIOD));
+    let block = Arc::new(Mutex::new(Block::default()));
+    let fake = FakeMailbox {
+        block: block.clone(),
+        node,
+        clock,
+    };
+    let wire = Wire::Mailbox {
+        device: "0000:00:1d.0".into(),
+    };
+    let port = LinkPort(Line {
+        port: Port::Mailbox(Mailbox::new(Box::new(fake), "0000:00:1d.0".into())),
+        buf: Vec::new(),
+        timing: Timing::new(Format::rtu(19_200)),
+        busy: clock.now(),
+        dropped: 0,
+    });
+    let (leases, from_gateway) = mpsc::channel(4);
+    let (to_gateway, events) = mpsc::channel(16);
+    let (restarts, restarts_rx) = mpsc::channel(4);
+    // The restart channel stays open for as long as the test runs.
+    std::mem::forget(restarts);
+    tokio::spawn(run(
+        port,
+        config(&wire),
+        clock,
+        from_gateway,
+        restarts_rx,
+        to_gateway,
+    ));
+    (block, leases, events)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_behind_the_mailbox_answers_and_takes_a_lease() {
+    let clock = Clock::tokio();
+    let (block, leases, mut events) = mailbox_link(clock);
+    let first = until(&mut events, |e| telemetry(e).is_some()).await;
+    assert_eq!(telemetry(&first).unwrap().boot_nonce, NONCE);
+    leases
+        .send(Received {
+            lease: lease(1, 2000, 2000),
+            at: clock.now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        until(&mut events, |e| !matches!(
+            e,
+            Event::Telemetry(_) | Event::Boot { .. }
+        ))
+        .await,
+        Event::Accepted { sequence: 1 }
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let t = telemetry_since(&mut events, clock.now()).await;
+    assert!(t.output_w > 0);
+    // Every reply's doorbell was cleared once it was read.
+    let block = block.lock().unwrap();
+    assert!(block.cleared > 0);
+    assert_eq!(
+        block.registers[&governor_node::link::mailbox::offset::TO_HOST_DOORBELL],
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_foreign_message_and_a_torn_reply_are_dropped_and_the_link_goes_on() {
+    let clock = Clock::tokio();
+    let (block, _leases, mut events) = mailbox_link(clock);
+    until(&mut events, |e| telemetry(e).is_some()).await;
+    {
+        let mut block = block.lock().unwrap();
+        block.foreign = true;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let cleared = block.lock().unwrap().cleared;
+    assert!(
+        !block.lock().unwrap().foreign,
+        "the foreign message went out"
+    );
+    block.lock().unwrap().tear = true;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!block.lock().unwrap().tear, "the torn reply went out");
+    // Both were cleared, and telemetry still comes after them.
+    assert!(block.lock().unwrap().cleared > cleared);
+    let t = telemetry_since(&mut events, clock.now()).await;
+    assert_eq!(t.boot_nonce, NONCE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pse_that_stops_reading_or_a_block_that_reads_as_all_ones_gets_no_writes() {
+    let clock = Clock::tokio();
+    let (block, _leases, mut events) = mailbox_link(clock);
+    until(&mut events, |e| telemetry(e).is_some()).await;
+    // The PSE stops reading: the request it holds stays as it was, and the
+    // next ones aren't written over it.
+    block.lock().unwrap().stuck = true;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = block.lock().unwrap().registers.clone();
+    use governor_node::link::mailbox::offset as at;
+    let request = |r: &std::collections::HashMap<u64, u32>| {
+        (0..32u64)
+            .map(|i| r.get(&(at::TO_PSE_MESSAGE + 4 * i)).copied())
+            .collect::<Vec<_>>()
+    };
+    // One request may have gone out as the knob was set; after it, none.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let later = block.lock().unwrap().registers.clone();
+    assert_eq!(request(&after), request(&later));
+    assert!(Doorbell(later[&at::TO_PSE_DOORBELL]).busy());
+    // All ones: nothing is written at all.
+    {
+        let mut block = block.lock().unwrap();
+        block.stuck = false;
+        block.gone = true;
+        block.registers.clear();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(block.lock().unwrap().registers.is_empty());
 }

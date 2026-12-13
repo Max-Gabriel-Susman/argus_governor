@@ -53,6 +53,7 @@ use governor_modbus::{Exception, ExceptionCode, Registers, Request, Response};
 use crate::Odd;
 use crate::plc::{self, Status};
 
+pub mod mailbox;
 pub mod master;
 #[cfg(test)]
 mod tests;

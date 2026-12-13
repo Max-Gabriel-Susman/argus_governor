@@ -185,6 +185,19 @@ The counts in 133 to 135 wrap at 65536. The boot block says how the node started
 - **Broadcasts and other units get no reply** and change nothing. A lease counts only when it's addressed to the node, so the gateway always hears whether it took.
 - **Duration from receipt, at the node.** The node counts a lease's duration from its frame's last byte, as the line timed it, not from the end of the silence after it. The gateway relays a lease with the time it held it taken off the duration, rounded down to the millisecond, and doesn't relay one with nothing left, so the relay never stretches a lease ([leases.md](leases.md#how-long-it-holds)).
 
+### Over the PSE's IPC mailbox
+
+On the UP Squared 6000 Edge the node can run on the PSE, and the link can be the host IPC mailbox between the PSE and the x86 (`--node vfio:0000:00:1d.0`). The frames, the registers below and the rules are the same; only the wire differs. `governor_node::link::mailbox` is the format both ends share:
+
+- The block's registers, at the same offsets from both sides: the firmware status at 0x34, the host-to-PSE doorbell at 0x48, the PSE-to-host doorbell at 0x54, the PSE-to-host message at 0x60 and the host-to-PSE message at 0xE0, 128 bytes each way.
+- A doorbell holds busy in bit 31, the protocol in bits 13 to 10 (ours is 0xA) and the length in bytes in bits 9 to 0. The sender writes the message, then the doorbell; the receiver reads the message and writes the doorbell back to 0. That a write of 0 clears the busy bit on this block is one of the board's checks.
+- One message is one RTU frame, address, PDU and CRC, unchanged, its bytes in the message registers little-endian four to a register. So the CRC still catches a torn read.
+- A message with another protocol, or a length no frame has, is cleared unread and counted as dropped. A doorbell that reads as all ones means the device is gone or powered down: it's logged once, and nothing is written back.
+- The gateway polls the PSE-to-host doorbell every 2 ms while it waits for a reply. If the PSE hasn't read the last request when the next is due, the next is dropped and the master's timeout handles it as an unanswered request.
+- The attestation's parts (213 bytes) don't fit a message, so `--attest` is refused with this wire.
+
+The gateway reaches the block through `vfio-pci` (`crates/gateway/src/node/vfio.rs`): the group and container interface, and `pread` and `pwrite` of four bytes on the device's file at BAR0's offset. Nothing is mapped. Opening the device resets it, so the gateway opens it once, at its start. Before the gateway can open it, the function has to be bound to `vfio-pci`, its IOMMU group given to the gateway's user, and its resets and power-down turned off.
+
 ## The node's field bus
 
 On COM2 the node is the master of the RS-485 field bus, with the PLC and the battery's controller at unit IDs of their own (`crates/node/src/field.rs`, rules with no I/O, which the serial layer drives). One request is on the bus at a time. A cycle polls each slave in turn, the PLC first, so its heartbeat, which trips it within 1 s, never waits behind a slow battery:
