@@ -27,7 +27,10 @@
 #      gateway's Sparkplug uplink against that broker, with the test as
 #      the primary host, and the stand-in host's Sparkplug mode, with the
 #      test as a site; and the core's tests again with a 32-bit usize
-#      (i686), the PSE's width;
+#      (i686), the PSE's width; then the PSE firmware (firmware/pse, its
+#      own workspace): its formatting, lints and tests on the host, its
+#      lints and release builds for the Cortex-M7, hard and soft float, and
+#      governor_node's lints for that target;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, with the
 #      core's controller in front of it through its Python bindings
@@ -123,7 +126,8 @@
 #      and pass, unless NIC_CHECK_STRICT is 1, as in the workflow's
 #      ubuntu:24.04 job, which runs only these two checks;
 #  11. the dependency policy in deny.toml: licenses, banned crates, RustSec
-#      advisories and sources (cargo deny);
+#      advisories and sources (cargo deny), for the root's Cargo.lock and
+#      firmware/pse's;
 #  12. the outage drill (scripts/outage-drill.sh): the stand-in host and the
 #      gateway through a stopped host, a frozen host, a gateway restarted
 #      while the host is down and a gateway killed, then the site's two
@@ -302,6 +306,19 @@ step "Tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel --exclude governor_enroll --all-features
 # The core with a 32-bit usize, the PSE's width.
 cargo test --package governor_core --target i686-unknown-linux-gnu
+
+step "The PSE firmware"
+# firmware/pse is its own workspace, so the steps above don't reach it.
+cargo clippy --package governor_node --lib --target thumbv7em-none-eabihf -- -D warnings
+(
+    cd firmware/pse
+    cargo fmt --check
+    cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
+    cargo test --lib --target x86_64-unknown-linux-gnu
+    cargo clippy --bin governor_pse --target thumbv7em-none-eabihf -- -D warnings
+    cargo build --release --bin governor_pse --target thumbv7em-none-eabihf
+    cargo build --release --bin governor_pse --target thumbv7em-none-eabi
+)
 
 step "Battery simulator"
 # -I keeps PYTHONPATH (a sourced ROS setup, say) out of the venv's Python.
@@ -602,6 +619,7 @@ scripts/field-net-check.sh
 
 step "Dependency policy"
 cargo deny check
+cargo deny --manifest-path firmware/pse/Cargo.toml check
 
 step "Outage drill"
 scripts/outage-drill.sh

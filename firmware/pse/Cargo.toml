@@ -1,8 +1,9 @@
 # The PSE firmware: governor_node's runtime on the Elkhart Lake PSE's
 # Cortex-M7, under Embassy. Until the PSE's own drivers are written, its I/O
 # is fake (src/fake.rs): the gateway's side of the link and a PLC, in memory.
-# Its own workspace, like fuzz/, so the root build, its Cargo.lock and CI
-# never see it until it's ready.
+# Its own workspace, like fuzz/, so the root build and its Cargo.lock never
+# see it. scripts/ci.sh checks it in its own step, "The PSE firmware", and
+# puts its Cargo.lock under cargo deny.
 [package]
 name = "governor_pse"
 version = "0.0.0"
