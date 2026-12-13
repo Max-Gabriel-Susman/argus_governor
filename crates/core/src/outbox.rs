@@ -199,6 +199,7 @@ impl<P: Copy, S: Storage<P>> Outbox<P, S> {
 mod tests {
     use super::*;
     use crate::ring::{Full, RingStorage};
+    use std::vec::Vec;
 
     type Ring = RingStorage<u32, 4>;
 

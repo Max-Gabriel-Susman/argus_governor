@@ -91,6 +91,7 @@ impl Thinning {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     /// A week at one sample a second, thinning from four fifths full, as the
     /// gateway's store does.

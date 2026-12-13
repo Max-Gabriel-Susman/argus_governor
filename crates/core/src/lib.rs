@@ -5,8 +5,20 @@
 //! time and does all the talking, so the same code runs on bare metal, in the
 //! Linux gateway, and in unit tests on a made-up clock.
 
-// std only for the unit tests, which run on the host.
-#![cfg_attr(not(test), no_std)]
+// no_std always. The unit tests pull std in by name, so library code that
+// reaches for std or alloc fails to build on every target, not only on the PSE.
+#![no_std]
+// Library code only; the tests may use std freely.
+#![cfg_attr(not(test), deny(clippy::alloc_instead_of_core))]
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
+#[cfg(test)]
+extern crate std;
+
+// Off by default. Nothing is behind it yet: it is the seam for helpers that
+// only the Linux side (the gateway) would want, such as a Vec-backed queue.
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 pub mod controller;
 pub mod dispatch;

@@ -366,7 +366,7 @@ impl Session {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        let max_us = self.config.max_jitter.as_micros() as u64;
+        let max_us = u64::try_from(self.config.max_jitter.as_micros()).unwrap_or(u64::MAX);
         if max_us == 0 {
             return Duration::ZERO;
         }
@@ -385,6 +385,7 @@ fn splitmix(seed: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     fn at(ms: u64) -> Instant {
         Instant::from_millis(ms)
