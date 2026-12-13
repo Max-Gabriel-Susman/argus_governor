@@ -5,7 +5,7 @@ What can go wrong at the site and between it and the primary host, how the gatew
 Everything here protects the site's two promises:
 
 1. Without a valid lease, the output only moves toward 0 W and 0 var.
-2. Telemetry is kept until the host acknowledges it, the host stores each record once, and a sample lost before it was stored is counted and reported.
+2. Telemetry is kept from the moment the gateway stores it until the host acknowledges it, the host stores each record once, and a sample lost before it was stored is counted and reported, but for one on its way to the store when the gateway dies (in [the gateway's table](#the-gateway)). [delivery.md](delivery.md) goes through the promise hop by hop, with the places it doesn't reach.
 
 The drill checks both from the host's side: the output from the samples in the host's record file, against the leases the host's log says it sent. Samples are a second apart, so a rise between two of them is left to the core's property test. Its fifth phase adds a third check, from the battery simulator's side: with the gateway killed, the battery's own heartbeat timeout takes it to 0.
 

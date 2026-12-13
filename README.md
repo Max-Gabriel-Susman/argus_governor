@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Max-Gabriel-Susman/argus_governor/actions/workflows/ci.yml/badge.svg)](https://github.com/Max-Gabriel-Susman/argus_governor/actions/workflows/ci.yml)
 
-A bare-metal Rust site controller for distributed energy resources, built for the Intel Atom x5-E3940 in a Supermicro SYS-E100-9AP-IA. Commands arrive as leases that expire, the node goes to 0 kW when one lapses, and telemetry is kept until it is acknowledged. [Status](#status) has the steps that built it.
+A bare-metal Rust site controller for distributed energy resources, built for the Intel Atom x5-E3940 in a Supermicro SYS-E100-9AP-IA. Commands arrive as leases that expire, the node goes to 0 kW when one lapses, and telemetry, once the gateway has stored it, is kept until it is acknowledged. [Status](#status) has the steps that built it.
 
 There is no operating system on the node. The boot chain is:
 
@@ -430,6 +430,7 @@ argus_governor/
 │   ├── argus-input.md          the decoder input: the commands, the filter, the sweep, the bench run
 │   ├── attestation.md          the node's attestation: the measurement, the quote, the gateway's check and the lease gate
 │   ├── deployment.md           the units, the network, the state disk, host OS updates and the TPM key
+│   ├── delivery.md             where telemetry is kept until acknowledged and stored once, hop by hop, and where it isn't
 │   ├── dnp3.md                 DNP3: the outstation, its points and classes, where the master is, and what's checked
 │   ├── netboot.md              the node's image over PXE: the xtask command, QEMU, dnsmasq on the bench
 │   ├── failure-modes.md        what can fail, how the gateway notices, what it does, what shows it
@@ -767,6 +768,8 @@ A lease is accepted when it names the primary host, quotes this start's boot non
 ## Store-and-forward
 
 Telemetry is kept until the primary host acknowledges it, in `governor_core::outbox`. Every record gets the next sequence number when it's recorded, and stays stored until the host acknowledges that sequence or a later one. Records go out oldest first. After a reconnect, everything unacknowledged goes out again, marked as a replay, and the host drops what it already has by sequence number. That's at-least-once delivery: a record can arrive twice, but no stored record is lost. Each record going out is also marked historical if it was stored before the connection came up: every replay, and also an outage's backlog, which never went out before but isn't current by the time it does. The Sparkplug uplink sends that as `is_historical`; the JSON-lines link sends only `replay`.
+
+All of this holds from the moment a sample is in the gateway's store. [docs/delivery.md](docs/delivery.md) goes hop by hop from the battery to the host, and says where it doesn't hold: a sample the gateway never took because the node was silent, one still on its way to the store when the gateway dies, and the health reports. Over DNP3 a record is kept until the master confirms it, but the master has no sequence number to tell a repeat by.
 
 Two guards keep a bad acknowledgment from losing data: an ack below one already taken changes nothing, and an ack above anything sent only reaches as far as what was sent. Sequence numbers never repeat, even after every record has been deleted, because the storage keeps the last one used. Where the records live is up to the storage: `governor_core::ring` keeps a fixed number in RAM without an allocator, and the gateway keeps them in SQLite. A full store refuses new records and counts them as dropped, rather than dropping any it already holds.
 

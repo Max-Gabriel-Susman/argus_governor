@@ -15,8 +15,9 @@ use tracing::{info, warn};
 
 use crate::store::{self, Store};
 
-/// A week of samples at one a second, about 15 MB on disk. An outage that
-/// lasts longer needs someone at the site anyway.
+/// A week of samples at one a second, about 17 MB on disk, as the store's
+/// `sizing` test measures it. An outage that lasts longer needs someone at
+/// the site anyway.
 pub const CAPACITY: usize = 7 * 24 * 60 * 60;
 
 /// Samples the control loop couldn't hand to the link, because the channel

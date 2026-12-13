@@ -427,6 +427,48 @@ mod tests {
             .unwrap();
         assert_eq!(synchronous, 2, "FULL");
         assert!(!dir.0.join("telemetry.db-shm").exists());
+        // Off: a delete leaves the bytes it freed in the file. The default
+        // is SQLite's compile-time option, so it's pinned here.
+        let secure_delete: i64 = store
+            .db
+            .pragma_query_value(None, "secure_delete", |row| row.get(0))
+            .unwrap();
+        assert_eq!(secure_delete, 0, "OFF");
+    }
+
+    /// Whether the 8 bytes of `marker` are anywhere in the file at `path`.
+    /// SQLite keeps an integer that needs all 8 bytes as those bytes, most
+    /// significant first.
+    fn holds(path: &Path, marker: u64) -> bool {
+        std::fs::read(path)
+            .unwrap()
+            .windows(8)
+            .any(|w| w == marker.to_be_bytes())
+    }
+
+    #[test]
+    fn an_acknowledged_sample_stays_in_the_file_until_its_space_is_reused() {
+        let dir = Dir::new("acked-bytes");
+        let mut store = Store::open(&dir.store(), 10, 7).unwrap();
+        // A time no other field holds, to look for in the file.
+        let marker: u64 = 0x0123_4567_89AB_CDEF;
+        let mut marked = record(1, 1000);
+        marked.payload.time_ms = marker;
+        store.push(marked).unwrap();
+        store.push(record(2, 2000)).unwrap();
+        // The host acknowledges the marked sample, and it's deleted.
+        store.delete_through(1).unwrap();
+        assert_eq!(store.len(), 1);
+        // Everything in the WAL copied into the file, and the WAL emptied,
+        // as the file stands after a checkpoint.
+        store
+            .db
+            .pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .unwrap();
+        assert!(
+            holds(&dir.store(), marker),
+            "the acknowledged sample is gone from the file"
+        );
     }
 
     #[test]
@@ -661,6 +703,160 @@ mod tests {
         assert_eq!(next(), Some((3, true)));
         assert_eq!(next(), Some((4, false)));
         assert_eq!(next(), None);
+    }
+
+    /// How big the store is, and how fast, on the disk it runs on: the
+    /// numbers behind `telemetry::CAPACITY`. Ignored by default, since it
+    /// writes a full store. Run it on the machine that will hold the store,
+    /// with its directory on the same disk:
+    ///
+    ///     SIZING_DIR=/var/tmp cargo test --release -p governor_gateway \
+    ///         sizing -- --ignored --nocapture
+    ///
+    /// SIZING_DIR is where its store goes (default: the temporary
+    /// directory), and SIZING_SAMPLES the store's capacity (default: the
+    /// gateway's, a week at one a second). It prints what it measured, and
+    /// fails only if the store doesn't hold what was put in it.
+    #[test]
+    #[ignore = "writes a full store; run by hand on the disk the store will use"]
+    fn sizing() {
+        use std::time::Instant;
+
+        use crate::telemetry::CAPACITY;
+
+        /// A sample as the site takes them: the time in milliseconds since
+        /// the epoch, a few kilowatts, a state of charge.
+        fn taken(n: u64) -> Sample {
+            Sample {
+                time_ms: 1_797_000_000_000 + n * 1000,
+                output_w: 3000 - (n % 600) as i32,
+                output_var: -((n % 300) as i32),
+                soc_permille: 500 + (n % 400) as u16,
+                lease_w: Some(3000),
+                lease_var: Some(0),
+            }
+        }
+
+        fn size(path: &Path) -> u64 {
+            std::fs::metadata(path).map_or(0, |m| m.len())
+        }
+
+        /// The median, the 99th percentile and the slowest of `times`.
+        fn spread(mut times: Vec<Duration>) -> String {
+            times.sort();
+            let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+            format!(
+                "median {:?}, 99th percentile {:?}, slowest {:?}",
+                at(0.5),
+                at(0.99),
+                times[times.len() - 1]
+            )
+        }
+
+        /// `count` pushes from sequence `from`, each timed, and the WAL's
+        /// largest size along the way.
+        fn pushes(store: &mut Store, wal: &Path, from: u64, count: u64) -> (Vec<Duration>, u64) {
+            let mut times = Vec::new();
+            let mut most = 0;
+            for n in from..from + count {
+                let start = Instant::now();
+                store
+                    .push(Record {
+                        sequence: n,
+                        payload: taken(n),
+                    })
+                    .unwrap();
+                times.push(start.elapsed());
+                most = most.max(size(wal));
+            }
+            (times, most)
+        }
+
+        let capacity: u64 = std::env::var("SIZING_SAMPLES")
+            .map(|s| s.parse().expect("SIZING_SAMPLES is a count"))
+            .unwrap_or(CAPACITY as u64);
+        let dir = std::env::var_os("SIZING_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join(format!("governor-sizing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telemetry.db");
+        let wal = dir.join("telemetry.db-wal");
+        let slots = usize::try_from(capacity).unwrap();
+        println!("store: {}, capacity {capacity} samples", path.display());
+
+        // Pushes into an empty store, each synced to disk as the gateway's
+        // are.
+        let mut store = Store::open(&path, slots, 1).unwrap();
+        let (times, wal_most) = pushes(&mut store, &wal, 1, 1000);
+        println!("push, empty store: {}", spread(times));
+
+        // Filled to capacity in one transaction, which takes seconds where
+        // a week of synced pushes would take a week, and leaves the same
+        // rows.
+        {
+            let tx = store.db.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare(
+                        "INSERT INTO samples
+                             (sequence, time_ms, output_w, soc_permille, lease_w,
+                              output_var, lease_var)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .unwrap();
+                for n in 1001..=capacity {
+                    let s = taken(n);
+                    insert
+                        .execute(params![
+                            n,
+                            s.time_ms,
+                            s.output_w,
+                            s.soc_permille,
+                            s.lease_w,
+                            s.output_var,
+                            s.lease_var,
+                        ])
+                        .unwrap();
+                }
+            }
+            tx.execute("UPDATE stream SET last_sequence = ?1", [capacity])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        store
+            .db
+            .pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .unwrap();
+        let full = size(&path);
+        println!(
+            "full store: {full} bytes, {:.1} MB, {:.1} bytes a sample",
+            full as f64 / 1e6,
+            full as f64 / capacity as f64
+        );
+
+        // The gateway's own work on a full store, read back as at a
+        // restart: acknowledgments of a replay's batches deleting from the
+        // front, then pushes at the back.
+        let mut store = store.reopen();
+        assert_eq!(store.len(), slots, "the store holds what was put in");
+        let mut deletes = Vec::new();
+        let mut wal_deleting = 0;
+        for batch in 1..=20 {
+            let start = Instant::now();
+            store.delete_through(batch * 500).unwrap();
+            deletes.push(start.elapsed());
+            wal_deleting = wal_deleting.max(size(&wal));
+        }
+        println!("acknowledgment of 500 samples: {}", spread(deletes));
+        let (times, wal_full_most) = pushes(&mut store, &wal, capacity + 1, 1000);
+        println!("push, full store: {}", spread(times));
+        println!(
+            "WAL file at its largest: {} bytes pushing, {wal_deleting} bytes acknowledging",
+            wal_most.max(wal_full_most),
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Something the gateway does to its outbox.
