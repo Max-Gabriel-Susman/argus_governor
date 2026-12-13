@@ -48,9 +48,10 @@ Then the site's settings, which aren't in the repository: `/etc/governor/gateway
 
 ## Remote access (not run yet)
 
-On the access service's machine, once: `governor_access init /srv/access`, which makes its two CAs. Then for each site, with the gateway installed as above and `openssh-server` and `autossh` from Ubuntu's archive (the host's own sshd can stay off; this one is separate):
+On the access service's machine, once: `governor_access init /srv/access`, which makes its two CAs. Then for each site, with the gateway installed as above and `openssh-server` and `autossh` from Ubuntu's archive (installing `openssh-server` starts Ubuntu's own sshd on port 22, and the first line below turns it off: nothing at the site listens on its uplink, and the way in is the relay or the console. The gateway's sshd is separate):
 
 ```bash
+systemctl disable --now ssh
 install -d -m 755 /etc/governor/ssh /etc/governor/tunnel
 install -m 644 deploy/ssh/sshd_config /etc/governor/ssh/
 ssh-keygen -t ed25519 -N '' -f /etc/governor/ssh/ssh_host_ed25519_key
@@ -76,7 +77,7 @@ systemctl daemon-reload
 systemctl enable --now governor-sshd governor-reaper governor-tunnel
 ```
 
-On the relay, the tunnel's key goes in with its port (`governor_access tunnel-key --site bench-1 --port 10001 --key id_ed25519.pub`), and the site joins the relay's principals file (`governor_access relay-principals --sites FILE`). `fleet/relay/sshd_config.example` is the relay's sshd_config, and `fleet/ssh_config.example` the operator's client config. On the bench the relay is a board on the home network with no port forwarded to it; [docs/remote-access.md](remote-access.md#the-benchs-relay) says why, and how to open one for a demonstration and close it again.
+On the relay, the tunnel's key goes in with its port (`governor_access tunnel-key --site bench-1 --port 10001 --key id_ed25519.pub`), and the site joins the relay's principals file (`governor_access relay-principals --sites FILE`). `fleet/relay/sshd_config.example` is the relay's sshd_config, and `fleet/ssh_config.example` the operator's client config. On the bench the relay runs on the workstation, with no port forwarded to it; [docs/remote-access.md](remote-access.md#the-benchs-relay) says how, and what that costs.
 
 The site's TLS certificate for the update server must name the site (`/CN=bench-1`, as `scripts/make-certs.sh` writes it): the server takes a report only from the site its certificate names.
 
