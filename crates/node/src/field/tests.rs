@@ -781,6 +781,42 @@ fn a_bus_the_node_cant_run_safely_is_refused() {
         panic!("{refused:?}");
     };
     assert!(budget.worst().saturating_mul(2) > heartbeat_timeout);
+    // The same bus with a 3 s heartbeat timeout fits the budget, but the
+    // PLC could see the heartbeat jump.
+    let mut patient = slow;
+    patient.heartbeat_timeout = Duration::from_secs(3);
+    let refused = Master::new(
+        patient,
+        Some(PLC),
+        Some((BATTERY, awkward())),
+        Instant::ZERO,
+    )
+    .err();
+    let Some(Refused::PlcJump { steps }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(steps > PLC_MAX_STEP);
+    // Without the PLC there is no jump to see.
+    assert!(Master::new(patient, None, Some((BATTERY, awkward())), Instant::ZERO).is_ok());
+}
+
+#[test]
+fn the_plc_sees_at_most_its_largest_beat_at_the_defaults_and_at_the_budgets_limit() {
+    assert_eq!(plc_steps_between(Duration::ZERO), 11);
+    // The defaults' worst cycle, the PLC and a SunSpec battery both
+    // silent, is over 400 ms.
+    assert_eq!(
+        plc_steps_between(master(Some(sunspec())).budget().worst()),
+        15
+    );
+    // Two worst cycles fill the 1 s heartbeat timeout at most, so the
+    // worst cycle the budget lets through is 500 ms: 15 steps and the one
+    // under way.
+    assert_eq!(plc_steps_between(Duration::from_millis(500)), PLC_MAX_STEP);
+    assert_eq!(
+        plc_steps_between(Duration::from_millis(600)),
+        PLC_MAX_STEP + 1
+    );
 }
 
 #[test]

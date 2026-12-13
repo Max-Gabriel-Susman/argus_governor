@@ -21,6 +21,20 @@
    the board firmware may serve every output as a coil, and this way a
    Modbus write to one lasts a scan at most.
 
+   A heartbeat that jumps trips it too, as a stale one does. The node's
+   counter counts control steps, ten a second, and the PLC sees at most
+   heartbeat_max_step (16) of them between two values it reads, so a
+   change of 1 to 16, taken modulo 65536, is a beat, and any other
+   change is a jump: a step back, two masters writing it in turn, or a
+   node that restarted and began again. A jump clears heartbeat_seen, so
+   the heartbeat is unhealthy until its next beat, and the state table
+   does the rest: RUNNING goes to STOPPING, STARTING to TRIPPED, and
+   TRIPPED stays latched until a local reset. A wrap from 65535 to 0, or
+   from 32767 to -32768 as the INT reads it, is a step of 1. The first
+   change after power-up has nothing to step from, so it's never a jump.
+   It's on as shipped, and jump_trip_enabled set FALSE turns it off
+   (docs/opta.md); docs/register-map.md derives the 16.
+
    The one exception is the missing-pulse output, off as shipped: with
    pulse_enabled set TRUE, relay 4 changes every 10 s for as long as the
    program scans, whatever the state, so an external missing-pulse relay
@@ -58,6 +72,8 @@ PROGRAM trip
     heartbeat_seen : BOOL := FALSE;
     heartbeat_changed : BOOL := FALSE;
     heartbeat_healthy : BOOL := FALSE;
+    heartbeat_step : DINT := 0; (* how far the heartbeat moved this scan, modulo 65536, 0 to 65535 *)
+    heartbeat_jumped : BOOL := FALSE; (* this scan's change was more than a beat *)
     count_prev : INT := 0;
     count_seen : BOOL := FALSE;
     count_changed : BOOL := FALSE;
@@ -74,9 +90,11 @@ PROGRAM trip
     start_limit : TON; (* STARTING for 1 s in all *)
     feedback_lost : TON; (* RUNNING, the feedback open for 100 ms *)
     stop_limit : TON; (* STOPPING for 2 s *)
+    jump_trip_enabled : BOOL := TRUE; (* FALSE turns off the trip on a heartbeat that jumps *)
     pulse_enabled : BOOL := FALSE; (* TRUE turns the missing-pulse output on: relay 4 changes every 10 s *)
     pulse : BOOL := FALSE; (* the missing-pulse output's level *)
     pulse_timer : TON; (* 10 s between the pulse's changes *)
+    heartbeat_max_step : DINT := 16; (* the largest change that is a beat, docs/register-map.md derives it; a constant, nothing writes it *)
   END_VAR
 
 (* The inputs. The Opta's USER button reads TRUE at rest and FALSE while
@@ -87,11 +105,22 @@ reset_pressed := NOT reset_button;
 reset_edge := reset_pressed AND NOT reset_prev;
 reset_prev := reset_pressed;
 
-(* Healthy means changed within 1 s and at least once since power-up:
-   until the first change, a quiet timer alone would read healthy. *)
+(* Healthy means changed within 1 s and at least once since power-up or
+   the last jump: until the first change, a quiet timer alone would read
+   healthy. The registers hold the node's 16-bit counter as an INT, so the
+   step is worked out in DINT and taken modulo 65536: 0 is no change, 1 to
+   heartbeat_max_step a beat, and anything else a jump. The first change
+   after power-up or a jump has nothing to step from, so it's never one. *)
 heartbeat_changed := heartbeat <> heartbeat_prev;
+heartbeat_step := INT_TO_DINT(heartbeat) - INT_TO_DINT(heartbeat_prev);
+IF heartbeat_step < 0 THEN
+  heartbeat_step := heartbeat_step + 65536;
+END_IF;
+heartbeat_jumped := jump_trip_enabled AND heartbeat_seen AND heartbeat_step > heartbeat_max_step;
 heartbeat_prev := heartbeat;
-IF heartbeat_changed THEN
+IF heartbeat_jumped THEN
+  heartbeat_seen := FALSE;
+ELSIF heartbeat_changed THEN
   heartbeat_seen := TRUE;
 END_IF;
 heartbeat_quiet(IN := NOT heartbeat_changed, PT := T#1s);

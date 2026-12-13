@@ -12,7 +12,8 @@
 # project's files and compiles the program to C++ with STruC++ the way the
 # editor does (plc/compile.mjs), builds that C++ with plc/harness.cpp into
 # a shared library, and drives it through every row of its state table on
-# a stepped clock (plc/check_trip.py), then checks the PLC stand-in on
+# a stepped clock (plc/check_trip.py), again with the missing-pulse
+# output on and with the jump trip off, then checks the PLC stand-in on
 # that library (plc/check_standin.py) and the soak against it
 # (plc/check_soak.py). It installs, under target/plc/ and once: STruC++
 # 0.8.1 from its release, checked against the SHA-256 below, and the
@@ -55,7 +56,7 @@ cd "$(dirname "$0")/.."
 mode="${1:-compile}"
 case "$mode" in
 -h | --help)
-    sed -n '2,51p' "$0" | sed -E 's/^# ?//'
+    sed -n '2,52p' "$0" | sed -E 's/^# ?//'
     exit 0
     ;;
 compile) ;;
@@ -254,6 +255,22 @@ fi
 g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$work/pulsed-build" -o "$work/pulsed-build/libtrip.so" \
     plc/harness.cpp "$work/pulsed-build"/*.cpp
 "$python" -I plc/check_trip.py --compiled "$work/pulsed-build/libtrip.so" --pulse
+# The trip on a heartbeat that jumps, on as shipped: a copy of the project
+# with it turned off, through the same scenarios and the three that check
+# a jump changes nothing.
+echo "plc-check: the state table again, with the jump trip off"
+unjumped="$work/unjumped"
+rm -rf "$unjumped" "$work/unjumped-build"
+cp -r plc/governor_plc "$unjumped"
+sed -i 's/^    jump_trip_enabled : BOOL := TRUE;/    jump_trip_enabled : BOOL := FALSE;/' "$unjumped/pous/programs/trip.st"
+if ! grep -q '^    jump_trip_enabled : BOOL := FALSE;' "$unjumped/pous/programs/trip.st"; then
+    echo "plc-check: couldn't turn the jump trip off in the copy: jump_trip_enabled's declaration has changed" >&2
+    exit 1
+fi
+"$node" plc/compile.mjs --modules "$modules" --project "$unjumped" --out "$work/unjumped-build" >/dev/null
+g++ -std=gnu++17 -shared -fPIC -O1 -Wall -Wextra -I "$runtime" -I "$work/unjumped-build" -o "$work/unjumped-build/libtrip.so" \
+    plc/harness.cpp "$work/unjumped-build"/*.cpp
+"$python" -I plc/check_trip.py --compiled "$work/unjumped-build/libtrip.so" --jump-off
 # The hang test, a project of its own: it compiles and builds the same way,
 # and its program closes relay 1, scans for 5 s and then never finishes a
 # scan.

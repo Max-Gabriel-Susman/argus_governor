@@ -77,6 +77,33 @@ pub const BATTERY_JOBS: u16 = 6;
 /// The highest unit ID a slave may have.
 pub const MAX_UNIT: u8 = 247;
 
+/// The largest change of the heartbeat the PLC reads as a beat, taken
+/// modulo 65536: trip.st's `heartbeat_max_step`. Any other change is a jump,
+/// which the PLC trips on (docs/register-map.md derives the 16).
+pub const PLC_MAX_STEP: u32 = 16;
+
+/// How long the PLC waits for a change of its heartbeat before it reads it
+/// stale: trip.st's `heartbeat_quiet`, whatever `heartbeat_timeout` says.
+pub const PLC_QUIET: Duration = Duration::from_secs(1);
+
+// The control loop's own period has to leave the PLC room for a beat, with
+// a cycle of no time at all.
+const _: () =
+    assert!(PLC_QUIET.as_millis() / crate::site::PERIOD.as_millis() < PLC_MAX_STEP as u128);
+
+/// The most control steps the heartbeat can advance between two values
+/// the PLC reads one after the other, with a worst cycle of `worst`: the
+/// PLC goes `PLC_QUIET` at most between two changes before it reads the
+/// heartbeat stale, and either write can carry a beat up to a worst cycle
+/// older than the time it lands, so the steps in that time, and one for the
+/// step under way.
+pub fn plc_steps_between(worst: Duration) -> u32 {
+    let window = PLC_QUIET.as_millis() + worst.as_millis();
+    u32::try_from(window / crate::site::PERIOD.as_millis())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
+}
+
 /// The longest frame the master writes: Modbus TCP's, which is longer than
 /// RTU's.
 pub const MAX_FRAME: usize = tcp::MAX_ADU;
@@ -174,6 +201,10 @@ pub enum Refused {
         budget: Budget,
         heartbeat_timeout: Duration,
     },
+    /// A worst cycle so long that the heartbeat could advance more than
+    /// [`PLC_MAX_STEP`] steps between two writes the PLC reads one after
+    /// the other, which it would take for a jump and trip on.
+    PlcJump { steps: u32 },
 }
 
 impl fmt::Display for Refused {
@@ -194,6 +225,11 @@ impl fmt::Display for Refused {
                 "a cycle can take {} ms, and two of them don't fit the {} ms heartbeat timeout",
                 budget.worst().as_millis(),
                 heartbeat_timeout.as_millis()
+            ),
+            Self::PlcJump { steps } => write!(
+                f,
+                "a cycle can take so long that the PLC could see the heartbeat move {steps} steps at once, \
+                 more than the {PLC_MAX_STEP} it reads as a beat"
             ),
         }
     }
@@ -431,6 +467,12 @@ impl Master {
                 budget,
                 heartbeat_timeout: config.heartbeat_timeout,
             });
+        }
+        if plc.is_some() {
+            let steps = plc_steps_between(budget.worst());
+            if steps > PLC_MAX_STEP {
+                return Err(Refused::PlcJump { steps });
+            }
         }
         Ok(Self {
             config,

@@ -17,8 +17,11 @@ In order:
    Every reading on either transport checks it, so the token still there
    at the end shows the whole run was one boot.
 3. For --duration seconds (9000, 2.5 hours, by default), in two threads:
-   over TCP, writes the heartbeat to holding register 0 and reads holding
-   registers 0 to 19 every 100 ms; over RTU, reads them every --rtu-period
+   over TCP, writes the heartbeat to holding register 0 with function 16
+   and reads holding registers 0 to 19 every 100 ms (the count passes
+   32767, which the program's INT reads as -32768 next, about 55 minutes
+   in, and wraps from 65535 to 0 at about 1 hour 49 minutes, so a full run
+   rides through both); over RTU, reads them every --rtu-period
    seconds (0.2 by default). Each transport counts its requests, answers,
    exceptions and requests with no answer, and the longest it went without
    an answer. Every minute it logs those counts and, over RTU, the
@@ -245,7 +248,7 @@ def tcp_loop(soak, link, end, stop, sleep=time.sleep):
     next_coil = nxt
     while soak.clock() < end and not stop.is_set():
         beat = (beat + 1) % 65536
-        link.call('write_register', bench.HEARTBEAT, beat)
+        link.call('write_registers', bench.HEARTBEAT, [beat])
         values = link.read_block()
         if values is not None:
             soak.seen(link, values)
@@ -371,7 +374,7 @@ def soak_with(out, tcp, rtu, token, duration, rtu_period):
         out(f'soak: the map over {link.name}')
         if bench.check_map(link.client, link.unit, out):
             soak.problem(f'the map check over {link.name} didn\'t match')
-    w = tcp.call('write_register', TOKEN, token)
+    w = tcp.call('write_registers', TOKEN, [token])
     if w is None or w.isError():
         soak.problem('the token\'s write to holding register 1 got no answer or an exception')
     else:

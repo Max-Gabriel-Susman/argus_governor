@@ -5,8 +5,9 @@
 //!
 //! It refuses a field the node would refuse: unit IDs out of range or
 //! shared, a timeout too short for the longest reply, a worst cycle that
-//! two of wouldn't fit in the heartbeat timeout, or on the field network an
-//! address off the node's subnet.
+//! two of wouldn't fit in the heartbeat timeout, a worst cycle so long that
+//! the PLC could see the heartbeat move more than the 16 steps it reads as a
+//! beat, or on the field network an address off the node's subnet.
 
 use std::process::ExitCode;
 use std::time::Duration;

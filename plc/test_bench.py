@@ -118,6 +118,23 @@ class SimulatedOpta:
         self.loop.close()
 
 
+class Writes:
+    """A client that answers each of the bench's writes and reads, so its
+    counting can be followed without an Opta or a simulator."""
+
+    class Answer:
+        registers = [0] * 20
+
+        def isError(self):
+            return False
+
+    def write_registers(self, address, values, device_id):
+        return Writes.Answer()
+
+    def read_holding_registers(self, address, count, device_id):
+        return Writes.Answer()
+
+
 class Bench(unittest.TestCase):
     def setUp(self):
         logging.getLogger('pymodbus').setLevel(logging.CRITICAL)
@@ -214,6 +231,62 @@ class Bench(unittest.TestCase):
                 client.close()
         self.assertEqual(opta.writes, [(0, [1]), (0, [2])])
         self.assertEqual(opta.regs[0], 2)
+
+    def bench_ticks(self, opta, *steps):
+        """Runs a Bench against opta: each step is "tick" or a command line."""
+        out = bench.Out(io.StringIO(), io.StringIO())
+        from pymodbus.client import ModbusTcpClient
+
+        client = ModbusTcpClient('127.0.0.1', port=opta.port, timeout=1, retries=0)
+        self.assertTrue(client.connect())
+        try:
+            b = bench.Bench(client, 1, out)
+            for step in steps:
+                if step == 'tick':
+                    b.tick()
+                else:
+                    b.command(step)
+        finally:
+            client.close()
+        return b
+
+    def test_s_j_and_b_make_the_next_write_16_ahead_17_ahead_and_1_back(self):
+        with SimulatedOpta() as opta:
+            self.bench_ticks(opta, 'tick', 's\n', 'tick', 'j\n', 'tick', 'b\n', 'tick', 'tick')
+        self.assertEqual([v[0] for _, v in opta.writes], [1, 17, 34, 33, 34])
+
+    def test_b_from_the_first_write_wraps_back(self):
+        with SimulatedOpta() as opta:
+            self.bench_ticks(opta, 'tick', 'b\n', 'tick')
+        self.assertEqual([v[0] for _, v in opta.writes], [1, 0])
+
+    def test_w_counts_up_in_beats_to_near_the_wrap_then_by_1_through_it(self):
+        out = []
+        b = bench.Bench(Writes(), 1, out.append)
+        b.beat = 65400
+        b.command('w\n')
+        written = []
+        for _ in range(60):
+            b.tick()
+            written.append(b.beat)
+        steps = [(n - p) % 65536 for p, n in zip([65400] + written, written)]
+        self.assertTrue(all(1 <= d <= bench.MAX_STEP for d in steps), steps)
+        self.assertIn(0, written)
+        self.assertEqual(written[written.index(0) - 1], 65535)
+        self.assertEqual(steps[-1], 1)
+        b = bench.Bench(Writes(), 1, out.append)
+        b.beat = 32000
+        b.command('w')
+        for _ in range(80):
+            b.tick()
+        self.assertGreater(b.beat, 32767)
+        self.assertLess(b.beat, 32800)
+
+    def test_any_other_line_toggles_the_heartbeat(self):
+        with SimulatedOpta() as opta:
+            b = self.bench_ticks(opta, 'tick', '\n', 'tick', 'x\n', 'tick')
+        self.assertTrue(b.beating)
+        self.assertEqual(opta.writes, [(0, [1]), (0, [2])])
 
     def test_the_probe_reports_a_refused_write_and_writes_nothing_else(self):
         with SimulatedOpta() as opta:

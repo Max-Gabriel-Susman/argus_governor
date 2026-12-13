@@ -22,10 +22,18 @@ scripts/plc-check.sh bench runs it. By default it does three things, in order:
    two answer, as they did on the board (docs/register-map.md). A mismatch
    is reported and the bench goes on; the exit status says whether the map
    matched.
-2. Writes the heartbeat, holding register 0, every 100 ms, counting up
-   and wrapping at 65535. It is the only thing a default run writes. Enter
-   toggles it, so the heartbeat can go stale on purpose and the trip can
-   be watched; it starts on.
+2. Writes the heartbeat, holding register 0, every 100 ms with function
+   16, counting up and wrapping at 65535. It is the only thing a default
+   run writes. Enter toggles it, so the heartbeat can go stale on purpose
+   and the trip can be watched; it starts on. The trip reads a change of
+   1 to 16 as a beat and anything else as a jump (docs/register-map.md),
+   and four lines move the counter before its next write: s and Enter
+   makes that write 16 ahead of the last, the largest beat; j and Enter
+   17 ahead, the smallest jump; b and Enter 1 back, a jump; and w and
+   Enter counts up 16 a write, every one a beat, until it is close to
+   the next wrap, 32767 to 32768 (-32768 as the program's INT reads it)
+   or 65535 to 0, then by 1 again, so the trip can be seen to ride
+   through the wrap without a wait of up to 55 minutes.
 3. Polls holding registers 0 to 19 and prints each change with the time
    it was seen, the state by name.
 
@@ -77,6 +85,14 @@ HOLDING_COUNT = 20
 HEARTBEAT = 0
 ILLEGAL_DATA_ADDRESS = 2
 PERIOD_S = 0.1
+# The largest change the trip reads as a beat (trip.st's
+# heartbeat_max_step), and what s, j and b make the next write.
+MAX_STEP = 16
+STEPS = {'s': MAX_STEP, 'j': MAX_STEP + 1, 'b': -1}
+# w counts up MAX_STEP a write until the counter is this close to the
+# last value before the next wrap, then by 1.
+WRAP_NEAR = 20
+WRAP_LAST = (32767, 65535)
 
 STATES = {0: 'TRIPPED', 1: 'STARTING', 2: 'RUNNING', 3: 'STOPPING'}
 NAMES = {
@@ -175,6 +191,31 @@ class Bench:
         self.beat = 0
         self.last = None
         self.answering = True
+        self.wrap_to = None
+
+    def step_once(self, by):
+        """The next write is `by` from the last, modulo 65536."""
+        self.beat = (self.beat + by - 1) % 65536
+        kind = 'a beat' if 1 <= by <= MAX_STEP else 'a jump'
+        self.out(f'heartbeat: the next write is {(self.beat + 1) % 65536}, {by:+d} from the last, {kind}')
+
+    def near_wrap(self):
+        """Counts up MAX_STEP a write until close to the next wrap."""
+        self.wrap_to = next(last for last in WRAP_LAST if last >= self.beat)
+        self.out(f'heartbeat: counting up {MAX_STEP} a write to {self.wrap_to - WRAP_NEAR}, '
+                 f'then by 1 through the wrap after {self.wrap_to}')
+
+    def command(self, line):
+        """A line typed while it runs: s, j and b move the counter before
+        its next write, w counts up to near the next wrap, and anything
+        else toggles the heartbeat."""
+        word = line.strip().lower()
+        if word in STEPS:
+            self.step_once(STEPS[word])
+        elif word == 'w':
+            self.near_wrap()
+        else:
+            self.toggle()
 
     def toggle(self):
         self.beating = not self.beating
@@ -185,8 +226,15 @@ class Bench:
 
         try:
             if self.beating:
-                self.beat = (self.beat + 1) % 65536
-                w = self.client.write_register(HEARTBEAT, self.beat, device_id=self.unit)
+                stride = 1
+                if self.wrap_to is not None:
+                    if self.wrap_to - self.beat > WRAP_NEAR:
+                        stride = min(MAX_STEP, self.wrap_to - WRAP_NEAR - self.beat)
+                    else:
+                        self.out(f'heartbeat: at {self.beat}, counting by 1 again')
+                        self.wrap_to = None
+                self.beat = (self.beat + stride) % 65536
+                w = self.client.write_registers(HEARTBEAT, [self.beat], device_id=self.unit)
                 if w.isError():
                     self.out(f'heartbeat write: exception {getattr(w, "exception_code", "?")}')
             r = self.client.read_holding_registers(0, count=HOLDING_COUNT, device_id=self.unit)
@@ -269,7 +317,7 @@ def probe(client, unit, out, sleep=time.sleep):
 
 def run(bench, duration, stdin):
     """Ticks every PERIOD_S until Ctrl-C or `duration` seconds; a line on
-    `stdin`, when there is one, toggles the heartbeat."""
+    `stdin`, when there is one, is a command: Bench.command."""
     end = None if duration is None else time.monotonic() + duration
     nxt = time.monotonic()
     while end is None or time.monotonic() < end:
@@ -284,10 +332,11 @@ def run(bench, duration, stdin):
                 break
             ready, _, _ = select.select([stdin], [], [], wait)
             if ready:
-                if not stdin.readline():
+                line = stdin.readline()
+                if not line:
                     stdin = None
                 else:
-                    bench.toggle()
+                    bench.command(line)
 
 
 def parse_host_port(text):
@@ -386,7 +435,7 @@ def main(argv=None, stdin=sys.stdin):
             if not args.map_only:
                 interactive = stdin is not None and stdin.isatty()
                 out('bench: heartbeat on holding register 0 every 100 ms'
-                    + ('; Enter toggles it, Ctrl-C stops' if interactive else '; Ctrl-C stops'))
+                    + ('; Enter toggles it, s steps 16, j jumps 17, b steps back 1, w counts up to near the wrap, Ctrl-C stops' if interactive else '; Ctrl-C stops'))
                 try:
                     run(Bench(client, args.unit, out), args.duration, stdin if interactive else None)
                 except KeyboardInterrupt:

@@ -34,6 +34,19 @@ pulse's own scenarios check that it changes every 10 s whatever the state.
 Without it, the pulse's scenarios are skipped and one checks that relay 4
 stays off for longer than the pulse's period.
 
+With --jump-off, the library is built from a copy with the trip on a
+heartbeat that jumps turned off (jump_trip_enabled FALSE): every scenario
+runs as before, the jump scenarios are skipped, and three check that
+jumps, two counters writing in turn, and a heartbeat alternating 65535
+and 0 change nothing. Without it, the jump scenarios run: a change of 1
+to 16 modulo 65536 is a beat and 17 a jump, the counter wraps at 32767
+and at 65535 as beats, a step back stops it from RUNNING and trips it
+from STARTING, a node restarting from 1000 (a step back) and from 40000
+(a step forward of 25537) stops it, two counters writing in turn stop it,
+the same value written over and over is a stale heartbeat, a reset after
+a jump and before the next beat starts nothing and one after it does, and
+a node already counting at power-up reaches RUNNING.
+
 Needs Python 3.10 or later. Exits 0 when every scenario passes.
 """
 
@@ -209,6 +222,18 @@ class Run:
     def stop_beating(self):
         self.beating = False
 
+    def step_back(self, by):
+        """The node's counter goes back `by`, modulo 65536, and is written
+        at once; it carries on from there if it's beating."""
+        self.beat = (self.beat - by) & 0xFFFF
+        self.write_heartbeat(self.beat)
+
+    def jump(self, by):
+        """The node's counter moves `by` forward, modulo 65536, and is
+        written at once; it carries on from there if it's beating."""
+        self.beat = (self.beat + by) & 0xFFFF
+        self.write_heartbeat(self.beat)
+
     def write_heartbeat(self, value):
         self.plc.write("heartbeat", value)
         self.last_beat = self.plc.now_ms()
@@ -345,7 +370,9 @@ SCENARIOS = []
 
 def scenario(mode=None):
     """Registers a scenario: for every build, or, with mode "pulse" or
-    "plain", only with the missing-pulse output on or only with it off."""
+    "plain", only with the missing-pulse output on or only with it off,
+    and with "jump" or "nojump", only with the trip on a heartbeat that
+    jumps on or only with it off."""
 
     def register(fn):
         SCENARIOS.append((fn.__name__, fn, mode))
@@ -578,7 +605,7 @@ def a_trip_stays_latched_with_a_healthy_heartbeat_until_a_reset(run):
     run.until(STARTING, 0, pressed, "a reset after the trip")
 
 
-@scenario()
+@scenario("nojump")
 def a_heartbeat_wrapping_from_65535_to_0_still_beats(run):
     run.running()
     run.stop_beating()
@@ -599,6 +626,178 @@ def a_write_to_any_output_lasts_no_more_than_a_scan(run):
     for address in run.plc.held:
         run.plc.force(address)
         run.expect(RUNNING, f"{address} turned on between scans while running")
+
+
+@scenario()
+def a_heartbeat_counting_up_through_65535_to_0_keeps_it_running(run):
+    run.beat = 65500
+    run.running()
+    run.holds(RUNNING, 6000, "the heartbeat counting up through 65535 and 0")
+    if run.beat > 1000:
+        raise Failure(f"the heartbeat didn't wrap: it reached {run.beat}")
+
+
+@scenario()
+def a_first_heartbeat_anywhere_after_power_up_is_healthy(run):
+    # The first change has nothing to step from: the heartbeat register is
+    # 0 at power-up, and 50000 is 15536 back from it.
+    run.beat = 49999
+    pressed = run.starting()
+    run.until(STARTING, 0, pressed, "a reset after a first heartbeat of 50000")
+
+
+MAX_STEP = 16  # trip.st's heartbeat_max_step
+
+
+@scenario("jump")
+def a_change_of_16_is_a_beat_and_17_a_jump(run):
+    # From 32760, so the 16 also crosses 32767 to -32768 as the INT reads it.
+    run.beat = 32760 - 6
+    run.running()
+    run.stop_beating()
+    for _ in range(3):
+        run.jump(MAX_STEP)
+        run.holds(RUNNING, 300, f"the heartbeat {MAX_STEP} ahead")
+    run.jump(MAX_STEP + 1)
+    run.until(STOPPING, 0, run.plc.now_ms(), f"the heartbeat {MAX_STEP + 1} ahead")
+
+
+@scenario("jump")
+def a_heartbeat_counting_up_through_32767_keeps_it_running(run):
+    run.beat = 32740
+    run.running()
+    run.holds(RUNNING, 4000, "the heartbeat counting up through 32767 and -32768")
+    if not 32768 <= run.beat < 40000:
+        raise Failure(f"the heartbeat didn't pass 32767: it reached {run.beat}")
+
+
+@scenario("jump")
+def a_heartbeat_going_back_1_while_running_drops_the_enable_and_stops(run):
+    run.running()
+    run.step_back(1)
+    run.until(STOPPING, 0, run.plc.now_ms(), "the heartbeat 1 back while running")
+
+
+@scenario("jump")
+def a_heartbeat_going_back_while_starting_trips_it(run):
+    run.starting()
+    run.expect(STARTING, "a reset with a healthy heartbeat")
+    run.step_back(1)
+    run.until(TRIPPED, 0, run.plc.now_ms(), "the heartbeat 1 back while starting")
+
+
+@scenario("jump")
+def a_node_restarting_from_1000_stops_it(run):
+    run.beat = 990
+    run.running()
+    run.stop_beating()
+    run.beat = 0
+    run.jump(1)
+    run.until(STOPPING, 0, run.plc.now_ms(), "the node restarting from 1000, its first write 1")
+
+
+@scenario("jump")
+def a_node_restarting_from_40000_stops_it_though_the_count_moves_forward(run):
+    run.beat = 39990
+    run.running()
+    run.stop_beating()
+    before = run.beat
+    run.beat = 0
+    run.jump(1)
+    if (1 - before) % 65536 <= MAX_STEP:
+        raise Failure(f"the restart from {before} isn't a jump forward")
+    run.until(STOPPING, 0, run.plc.now_ms(), f"the node restarting from {before}, a step of {(1 - before) % 65536}")
+
+
+@scenario("jump")
+def two_counters_writing_in_turn_stop_it(run):
+    # A second master behind the first, both writing every 100 ms, 50 ms
+    # apart: every other change is a jump, however close the two are.
+    for behind in (300, 5):
+        run.running()
+        run.stop_beating()
+        first, second = run.beat, (run.beat - behind) & 0xFFFF
+        start = run.plc.now_ms()
+        while True:
+            first = (first + 1) & 0xFFFF
+            run.write_heartbeat(first)
+            out = run.wait(50)
+            if out.state != RUNNING:
+                break
+            second = (second + 1) & 0xFFFF
+            run.write_heartbeat(second)
+            out = run.wait(50)
+            if out.state != RUNNING:
+                break
+            if run.plc.now_ms() - start > 1000:
+                raise Failure(f"two counters {behind} apart wrote in turn for 1 s and it's still RUNNING: {out}")
+        if out.state != STOPPING:
+            raise Failure(f"two counters {behind} apart: expected STOPPING, read {out}")
+        if run.plc.now_ms() - start > 50 + 2 * SCAN_MS + 50:
+            raise Failure(f"two counters {behind} apart: STOPPING only {run.plc.now_ms() - start:.0f} ms on")
+        run.set_feedback(False)
+        run.wait(2500)
+        run.expect(TRIPPED, f"two counters {behind} apart, 2.5 s after STOPPING")
+        run.beat = first
+
+
+@scenario("jump")
+def the_same_value_written_over_and_over_is_a_stale_heartbeat(run):
+    run.running()
+    run.stop_beating()
+    last = run.plc.now_ms()
+    while run.plc.now_ms() < last + 1000 + 2 * SCAN_MS:
+        run.write_heartbeat(run.beat)
+        out = run.wait(BEAT_MS)
+        if out.state != RUNNING:
+            break
+    if out.state != STOPPING:
+        raise Failure(f"the same value written for 1 s: expected STOPPING, read {out}")
+
+
+@scenario("jump")
+def a_reset_after_a_jump_and_before_the_next_beat_starts_nothing(run):
+    run.healthy()
+    run.stop_beating()
+    run.step_back(5)
+    run.wait(20)
+    run.press_reset()
+    run.holds(TRIPPED, 300, "a reset after a jump, with no beat since")
+    run.start_beating()
+    run.wait(50)
+    pressed = run.press_reset()
+    run.until(STARTING, 0, pressed, "a reset after the beat that followed the jump")
+
+
+@scenario("jump")
+def a_node_already_counting_at_power_up_reaches_running(run):
+    # The register is 0 at power-up, and 40000 is 25536 ahead of it: the
+    # first change has nothing to step from.
+    run.beat = 40000
+    run.running()
+    run.holds(RUNNING, 1000, "a node already counting at 40000 at power-up")
+
+
+@scenario("nojump")
+def a_jump_changes_nothing_with_the_jump_trip_off(run):
+    run.running()
+    for by in (-5, -1, MAX_STEP + 1, 1000, 25537):
+        run.jump(by)
+        run.holds(RUNNING, 200, f"the heartbeat {by} ahead, the jump trip off")
+
+
+@scenario("nojump")
+def two_counters_writing_in_turn_change_nothing_with_the_jump_trip_off(run):
+    run.running()
+    run.stop_beating()
+    first, second = run.beat, (run.beat - 300) & 0xFFFF
+    for _ in range(15):
+        first = (first + 1) & 0xFFFF
+        run.write_heartbeat(first)
+        run.holds(RUNNING, 50, "two counters writing in turn, the jump trip off")
+        second = (second + 1) & 0xFFFF
+        run.write_heartbeat(second)
+        run.holds(RUNNING, 50, "two counters writing in turn, the jump trip off")
 
 
 def check_pulse(changes, since, what):
@@ -659,10 +858,12 @@ def main():
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
     parser.add_argument("--pulse", action="store_true",
                         help="the library was built with the missing-pulse output on: relay 4 is the pulse")
+    parser.add_argument("--jump-off", action="store_true",
+                        help="the library was built with the trip on a heartbeat that jumps off")
     args = parser.parse_args()
 
-    mode = "pulse" if args.pulse else "plain"
-    chosen = [(name, fn) for name, fn, only in SCENARIOS if only in (None, mode) and (not args.k or args.k in name)]
+    modes = (None, "pulse" if args.pulse else "plain", "nojump" if args.jump_off else "jump")
+    chosen = [(name, fn) for name, fn, only in SCENARIOS if only in modes and (not args.k or args.k in name)]
     if args.list:
         for name, _ in chosen:
             print(name)
