@@ -500,6 +500,9 @@ argus_governor/
 ├── scripts/
 │   ├── broker.sh               runs the bench's broker as your own process
 │   ├── ci.sh                   the checks CI runs, to run here before pushing
+│   ├── ci-local.sh             runs ci.sh, or any command, in the checks job's Ubuntu 22.04 container, built from ci-container/
+│   ├── ci-container/           that container's Dockerfile: the job's packages, the pinned toolchain and cargo-deny
+│   ├── docs-check.py           the Markdown: every relative link and heading it points at, no em dash, no AI tool named
 │   ├── core-py.sh              builds the core's Python module and prints where it is
 │   ├── fuzz.sh                 the fuzz targets, for a set time each, by hand or weekly in CI
 │   ├── inventory.sh            takes the inventory out of a console log, for diff
@@ -687,7 +690,7 @@ The QEMU image ends the run by writing to QEMU's isa-debug-exit device at port `
 
 `scripts/ci.sh` runs what CI runs, in the same order, and stops at the first failure:
 
-1. formatting (`cargo fmt`);
+1. formatting (`cargo fmt`), and the Markdown (`scripts/docs-check.py`): every relative link reaching its file and the heading it names, no em dash, and no AI tool named;
 2. clippy with warnings as errors, for the host crates and their tests (with every feature, and the MQTT client without its I/O features too), the loader for UEFI with and without its `qemu` feature, and the kernel, the core, the decoder input's filter, the Modbus codec and the DNP3 outstation's rules for bare metal;
 3. the tests, with every feature: the unit tests, the property tests for the core, the gateway's store, the stand-in host's setpoint stepping, the decoder input's filter and adapter, the Sparkplug rules and the MQTT client, the DNP3 outstation's rules, the Sparkplug codec against its payload vectors, the MQTT client against a mosquitto it starts itself, and its TLS against a server in the test, the bench's broker, the gateway's Sparkplug uplink and the stand-in host's Sparkplug mode against that broker;
 4. the [battery simulator](#the-battery-simulator)'s tests, in the venv `.venv/` inside the clone, which it makes if it isn't there and gives the pinned pymodbus, with the core's controller in front of the simulator through its [Python bindings](#the-core-in-python), the [Modbus codec](#the-modbus-codec) against the simulator and pymodbus's framers, the tests of the SunSpec profile's check and of [Ignition's scripts and project export](#ignition), [the PLC's trip](#the-plcs-trip), compiled with STruC++ as OpenPLC Editor 4.4.0 does and driven through its state table, with the hang test's project, the PLC stand-in and the acceptance soak against it (`scripts/plc-check.sh`), the outage drill's checkers on canned lines (`scripts/drill-checks-test.sh`), and the guard against a QEMU left running, on stand-ins (`scripts/qemu-guard-test.sh`);
@@ -715,6 +718,8 @@ Run it before pushing. The scan is there because the xtask's guard only sees `ta
 The policy allows five licenses (Apache-2.0, ISC, MIT, MPL-2.0 and Unicode-3.0), BSD-3-Clause for the `subtle` crate alone, Apache-2.0 with the LLVM exception for `target-lexicon` alone (PyO3's build script uses it, and it isn't in anything that runs), and 0BSD for `smoltcp` and `managed` alone (the node's TCP/IP stack under embassy-net; 0BSD asks less than MIT), bans the non-commercial `dnp3` and `rodbus` crates by name, fails on RustSec advisories, and accepts crates from crates.io only. A license joins the list deliberately, when a dependency needs it: ISC came with ring, the MQTT client's TLS crypto, `subtle` with rustls, `target-lexicon` with PyO3, and 0BSD with smoltcp.
 
 CI, in `.github/workflows/ci.yml`, runs the script in an Ubuntu 22.04 container, started with `--cap-add=NET_ADMIN` for the drill over a bad link and `--cap-add=SYS_PTRACE` for the slow-disk run, on every push and pull request, and every Monday, so a new advisory against a dependency shows up even when nothing changed.
+
+`scripts/ci-local.sh` runs the same job here: it builds that container from `scripts/ci-container/Dockerfile`, with the packages, the toolchain and the cargo-deny version the workflow names (it refuses to run when the Dockerfile's package list and the workflow's differ), and runs `scripts/ci.sh` in it with the same capabilities and the workflow's strict settings, or any command given as its argument, such as `scripts/ci-local.sh scripts/deploy-check.sh`. It needs Docker, and network access for the first build.
 
 ## State machines
 

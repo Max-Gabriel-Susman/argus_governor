@@ -4,7 +4,9 @@
 #     scripts/ci.sh
 #
 # In order, stopping at the first failure:
-#   1. formatting (cargo fmt);
+#   1. formatting (cargo fmt), and the Markdown (scripts/docs-check.py):
+#      every relative link reaching its file and heading, no em dash and
+#      no AI tool named;
 #   2. lints, with warnings as errors (clippy): the host crates and their
 #      tests, with every feature and the MQTT client without its I/O
 #      features too, the loader for UEFI with and without its qemu feature,
@@ -261,6 +263,7 @@ lacking() {
 
 step "Formatting"
 cargo fmt --all --check
+python3 -I scripts/docs-check.py
 
 step "Lints"
 # Every feature of the host crates (governor_mqtt's tokio and tls), and
