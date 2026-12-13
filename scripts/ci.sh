@@ -10,7 +10,7 @@
 #      features too, the loader for UEFI with and without its qemu feature,
 #      and the kernel, the platform crate, the core, the decoder input's
 #      filter, the Modbus codec and the DNP3 outstation's rules for bare
-#      metal;
+#      metal, and the core for the PSE's Cortex-M7, hard and soft float;
 #   3. the tests, on the host, with every feature: unit tests, the property
 #      tests for the core, the gateway's store and its register maps'
 #      scaling, the stand-in host's setpoint stepping, the decoder input's
@@ -23,7 +23,8 @@
 #      from scripts/make-certs.sh in a temporary directory), and the
 #      gateway's Sparkplug uplink against that broker, with the test as
 #      the primary host, and the stand-in host's Sparkplug mode, with the
-#      test as a site;
+#      test as a site; and the core's tests again with a 32-bit usize
+#      (i686), the PSE's width;
 #   4. the battery simulator's tests, in the venv .venv/ inside the clone,
 #      made here if it isn't there and given the pinned pymodbus, with the
 #      core's controller in front of it through its Python bindings
@@ -272,6 +273,11 @@ cargo clippy --package governor_enroll --target x86_64-unknown-uefi --features q
 cargo clippy --package governor_kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_platform --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
+# The PSE's target, hard float as planned and soft float until the board's
+# MVFR0 and MVFR1 settle the FPU, with and without alloc.
+cargo clippy --package governor_core --lib --target thumbv7em-none-eabihf -- -D warnings
+cargo clippy --package governor_core --lib --target thumbv7em-none-eabihf --features alloc -- -D warnings
+cargo clippy --package governor_core --lib --target thumbv7em-none-eabi -- -D warnings
 cargo clippy --package governor_nic --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
@@ -281,6 +287,8 @@ cargo clippy --package governor_boot --target x86_64-unknown-none -- -D warnings
 
 step "Tests"
 cargo test --workspace --exclude governor_loader --exclude governor_kernel --exclude governor_enroll --all-features
+# The core with a 32-bit usize, the PSE's width.
+cargo test --package governor_core --target i686-unknown-linux-gnu
 
 step "Battery simulator"
 # -I keeps PYTHONPATH (a sourced ROS setup, say) out of the venv's Python.
