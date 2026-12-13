@@ -48,4 +48,4 @@ for name in DRILL_NETEM_STRICT DRILL_SLOW_DISK_STRICT TPM_CHECK_STRICT SECURE_BO
     strict+=(-e "$name=$(value "$name")")
 done
 exec "$docker" run --rm --cap-add=NET_ADMIN --cap-add=SYS_PTRACE "${strict[@]}" \
-    -e CI=true -v "$PWD":/w -w /w "$tag" bash -c "${1:-scripts/ci.sh}"
+    -e CI=true -v "$PWD":/w -w /w "$tag" bash -c "git config --global --add safe.directory /w && ${1:-scripts/ci.sh}"
