@@ -1,0 +1,10 @@
+[package]
+name = "governor_uart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only core: the registers are reached through a trait the platform
+# implements, so this builds for the x86 node and the PSE alike.
+[dependencies]

@@ -41,7 +41,7 @@ The node clamps every setpoint to the limits built into its image, and nothing o
 
 ### The RTU checklist
 
-Each item is built in the 16550 driver (`crates/platform/src/serial/uart16550.rs`) or in `governor_modbus`'s line rules (`crates/modbus/src/rtu/line.rs`), and checked in QEMU. Where an item depends on the box's wiring, the check on the box is named.
+Each item is built in the 16550 driver (`crates/uart/src/uart16550.rs`, reached through I/O ports in `crates/platform/src/serial/uart16550.rs`) or in `governor_modbus`'s line rules (`crates/modbus/src/rtu/line.rs`), and checked in QEMU. Where an item depends on the box's wiring, the check on the box is named.
 
 - **Line settings.** Parity and stop bits are configurable. RTU's default character is 8 data bits, even parity and 1 stop bit (8N2 when there's no parity), and the node runs 19200 8E1.
 - **Direction control.** Supermicro's manual says the box's RS-485 mode "supports auto flow control", which should mean the hardware turns the line around by itself. The driver can also drive the direction with RTS, and then releases the bus only after the last stop bit has left (the line status register's transmitter-empty bit, not the holding-register-empty bit, or the last byte is cut off). Which one the box needs is a check on the box: bytes pass both ways with RTS left alone.

@@ -10,7 +10,8 @@
 #      features too, the loader for UEFI with and without its qemu feature,
 #      and the kernel, the platform crate, the core, the decoder input's
 #      filter, the Modbus codec and the DNP3 outstation's rules for bare
-#      metal, and the core for the PSE's Cortex-M7, hard and soft float;
+#      metal, and the core, the 16550's drivers and the Modbus codec for the
+#      PSE's Cortex-M7, hard and soft float;
 #   3. the tests, on the host, with every feature: unit tests, the property
 #      tests for the core, the gateway's store and its register maps'
 #      scaling, the stand-in host's setpoint stepping, the decoder input's
@@ -278,9 +279,18 @@ cargo clippy --package governor_core --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_core --lib --target thumbv7em-none-eabihf -- -D warnings
 cargo clippy --package governor_core --lib --target thumbv7em-none-eabihf --features alloc -- -D warnings
 cargo clippy --package governor_core --lib --target thumbv7em-none-eabi -- -D warnings
+# The 16550's drivers, which the PSE's UART driver will build on, for the
+# PSE's target in both float ABIs, and for the x86 node's.
+cargo clippy --package governor_uart --target thumbv7em-none-eabihf -- -D warnings
+cargo clippy --package governor_uart --target thumbv7em-none-eabi -- -D warnings
+cargo clippy --package governor_uart --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_nic --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_intent --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_modbus --target x86_64-unknown-none -- -D warnings
+# The RTU line rules and the codec, which the PSE's field task uses, for the
+# PSE's target in both float ABIs.
+cargo clippy --package governor_modbus --lib --target thumbv7em-none-eabihf -- -D warnings
+cargo clippy --package governor_modbus --lib --target thumbv7em-none-eabi -- -D warnings
 cargo clippy --package governor_dnp3 --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_node --target x86_64-unknown-none -- -D warnings
 cargo clippy --package governor_boot --target x86_64-unknown-none -- -D warnings

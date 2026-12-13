@@ -9,6 +9,8 @@ publish.workspace = true
 # BootInfo, for the inventory. Otherwise only core: everything here talks to
 # the hardware directly.
 governor_proto = { workspace = true }
+# The 16550's drivers, which reach the chip through PortIo here.
+governor_uart = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

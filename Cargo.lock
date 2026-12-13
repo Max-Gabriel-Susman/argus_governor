@@ -644,6 +644,7 @@ name = "governor_platform"
 version = "0.1.0"
 dependencies = [
  "governor_proto",
+ "governor_uart",
  "proptest",
 ]
 
@@ -660,6 +661,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "governor_uart"
+version = "0.1.0"
 
 [[package]]
 name = "governor_updater"

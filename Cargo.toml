@@ -6,6 +6,8 @@
 #   crates/loader     the UEFI application (x86_64-unknown-uefi), booted as BOOTX64.EFI
 #   crates/kernel     the Embassy application (x86_64-unknown-none), inside the loader
 #   crates/platform   hardware access, a library both of them use
+#   crates/uart       a 16550's drivers, reaching its registers through a trait
+#                     the platform implements, so they build for the PSE too
 #   crates/proto      what the loader hands on: plain data the host side can use too
 #   crates/boot       the loader's rules before it jumps, with no I/O: the kernel's
 #                     signature, the A/B choice and the security floor, and the
@@ -66,6 +68,7 @@ members = [
     "crates/platform",
     "crates/proto",
     "crates/sparkplug",
+    "crates/uart",
     "crates/updater",
     "crates/uplink",
     "fleet",
@@ -182,5 +185,6 @@ governor_node = { path = "crates/node" }
 governor_platform = { path = "crates/platform" }
 governor_proto = { path = "crates/proto" }
 governor_sparkplug = { path = "crates/sparkplug" }
+governor_uart = { path = "crates/uart" }
 governor_updater = { path = "crates/updater" }
 governor_uplink = { path = "crates/uplink" }

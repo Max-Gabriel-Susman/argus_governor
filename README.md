@@ -343,9 +343,9 @@ argus_governor/
 │   │       ├── port.rs             x86 I/O port access
 │   │       ├── qemu.rs             isa-debug-exit's codes
 │   │       ├── reset.rs            a reset of the machine: the FADT's reset register, then the chipset's and the keyboard controller's
-│   │       ├── serial.rs           SerialPort trait and the write!/writeln! adapter
+│   │       ├── serial.rs           governor_uart's SerialPort and write!/writeln! adapter
 │   │       ├── serial/
-│   │       │   └── uart16550.rs    SerialPort over a 16550, and the COM port probe
+│   │       │   └── uart16550.rs    governor_uart's 16550 drivers at I/O ports, and the COM port probe
 │   │       ├── superio.rs          the NCT6106D Super I/O's watchdog
 │   │       └── wdat.rs             the firmware's WDAT: the table checked, and its watchdog's actions run
 │   ├── proto/                  governor_proto: BootInfo and the Handoff, what the loader hands on
@@ -367,6 +367,12 @@ argus_governor/
 │   │       ├── make_vectors.py     makes those payloads, in Python, from Tahu's published schema
 │   │       ├── payloads.txt        the payloads, in hex
 │   │       └── requirements.txt    what make_vectors.py needs, pinned
+│   ├── uart/                   governor_uart: a 16550's drivers with no register access of their own, for the x86 node and the PSE
+│   │   └── src/
+│   │       ├── lib.rs              SerialPort trait and the write!/writeln! adapter
+│   │       ├── uart16550.rs        the console's polled driver and the RTU links' interrupt-driven one, over a Registers trait
+│   │       └── uart16550/
+│   │           └── tests.rs        the RTU port against a model of the chip
 │   ├── updater/                governor_updater: the site's updater (docs/ota.md)
 │   │   ├── src/
 │   │   │   ├── main.rs             the command line, and the I/O the update's states ask for
