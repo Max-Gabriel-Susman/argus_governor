@@ -90,6 +90,12 @@ jobs:
           tar -xzf "/tmp/$name.tar.gz" -C /tmp
           install -m 755 "/tmp/$name/cargo-deny" "$HOME/.cargo/bin/"
 
+      # The job runs as root and the checkout belongs to the runner's user,
+      # so git refuses it ("dubious ownership") unless it's trusted here.
+      # actions/checkout trusts it only under a HOME of its own.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Checks
         run: scripts/ci.sh
 
