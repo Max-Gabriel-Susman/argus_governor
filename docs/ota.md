@@ -157,6 +157,8 @@ Given `--node-root DIR` (the `governor` directory in the Level 3 host's TFTP roo
 
 The node's report comes through the gateway's health file: its `node` part above.
 
+All of this is the x86 node's, whose loader boots its kernel from slots. A node on the PSE has no slots and no trial: its image is in the board's SPI flash, written by hand with the board's flash tool, and a bad image is put right the same way, so the updater's node part isn't given to a gateway whose node is the PSE, and the node update drill doesn't run against one.
+
 ### Where attestation fits
 
 The gateway can also check the node's start with the TPM ([docs/attestation.md](attestation.md)): its `--attest DIR` is the TFTP root's `governor` directory, where it reads both slots' kernels to know what PCR 12 should hold and leaves the nonce for the next start. An update changes a slot's kernel, so the next start's PCR 12 matches the new kernel, which the gateway then reads from the slot; a start of a kernel in neither slot is refused.

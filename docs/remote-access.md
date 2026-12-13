@@ -69,7 +69,7 @@ The site follows the Purdue model, with ISA/IEC 62443 zones and conduits, and ea
 | Fleet operations (Levels 4 and 5): the primary host, the update server, the relay, the access service | operated by the fleet's own people, behind their own controls | the site's own checks: signatures on every update, certificates on every session, and leases that expire |
 | The site boundary (Level 3.5): the gateway's egress rules | | a host filter standing in for a site firewall, not a DMZ |
 | Site operations (Level 3): the gateway | it runs only signed releases, and only certificate holders reach it | the node's clamps, from milestone 5 |
-| Site control (Level 2): the node | it runs only the kernel its loader verified; its limits ship with its image | the PLC's watchdog, and the battery controller's own limits |
+| Site control (Level 2): the node | the x86 node, on its own box: it runs only the kernel its loader verified, and its limits ship with its image. A PSE node: only that it's separate from the gateway's software while the host's root is uncompromised ([one box](#one-box-the-pse-node)) | the PLC's watchdog, and the battery controller's own limits |
 | Basic control (Level 1): the PLC and the battery controller, on the field network | **physical isolation only** | the E-stop in the contactor's coil circuit |
 
 The Level 1 field network is trusted only because it's physically isolated: a direct cable, static addresses on a subnet of its own, no default route and no DHCP. Modbus has no authentication, so anything on that network can write the PLC's holding registers, the heartbeat included. That includes the debugger function codes that OpenPLC's board firmware always builds in, which can force values, stop the program and reboot the board into its bootloader. Its editor is kept disconnected during drills. A remote `plc` grant puts an operator on that network through the gateway, which is why it's its own role.
@@ -86,9 +86,20 @@ The Level 1 field network is trusted only because it's physically isolated: a di
 | A compromised access service | sign itself a certificate for any site and role | its CA key is separate from the update keys and the TLS identities; every certificate it signs is logged by the gateway; with a `plc` grant it reaches the field network, as an operator could |
 | A stolen operator laptop | use a certificate until it expires | grants are short, and the revocation list and the reaper end it sooner |
 | An operator acting in bad faith | whatever their grant allows | the grant's scope, the record, and below the gateway the node's clamps and Level 1 |
-| A compromised gateway (Level 3) | forge leases, drop telemetry, write the field network | from milestone 5, the node's clamps, which nothing over the link changes, and the lease rules; the PLC's watchdog and the battery controller's own limits below that. Until milestone 5 the gateway is also the site controller, and only Level 1 bounds it |
+| A compromised gateway (Level 3) | forge leases, drop telemetry, write the field network | from milestone 5, with the x86 node on its own box, the node's clamps, which nothing over the link changes, and the lease rules; the PLC's watchdog and the battery controller's own limits below that. Until milestone 5 the gateway is also the site controller, and only Level 1 bounds it. With a PSE node, root on the gateway's host can replace the node's limits at its next start ([one box](#one-box-the-pse-node)), so Level 1 is the bound |
 | Someone on the node's direct cable | serve their own loader over PXE, which can lower the node's security floor | physical access only, for now; Secure Boot on our own keys is the intended answer, and it's open ([docs/ota.md](ota.md#how-the-loader-is-authenticated)) |
 | Someone on the field network | write any register, use OpenPLC's debugger function codes | physical isolation, and the E-stop |
+
+### One box: the PSE node
+
+On the UP Squared 6000 Edge, the node runs on the PSE, a Cortex-M7 inside the same chip as the gateway's host, and the rows above that rest on the node's own loader don't hold for it:
+
+- **Nothing checks the PSE image's signer.** The board's firmware loads it from the SPI flash with the key policy at 0, so any image in the flash runs.
+- **Root on the gateway's host can likely write the SPI flash.** The board vendor's flash tool checks its images with EDK II's public test keys, by its own release notes, so a signed-capsule check is no barrier; whether the flash is write-protected from the host at all is one of the board's checks, not yet run.
+- **So root on the gateway's host can replace the node's limits at its next start**, as it can a KVM guest's. The node's clamps then bound a compromised gateway process, not a compromised host. Level 1, the PLC's trip and the battery controller's own limits, is the bound, as it is for any actor above it.
+- **Nothing measures the PSE's start**, so the gateway can't tell a replaced image from ours ([docs/attestation.md](attestation.md#a-pse-node)).
+
+The x86 node on its own box keeps the rows above as written.
 
 ### Out of scope
 

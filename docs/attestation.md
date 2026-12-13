@@ -71,6 +71,10 @@ Then the gateway writes a fresh nonce, and keeps the one the start used in `DIR/
 
 With `--attest-require`, which needs both pins, the gateway relays no lease to a start of the node that isn't verified. That is the fail-safe behavior: the node's own limits hold whatever runs on it, and without a lease its output goes to 0 W and 0 var. A lease that arrives before the quote has been read is withheld too. The gateway logs a withheld lease every few seconds, not one line a lease. Requiring a verified start without both pins would admit a quote that any TPM signed, of any Secure Boot state, so the gateway refuses that command line.
 
+### A PSE node
+
+The PSE has no TPM of its own and nothing measures its start: Slim Bootloader loads its image with the key policy at 0, so the signer isn't checked. An attestation is also too long for the mailbox's messages, so `--attest` is refused with `--node vfio:`.
+
 ## When it fails
 
 The loader's outcome and, on failure, the step and the code, are in the handoff and the attestation block:
